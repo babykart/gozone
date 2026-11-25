@@ -658,6 +658,19 @@ body.sidebar-collapsed .main-content {
     border-radius: 4px;
 }
 
+/* Headers and the Kind column must stay on one line: the table-wide
+   word-break lets auto layout shrink them mid-word when a long metadata
+   value squeezes the row (td:first-child = Kind column). */
+.metadata-table th,
+.metadata-table td:first-child {
+    white-space: nowrap;
+}
+
+.metadata-table .meta-value {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+}
+
 .empty-meta {
     color: var(--text-muted);
     font-size: 0.875rem;
