@@ -768,6 +768,7 @@ details summary {
 .badge-type-HINFO   { background: #fef9c3; color: #a16207; }
 .badge-type-KEY     { background: #f5f5f4; color: #44403c; }
 .badge-type-LOC     { background: #ecfccb; color: #4d7c0f; }
+.badge-type-LUA     { background: #f5f5f4; color: #57534e; }
 .badge-type-MX      { background: #fce7f3; color: #be185d; }
 .badge-type-NAPTR   { background: #f5f5f4; color: #737373; }
 .badge-type-NS      { background: #cffafe; color: #0e7490; }
@@ -791,6 +792,7 @@ details summary {
 [data-theme="dark"] .badge-type-HINFO   { background: rgba(161,98,7,0.18); color: #fde047; }
 [data-theme="dark"] .badge-type-KEY     { background: rgba(68,64,60,0.2); color: #d6d3d1; }
 [data-theme="dark"] .badge-type-LOC     { background: rgba(77,124,15,0.18); color: #a3e635; }
+[data-theme="dark"] .badge-type-LUA     { background: rgba(87,83,78,0.2); color: #d6d3d1; }
 [data-theme="dark"] .badge-type-MX      { background: rgba(190,24,93,0.18); color: #f472b6; }
 [data-theme="dark"] .badge-type-NAPTR   { background: rgba(115,115,115,0.2); color: #d4d4d4; }
 [data-theme="dark"] .badge-type-NS      { background: rgba(14,116,144,0.18); color: #22d3ee; }

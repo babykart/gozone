@@ -486,6 +486,17 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+	// administrators may write them. This direct path bypasses the dnsops
+	// service, so the gate runs here — before any PowerDNS call — with the
+	// same 403 shape renderRecordServiceError produces for ErrForbidden.
+	for _, rrset := range rrsets {
+		if err := dnsops.RequireLuaRecordWriter(user, rrset.Type); err != nil {
+			h.renderErrorStatus(w, r, http.StatusForbidden, "Only DNS administrators can manage LUA records")
+			return
+		}
+	}
+
 	existing, err := h.PDNS.ListRecords(r.Context(), zoneID)
 	if err != nil {
 		h.renderInternalError(w, r, "Failed to fetch existing records", err)
@@ -1009,6 +1020,14 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+	// administrators may delete them. This direct path bypasses the dnsops
+	// service, so the gate runs here — before any PowerDNS call.
+	if err := dnsops.RequireLuaRecordWriter(user, recordType); err != nil {
+		h.renderErrorStatus(w, r, http.StatusForbidden, "Only DNS administrators can manage LUA records")
+		return
+	}
+
 	content := strings.TrimSpace(r.FormValue("content"))
 	// Empty priority means "no priority" (non-MX/SRV records); a non-empty
 	// value that fails to parse must not silently fall back to 0 — that would
@@ -1196,6 +1215,13 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := validators.ValidateRecordType(recordType); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid record type: " + err.Error()})
+			return
+		}
+		// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+		// administrators may delete them. This direct path bypasses the
+		// dnsops service, so the gate runs here — before any PowerDNS call.
+		if err := dnsops.RequireLuaRecordWriter(user, recordType); err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only DNS administrators can manage LUA records"})
 			return
 		}
 		name = normalizeRecordName(name, zoneID)

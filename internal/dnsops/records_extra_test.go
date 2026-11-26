@@ -45,6 +45,37 @@ func TestPrepareRecordContent_TypeMatrix(t *testing.T) {
 	}
 }
 
+// TestPrepareRecordContent_LUA pins the LUA branch of the wire codec: the
+// optional scope keyword is canonicalised to uppercase (a POOL name after ':'
+// is preserved verbatim), the QTYPE is uppercased, and a bare script segment
+// is auto-quoted while already-quoted segments — single or multiple — pass
+// through byte-identical.
+func TestPrepareRecordContent_LUA(t *testing.T) {
+	cases := []struct {
+		name     string
+		rtype    string
+		content  string
+		priority int
+		wantC    string
+		wantP    int
+	}{
+		{"LUA bare script auto-quoted and qtype uppercased", "LUA", `a pickclosest({'192.0.2.1'})`, 0, `A "pickclosest({'192.0.2.1'})"`, 0},
+		{"LUA multiple quoted segments preserved", "LUA", `A "p1" "p2"`, 0, `A "p1" "p2"`, 0},
+		{"LUA scope keyword canonicalised", "LUA", `all a "s"`, 0, `ALL A "s"`, 0},
+	}
+	for _, c := range cases {
+		gotC, gotP, err := PrepareRecordContent(c.rtype, c.content, c.priority)
+		if err != nil {
+			t.Fatalf("%s: PrepareRecordContent(%s, %q, %d): %v",
+				c.name, c.rtype, c.content, c.priority, err)
+		}
+		if gotC != c.wantC || gotP != c.wantP {
+			t.Errorf("%s: PrepareRecordContent(%s, %q, %d) = (%q, %d), want (%q, %d)",
+				c.name, c.rtype, c.content, c.priority, gotC, gotP, c.wantC, c.wantP)
+		}
+	}
+}
+
 // TestCreateZone_NilUserAndPDNSErrors covers the in-process caller path and
 // the PowerDNS failure path (audit must NOT be written when the create
 // fails).

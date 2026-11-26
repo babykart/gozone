@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -44,6 +45,10 @@ type recordTypeSpec struct {
 	// quote-aware so a value already quoted — possibly containing spaces —
 	// survives untouched.
 	quotedFieldIndices []int
+	// lua marks the PowerDNS LUA dynamic record type, whose content is
+	// "[scope] <QTYPE> <script>" (a query type plus the Lua source that
+	// computes the answer). Normalised by NormalizeLUAContent.
+	lua bool
 }
 
 var recordTypeSpecs = map[string]recordTypeSpec{
@@ -60,6 +65,7 @@ var recordTypeSpecs = map[string]recordTypeSpec{
 	"NAPTR": {fqdnTarget: true},
 	"SOA":   {fqdnFieldIndices: []int{0, 1}},
 	"RP":    {fqdnFieldIndices: []int{0, 1}},
+	"LUA":   {lua: true},
 	"MINFO": {fqdnFieldIndices: []int{0, 1}},
 	"NSEC":  {fqdnFieldIndices: []int{0}},
 	"CAA":   {quotedFieldIndices: []int{2}},
@@ -95,6 +101,83 @@ func TypeWireFields(recordType string) int {
 // double quotes (TXT, SPF).
 func TypeIsQuoted(recordType string) bool {
 	return specFor(recordType).quoted
+}
+
+// TypeIsLUA reports whether recordType is a PowerDNS LUA dynamic record,
+// whose content carries a query type and the Lua script that computes the
+// answer ("[scope] <QTYPE> <script>"). Normalised by NormalizeLUAContent.
+func TypeIsLUA(recordType string) bool {
+	return specFor(recordType).lua
+}
+
+// luaScopePattern matches the optional LUA record scope: the keyword ALL,
+// SELF or ONE, or POOL:<name> with a non-empty name. Matching is
+// case-insensitive; the pool name after ':' is preserved verbatim by the
+// codec.
+var luaScopePattern = regexp.MustCompile(`^(?i:ALL|SELF|ONE|POOL:\S+)$`)
+
+// IsLUAScope reports whether token is a LUA record scope keyword (ALL, SELF,
+// ONE or POOL:<name> with a non-empty name), matched case-insensitively.
+// Exported so the validators package shares one definition of the wire
+// grammar with the codec.
+func IsLUAScope(token string) bool {
+	return luaScopePattern.MatchString(token)
+}
+
+// canonicalLUAScope uppercases the scope keyword — only the part before the
+// first ':', so a POOL name keeps its original casing ("pool:BluePool"
+// becomes "POOL:BluePool").
+func canonicalLUAScope(token string) string {
+	if i := strings.IndexByte(token, ':'); i >= 0 {
+		return strings.ToUpper(token[:i]) + token[i:]
+	}
+	return strings.ToUpper(token)
+}
+
+// NormalizeLUAContent canonicalises the wire content of a PowerDNS LUA
+// record: "[scope] <QTYPE> <script>". The optional scope keyword (ALL, SELF,
+// ONE, POOL:<name>) is matched case-insensitively and canonicalised to
+// uppercase — a pool name after ':' is preserved verbatim — and the query
+// type is uppercased. The script is carried as one or more double-quoted
+// character-strings: a remainder without any double quote is a single bare
+// script and is quoted whole (with the same escaping as quoteFieldIfNeeded),
+// while multiple already-quoted segments pass through untouched. Per-word
+// quoting of a bare script would corrupt the Lua source, because PowerDNS 5
+// concatenates adjacent quoted segments without whitespace. Validation
+// (internal/validators) rejects ambiguous bare/quoted mixtures and malformed
+// quoting before the codec runs, and empty content passes through.
+func NormalizeLUAContent(content string) string {
+	if content == "" {
+		return content
+	}
+	tokens := splitQuotedFields(content)
+	if len(tokens) < 2 {
+		return content
+	}
+	idx := 0
+	if len(tokens) >= 3 && IsLUAScope(tokens[0]) {
+		tokens[0] = canonicalLUAScope(tokens[0])
+		idx = 1
+	}
+	tokens[idx] = strings.ToUpper(tokens[idx])
+	rest := tokens[idx+1:]
+	allQuoted := true
+	for _, tok := range rest {
+		if !strings.HasPrefix(tok, `"`) {
+			allQuoted = false
+			break
+		}
+	}
+	if !allQuoted {
+		// A single bare script — quote it whole. A multi-token bare
+		// remainder (spaces inside braces or function calls) is still ONE
+		// script: rejoin it with single spaces, never quote it per word.
+		rest = []string{quoteFieldIfNeeded(strings.Join(rest, " "))}
+	}
+	out := make([]string, 0, idx+1+len(rest))
+	out = append(out, tokens[:idx+1]...)
+	out = append(out, rest...)
+	return strings.Join(out, " ")
 }
 
 // TypeIsFQDNTarget reports whether recordType's content is (or ends with) a
@@ -398,6 +481,10 @@ type RecordTypeRule struct {
 	// QuotedFieldIndices lists the field positions that are character-strings
 	// the wire format requires quoted (e.g. CAA value = [2]).
 	QuotedFieldIndices []int `json:"quoted_field_indices,omitempty"`
+	// Lua is true for PowerDNS LUA dynamic records, whose content is
+	// "[scope] <QTYPE> <script>" — the query type plus the quoted Lua
+	// character-strings evaluated on the DNS path.
+	Lua bool `json:"lua,omitempty"`
 }
 
 // RecordTypeRules returns the normalisation rules for every known record
@@ -411,6 +498,7 @@ func RecordTypeRules() map[string]RecordTypeRule {
 			FQDNTarget:         spec.fqdnTarget,
 			FQDNFieldIndices:   spec.fqdnFieldIndices,
 			QuotedFieldIndices: spec.quotedFieldIndices,
+			Lua:                spec.lua,
 		}
 	}
 	return rules

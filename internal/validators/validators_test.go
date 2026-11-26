@@ -483,7 +483,7 @@ func TestValidateRecordPriority(t *testing.T) {
 func TestValidateRecordType_AllWhitelisted(t *testing.T) {
 	for _, rt := range []string{
 		"A", "AAAA", "AFSDB", "ALIAS", "CAA", "CERT", "CNAME",
-		"DNAME", "DNSKEY", "DS", "HINFO", "KEY", "LOC", "MINFO",
+		"DNAME", "DNSKEY", "DS", "HINFO", "KEY", "LOC", "LUA", "MINFO",
 		"MX", "NAPTR", "NS", "NSEC", "NSEC3", "NSEC3PARAM",
 		"OPENPGPKEY", "PTR", "RP", "RRSIG", "SOA", "SPF", "SRV",
 		"SSHFP", "TLSA", "TXT", "URI",
@@ -944,6 +944,66 @@ func TestValidateRecordContent_BareSingleLabelTargets(t *testing.T) {
 			}
 			if c.wantErr && err != nil && !strings.Contains(err.Error(), "single label") {
 				t.Errorf("error should name the single-label problem, got: %v", err)
+			}
+		})
+	}
+}
+
+// TestValidateRecordContent_LUA validates the PowerDNS LUA record grammar:
+// "[scope] <QTYPE> <script-segment>{1,}". The scope is one of ALL, SELF, ONE
+// or POOL:<name> (case-insensitive; a POOL name must be non-empty); the QTYPE
+// is any whitelisted record type, LUA itself included (config scripts). A
+// script remainder with no double quotes at all is ONE bare segment that the
+// codec auto-quotes whole; multiple segments are legal only when every one of
+// them is quoted — bare text mixed with quoted segments is ambiguous and
+// rejected, because PowerDNS 5 concatenates adjacent quoted segments without
+// whitespace and per-word quoting would corrupt the Lua source.
+func TestValidateRecordContent_LUA(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		wantErr     bool
+		errContains string
+	}{
+		{"quoted script", `A "ifportup(443, {'192.0.2.1'})"`, false, ""},
+		{"lowercase scope and qtype, single bare segment", `all a pickclosest({'192.0.2.1'})`, false, ""},
+		// A remainder containing NO double quotes is ONE bare segment (the
+		// tokenizer cannot split it further): the codec auto-quotes it WHOLE,
+		// so the wire form becomes `A "foo bar"` — never per-word quoting,
+		// which PowerDNS 5 would concatenate without whitespace, corrupting
+		// the Lua source.
+		{"bare multi-word script is one segment", `A foo bar`, false, ""},
+		{"pool scope", `POOL:eu a "ret"`, false, ""},
+		{"inner type LUA for config scripts", `LUA "settings={}"`, false, ""},
+		{"multiple quoted segments", `A "part1" "part2"`, false, ""},
+		{"SELF scope with TXT qtype", `SELF TXT ";return 'x' .. 'y'"`, false, ""},
+		{"mixed quoted and bare segments are ambiguous", `A "part1" foo`, true, "quoted segments"},
+		{"scope but no record type", `ALL "x"`, true, ""},
+		{"unknown qtype", `BOGUS "x"`, true, ""},
+		{"unterminated quote", `A "unclosed`, true, ""},
+		{"empty quoted script", `A ""`, true, ""},
+		{"empty content", ``, true, "must not be empty"},
+		{"POOL scope with empty name", `POOL: a "x"`, true, ""},
+		// Whitespace-only content tokenizes to zero tokens: it must be a
+		// 400-grade grammar error, not an index panic (regression).
+		{"spaces only", `   `, true, "must include a record type"},
+		{"tabs only", "\t\t", true, "must include a record type"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecordContent("LUA", tt.content)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateRecordContent(LUA, %q) error = %v, wantErr = %v", tt.content, err, tt.wantErr)
+			}
+			if tt.wantErr {
+				// The rejection must come from the LUA grammar, not from the
+				// default "not implemented" fallback for unknown types.
+				if strings.Contains(err.Error(), "content validation is not implemented") {
+					t.Errorf("ValidateRecordContent(LUA, %q): LUA grammar not implemented, got fallback error %q", tt.content, err)
+				}
+				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+					t.Errorf("ValidateRecordContent(LUA, %q) error = %q, want it to contain %q", tt.content, err, tt.errContains)
+				}
 			}
 		})
 	}

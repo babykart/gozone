@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/babykart/gozone/internal/database"
+	"github.com/babykart/gozone/internal/dnsops"
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
@@ -430,6 +431,17 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+	// administrators may write them. This direct path bypasses the dnsops
+	// service, so the gate runs here — before any PowerDNS call.
+	user := middleware.GetUser(r)
+	for _, rs := range rrsets {
+		if err := dnsops.RequireLuaRecordWriter(user, rs.Type); err != nil {
+			h.renderErrorStatus(w, r, http.StatusForbidden, "Only DNS administrators can manage LUA records")
+			return
+		}
+	}
+
 	// Merge into the zone's existing records instead of REPLACing them: a
 	// template applied to a live zone used to silently wipe every record of
 	// the RRSets it touches (apex TXT verification records, existing MX
@@ -466,7 +478,6 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user := middleware.GetUser(r)
 	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "apply_template", Details: fmt.Sprintf("Applied template %s", templateIDStr)}); err != nil {
 		logger.Error("failed to log activity", "error", err)
 	}

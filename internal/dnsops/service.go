@@ -14,6 +14,7 @@ package dnsops
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/babykart/gozone/internal/database"
 	"github.com/babykart/gozone/internal/models"
@@ -97,6 +98,28 @@ func userIDOf(user *models.User) int64 {
 // in-handler admin check) rather than inventing a new failure mode. Every
 // real transport authenticates before the handler runs.
 func requireAdmin(user *models.User) error {
+	if user == nil || user.CanManageDNS() {
+		return nil
+	}
+	return ErrForbidden
+}
+
+// RequireLuaRecordWriter enforces the LUA-record write gate: a LUA RRSet's
+// content is executable Lua that the PowerDNS process evaluates on the DNS
+// path, so writing one is code execution on the DNS server, not data entry.
+// Only DNS administrators (admins and operators — CanManageDNS) may write
+// LUA records; a plain user holding a group grant on the zone must not be
+// able to supply code through it. Every write path calls this — the service
+// methods (defence-in-depth for REST/MCP) and the web handlers that bypass
+// the service — so the invariant holds regardless of transport.
+//
+// A nil user designates an in-process caller (tests), matching the
+// requireAdmin/authorizeZone semantics: it passes the gate. Any other
+// record type passes for every user.
+func RequireLuaRecordWriter(user *models.User, rrsetType string) error {
+	if strings.ToUpper(rrsetType) != "LUA" {
+		return nil
+	}
 	if user == nil || user.CanManageDNS() {
 		return nil
 	}

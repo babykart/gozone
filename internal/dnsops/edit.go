@@ -71,6 +71,9 @@ func (s *Service) EditRecord(ctx context.Context, user *models.User, zoneID stri
 	if err := s.authorizeZone(ctx, user, zoneID); err != nil {
 		return nil, models.RecordInfo{}, err
 	}
+	if err := RequireLuaRecordWriter(user, in.RRSet.Type); err != nil {
+		return nil, models.RecordInfo{}, err
+	}
 
 	// Serialize the fetch→merge→PATCH sequence against concurrent writers on
 	// the same zone, including writers served by another GoZone instance.

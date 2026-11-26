@@ -152,7 +152,7 @@ func (s *Service) DeleteZone(ctx context.Context, user *models.User, zoneID stri
 func RecordTypes() []string {
 	return []string{
 		"A", "AAAA", "AFSDB", "ALIAS", "CAA", "CERT", "CNAME",
-		"DNAME", "DNSKEY", "DS", "HINFO", "KEY", "LOC", "MINFO",
+		"DNAME", "DNSKEY", "DS", "HINFO", "KEY", "LOC", "LUA", "MINFO",
 		"MX", "NAPTR", "NS", "NSEC", "NSEC3", "NSEC3PARAM",
 		"OPENPGPKEY", "PTR", "RP", "RRSIG", "SOA", "SPF", "SRV",
 		"SSHFP", "TLSA", "TXT", "URI",

@@ -426,3 +426,69 @@ func TestQuoteContentFields(t *testing.T) {
 		t.Error("TXT (whole-content quoting) and A must not declare per-field quoting")
 	}
 }
+
+// TestTypeIsLUA mirrors TestTypeIsQuoted for the LUA codec gate.
+func TestTypeIsLUA(t *testing.T) {
+	for _, tc := range []struct {
+		rtype string
+		want  bool
+	}{
+		{"LUA", true},
+		{"TXT", false},
+		{"A", false},
+		{"", false},
+	} {
+		if got := TypeIsLUA(tc.rtype); got != tc.want {
+			t.Errorf("TypeIsLUA(%q) = %t, want %t", tc.rtype, got, tc.want)
+		}
+	}
+}
+
+// TestNormalizeLUAContent pins the wire canonicalisation of PowerDNS LUA
+// records: "[scope] <QTYPE> <script-segment>{1,}". The optional scope keyword
+// (ALL, SELF, ONE, POOL:<name>) is matched case-insensitively and canonicalised
+// to uppercase, while a pool name after ':' is preserved verbatim. The QTYPE
+// is uppercased. A single bare script segment is auto-quoted with the same
+// escaping as quoteFieldIfNeeded; already-quoted segments — one or several —
+// pass through untouched, because PowerDNS 5 concatenates adjacent quoted
+// segments without whitespace and per-word quoting would corrupt the Lua
+// source.
+func TestNormalizeLUAContent(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"single quoted segment unchanged", `A "pickclosest({'192.0.2.1','192.0.2.2'})"`, `A "pickclosest({'192.0.2.1','192.0.2.2'})"`},
+		{"single bare segment auto-quoted", `A pickclosest({'192.0.2.1'})`, `A "pickclosest({'192.0.2.1'})"`},
+		{"bare segment with spaces kept whole", `a ifportup(443, {'192.0.2.1'})`, `A "ifportup(443, {'192.0.2.1'})"`},
+		{"scope keyword uppercased", `all a "script"`, `ALL A "script"`},
+		{"pool name preserved verbatim", `pool:BluePool a "ret"`, `POOL:BluePool A "ret"`},
+		{"multiple quoted segments unchanged", `A "part1" "part2"`, `A "part1" "part2"`},
+		{"canonical form idempotent", `SELF TXT ";return qname:toString()"`, `SELF TXT ";return qname:toString()"`},
+		{"bare segment after inner type", `TXT script(x)`, `TXT "script(x)"`},
+		{"bare remainder escapes quotes", `a return "x"`, `A "return \"x\""`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := NormalizeLUAContent(c.content); got != c.want {
+				t.Errorf("NormalizeLUAContent(%q) = %q, want %q", c.content, got, c.want)
+			}
+		})
+	}
+}
+
+// TestRecordTypeRules_LUA pins the machine-readable LUA rule surface exposed
+// through the MCP gozone://record-types resource: an agent must be able to
+// tell from RecordTypeRules that LUA carries custom normalisation beyond the
+// plain type flags (the exact scope/qtype/script grammar lives in the
+// validators and docs/API.md).
+func TestRecordTypeRules_LUA(t *testing.T) {
+	rule, ok := RecordTypeRules()["LUA"]
+	if !ok {
+		t.Fatal(`RecordTypeRules() has no "LUA" entry`)
+	}
+	if !rule.Lua {
+		t.Errorf("RecordTypeRule.Lua = false for LUA, want true (rule: %+v)", rule)
+	}
+}

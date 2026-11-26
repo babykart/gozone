@@ -11,6 +11,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/babykart/gozone/internal/models"
 )
 
 // rfc1035Label validates a single DNS label for use in a zone name or other
@@ -239,7 +241,7 @@ func ValidateZoneKind(kind string) error {
 var recordTypeWhitelist = map[string]bool{
 	"A": true, "AAAA": true, "AFSDB": true, "ALIAS": true, "CAA": true,
 	"CERT": true, "CNAME": true, "DNAME": true, "DNSKEY": true, "DS": true,
-	"HINFO": true, "KEY": true, "LOC": true, "MINFO": true, "MX": true,
+	"HINFO": true, "KEY": true, "LOC": true, "LUA": true, "MINFO": true, "MX": true,
 	"NAPTR": true, "NS": true, "NSEC": true, "NSEC3": true, "NSEC3PARAM": true,
 	"OPENPGPKEY": true, "PTR": true, "RP": true, "RRSIG": true, "SOA": true,
 	"SPF": true, "SRV": true, "SSHFP": true, "TLSA": true, "TXT": true,
@@ -526,6 +528,8 @@ func validateRRSIGTime(s, name string) error {
 //   - MX: priority + FQDN, or just FQDN (priority handled separately)
 //   - TXT, SPF: free text (quoted strings allowed)
 //   - SOA: exactly 7 fields with valid 32-bit unsigned serial/refresh/retry/expire/minimum, all > 0
+//   - LUA: PowerDNS dynamic record — "[scope] <QTYPE> <script>" (see
+//     validateLUAContent)
 //
 // All other whitelisted record types (AFSDB, CERT, DNSKEY, DS, HINFO, KEY, LOC,
 // NAPTR, NSEC, NSEC3, NSEC3PARAM, OPENPGPKEY, RP, RRSIG, SSHFP, TLSA, URI) are
@@ -918,6 +922,9 @@ func ValidateRecordContent(recordType, content string) error {
 			return fmt.Errorf("LOC content must contain a cardinal direction (N, S, E or W)")
 		}
 		return nil
+	case "LUA":
+		// PowerDNS dynamic record: "[scope] <QTYPE> <script>".
+		return validateLUAContent(content)
 	default:
 		return fmt.Errorf("content validation is not implemented for record type %q", recordType)
 	}
@@ -940,19 +947,22 @@ func ValidateRecordTTL(ttl int) error {
 	return nil
 }
 
-// splitQuotedTokens splits content into tokens separated by spaces AND tabs.
-// A token is either a bare run or a double-quoted string. Escape handling
-// mirrors the wire codec in internal/models/recordtype.go
-// (splitQuotedFields/quoteFieldIfNeeded): backslash escapes the next byte
-// ONLY inside a quoted string (\" is an escaped literal quote, \\ a literal
-// backslash); in a bare run a backslash is an ordinary byte and any quote
-// character is an error. A bare-run escape for a separator would otherwise
-// validate here but split into two fields at the wire codec, producing
-// content PowerDNS can reject. Malformed quoting — an unterminated quote, a
-// quote glued inside or onto a bare token, a non-whitespace byte glued after
-// a closing quote, or an empty quoted string — is an error rather than a
-// silent re-tokenization.
-func splitQuotedTokens(content string) ([]string, error) {
+// splitLUARawTokens splits content into tokens separated by spaces AND tabs,
+// PRESERVING the surrounding double quotes of quoted strings, so callers that
+// must tell a quoted string from a bare token (the LUA grammar) can. It is
+// the shared tokenizer: splitQuotedTokens is a thin adapter that strips the
+// quotes for its legacy CAA/HINFO callers. A token is either a bare run or a
+// double-quoted string. Escape handling mirrors the wire codec in
+// internal/models/recordtype.go (splitQuotedFields/quoteFieldIfNeeded):
+// backslash escapes the next byte ONLY inside a quoted string (\" is an
+// escaped literal quote, \\ a literal backslash); in a bare run a backslash
+// is an ordinary byte and any quote character is an error. A bare-run escape
+// for a separator would otherwise validate here but split into two fields at
+// the wire codec, producing content PowerDNS can reject. Malformed quoting —
+// an unterminated quote, a quote glued inside or onto a bare token, a
+// non-whitespace byte glued after a closing quote, or an empty quoted
+// string — is an error rather than a silent re-tokenization.
+func splitLUARawTokens(content string) ([]string, error) {
 	var tokens []string
 	i := 0
 	for i < len(content) {
@@ -960,33 +970,30 @@ func splitQuotedTokens(content string) ([]string, error) {
 		case c == ' ' || c == '\t':
 			i++
 		case c == '"':
+			start := i
 			i++
-			var sb strings.Builder
 			closed := false
 			for i < len(content) && !closed {
 				switch inner := content[i]; {
 				case inner == '\\' && i+1 < len(content):
-					sb.WriteByte(inner)
-					sb.WriteByte(content[i+1])
 					i += 2
 				case inner == '"':
 					closed = true
 					i++
 				default:
-					sb.WriteByte(inner)
 					i++
 				}
 			}
 			if !closed {
 				return nil, fmt.Errorf("unterminated quoted string")
 			}
-			if sb.Len() == 0 {
+			if i-start == 2 {
 				return nil, fmt.Errorf("quoted string must not be empty")
 			}
 			if i < len(content) && content[i] != ' ' && content[i] != '\t' {
 				return nil, fmt.Errorf("quoted strings must be separated by whitespace")
 			}
-			tokens = append(tokens, sb.String())
+			tokens = append(tokens, content[start:i])
 		default:
 			start := i
 			for i < len(content) && content[i] != ' ' && content[i] != '\t' && content[i] != '"' {
@@ -999,6 +1006,76 @@ func splitQuotedTokens(content string) ([]string, error) {
 		}
 	}
 	return tokens, nil
+}
+
+// splitQuotedTokens splits content into tokens separated by spaces AND tabs,
+// returning the CONTENT of each double-quoted string with its surrounding
+// quotes stripped (escaped bytes inside are kept verbatim). It is an adapter
+// over splitLUARawTokens, which owns the scanning and error semantics.
+func splitQuotedTokens(content string) ([]string, error) {
+	raw, err := splitLUARawTokens(content)
+	if err != nil {
+		return nil, err
+	}
+	tokens := make([]string, len(raw))
+	for i, tok := range raw {
+		// A bare token can never start or end with a quote (the scanner
+		// errors on quotes inside or glued onto bare runs), so a token
+		// bracketed by quotes is exactly one quoted string.
+		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
+			tok = tok[1 : len(tok)-1]
+		}
+		tokens[i] = tok
+	}
+	return tokens, nil
+}
+
+// validateLUAContent checks the PowerDNS LUA record grammar:
+// "[scope] <QTYPE> <script>". The optional scope is ALL, SELF, ONE or
+// POOL:<name> (case-insensitive, non-empty pool name — models.IsLUAScope is
+// the shared definition). The query type must be a whitelisted record type,
+// LUA itself included (config scripts). The script is one or more segments:
+// a remainder without any double quote is ONE bare script (whitespace
+// included) that the codec auto-quotes whole; multiple segments are legal
+// only when every segment is quoted. Mixing quoted segments with bare text
+// is ambiguous and rejected: PowerDNS 5 concatenates adjacent quoted
+// segments without whitespace, so any per-word quoting would corrupt the
+// Lua source.
+func validateLUAContent(content string) error {
+	tokens, err := splitLUARawTokens(content)
+	if err != nil {
+		return fmt.Errorf("LUA content: %w", err)
+	}
+	if len(tokens) == 0 {
+		return fmt.Errorf("LUA content must include a record type and the Lua script")
+	}
+	idx := 0
+	if len(tokens) >= 2 && models.IsLUAScope(tokens[0]) {
+		if len(tokens) == 2 {
+			return fmt.Errorf("LUA content must include a record type after the scope %q", tokens[0])
+		}
+		idx = 1
+	}
+	if err := ValidateRecordType(tokens[idx]); err != nil {
+		return fmt.Errorf("LUA record type: %w", err)
+	}
+	rest := tokens[idx+1:]
+	if len(rest) == 0 {
+		return fmt.Errorf("LUA content must include the Lua script")
+	}
+	if len(rest) == 1 {
+		return nil
+	}
+	bare := 0
+	for _, tok := range rest {
+		if !strings.HasPrefix(tok, `"`) {
+			bare++
+		}
+	}
+	if bare > 0 && bare < len(rest) {
+		return fmt.Errorf("LUA script segments must all be quoted when quoted segments are used; bare text mixed with quoted segments is ambiguous: %q", content)
+	}
+	return nil
 }
 
 // ValidateRecordPriority checks that a priority value is valid for the given

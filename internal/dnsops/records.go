@@ -119,10 +119,12 @@ func (e *PriorityConflictError) Error() string {
 // PrepareRecordContent normalises record content for the PDNS PATCH API,
 // returning the wire content and the value to store in RecordInfo.Priority.
 // MX/SRV priority is embedded in the content (and the separate Priority
-// element cleared, since PDNS rejects it); TXT/SPF content is quoted. When
-// MX/SRV content already embeds a priority that conflicts with the provided
-// one, it returns a *PriorityConflictError and zero values for content and
-// priority. See the codec in internal/models for the per-type rules.
+// element cleared, since PDNS rejects it); TXT/SPF content is quoted; LUA
+// content is canonicalised (scope keyword and query type uppercased, a bare
+// script quoted whole). When MX/SRV content already embeds a priority that
+// conflicts with the provided one, it returns a *PriorityConflictError and
+// zero values for content and priority. See the codec in internal/models for
+// the per-type rules.
 func PrepareRecordContent(recordType, content string, priority int) (string, int, error) {
 	switch {
 	case models.TypeHasPriority(recordType):
@@ -149,6 +151,10 @@ func PrepareRecordContent(recordType, content string, priority int) (string, int
 		// requires quoted; already-quoted fields (possibly with spaces)
 		// pass through untouched.
 		return models.QuoteContentFields(content, models.QuotedFieldIndices(recordType)), priority, nil
+	case models.TypeIsLUA(recordType):
+		// LUA: "[scope] <QTYPE> <script>" — canonicalise the scope keyword
+		// and the query type, and quote a bare script whole.
+		return models.NormalizeLUAContent(content), priority, nil
 	default:
 		return content, priority, nil
 	}
@@ -346,6 +352,9 @@ func (s *Service) CreateRecord(ctx context.Context, user *models.User, zoneID st
 	if err := s.authorizeZone(ctx, user, zoneID); err != nil {
 		return err
 	}
+	if err := RequireLuaRecordWriter(user, rrset.Type); err != nil {
+		return err
+	}
 
 	// Serialize the fetch→merge→PATCH sequence against concurrent writers on
 	// the same zone, including writers served by another GoZone instance.
@@ -448,6 +457,9 @@ func (s *Service) UpdateRecord(ctx context.Context, user *models.User, zoneID st
 	if err := s.authorizeZone(ctx, user, zoneID); err != nil {
 		return err
 	}
+	if err := RequireLuaRecordWriter(user, rrset.Type); err != nil {
+		return err
+	}
 
 	// Serialize the snapshot→PATCH sequence against every other read-modify-
 	// write on the same zone, including writers served by another instance.
@@ -508,6 +520,9 @@ func (s *Service) UpdateRecord(ctx context.Context, user *models.User, zoneID st
 // would otherwise re-PATCH the deleted record back into existence.
 func (s *Service) DeleteRecord(ctx context.Context, user *models.User, zoneID, name, rrType string, src Source) error {
 	if err := s.authorizeZone(ctx, user, zoneID); err != nil {
+		return err
+	}
+	if err := RequireLuaRecordWriter(user, rrType); err != nil {
 		return err
 	}
 

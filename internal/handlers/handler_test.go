@@ -141,7 +141,7 @@ func TestGetRecordTypes(t *testing.T) {
 		t.Fatal("expected non-empty record types")
 	}
 
-	expected := []string{"A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT"}
+	expected := []string{"A", "AAAA", "CNAME", "LUA", "MX", "NS", "PTR", "SOA", "SRV", "TXT"}
 	for _, want := range expected {
 		found := false
 		for _, got := range types {

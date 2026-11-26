@@ -103,6 +103,19 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+	// administrators may import them. This direct path bypasses the dnsops
+	// service, so the gate runs here — before any PowerDNS call. The parsed
+	// RRSets are grouped by then, so the offending set is reported by
+	// name/type rather than by file line.
+	user := middleware.GetUser(r)
+	for _, rs := range rrsets {
+		if err := dnsops.RequireLuaRecordWriter(user, rs.Type); err != nil {
+			h.renderErrorStatus(w, r, http.StatusForbidden, fmt.Sprintf("Only DNS administrators can manage LUA records: the import contains %s %s", rs.Name, rs.Type))
+			return
+		}
+	}
+
 	// Parsing runs outside the lock; the fetch→merge→PATCH sequence itself is
 	// serialized against concurrent writers on the same zone (web
 	// create/update, batch, REST, MCP, imports on other instances). Without
@@ -154,7 +167,6 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user := middleware.GetUser(r)
 	logger.Info("Zone imported", "zone", zoneID, "format", format, "mode", mode, "count", len(rrsets), "user", user.Username)
 
 	// A single summary entry instead of one activity_logs row per RRSet: a

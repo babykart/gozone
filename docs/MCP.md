@@ -140,7 +140,7 @@ GoZone context:
 | URI | MIME | Content |
 |---|---|---|
 | `gozone://zones/{zone}` (template) | `text/dns` | Complete BIND export of the zone (RFC 1035: `$ORIGIN`, `$TTL`, records sorted SOA→NS→name; disabled records omitted). `{zone}` = the canonical zone ID returned by `list_zones` (any casing accepted, canonicalised). Access requires a group grant (or an admin key) — refused fail-closed before any PowerDNS call. Beyond 1 MiB the content is **explicitly truncated** with a banner pointing at `GET /api/v1/zones/{zone}/export?format=bind` (API-key reachable) for the full export. |
-| `gozone://record-types` | `application/json` | JSON map of every supported type to its normalisation rules: separate `priority` field (MX/SRV), quoted content (TXT/SPF), FQDN target, FQDN/quoted field indices. Read this before creating or updating records. |
+| `gozone://record-types` | `application/json` | JSON map of every supported type to its normalisation rules: separate `priority` field (MX/SRV), quoted content (TXT/SPF), FQDN target, FQDN/quoted field indices, and a `lua` flag for PowerDNS LUA dynamic records whose content is normalised as `[scope] <QTYPE> "<script segments>"` (scope keyword and query type uppercased, pool name and script segments preserved). Read this before creating or updating records. |
 
 ## Prompts
 

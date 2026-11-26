@@ -2850,3 +2850,65 @@ func TestAPIDeleteRecord_PatchStage404IsRecordNotFound(t *testing.T) {
 		t.Errorf("PATCH-stage 404 must map to code %s, got %s", ErrCodeRecordNotFound, resp.Code)
 	}
 }
+
+// TestAPICreateRecord_LUA pins the REST acceptance of a PowerDNS LUA dynamic
+// record: the wire form "[scope] <QTYPE> \"<script>\"" is normalised by
+// models.NormalizeLUAContent — the query type is uppercased, the quoted
+// script passes through untouched — before the RRSet reaches PowerDNS.
+func TestAPICreateRecord_LUA(t *testing.T) {
+	t.Parallel()
+	var sent []models.RRSet
+	h, pdnsSrv := newTestHandlerWithPDNS(t, captureRRSets(t, &sent))
+	defer pdnsSrv.Close()
+
+	body := `{"name":"www.example.com.","type":"LUA","ttl":3600,"records":[{"content":"a \"pickclosest({'192.0.2.1'})\""}]}`
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
+	r.SetPathValue("zone_id", "example.com.")
+	h.APICreateRecord(w, r)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
+	}
+	if len(sent) != 1 || len(sent[0].Records) != 1 {
+		t.Fatalf("expected 1 rrset with 1 record sent to PDNS, got %+v", sent)
+	}
+	if got := sent[0].Type; got != "LUA" {
+		t.Errorf("PDNS received type=%q, want %q", got, "LUA")
+	}
+	if got := sent[0].Records[0].Content; got != `A "pickclosest({'192.0.2.1'})"` {
+		t.Errorf("PDNS received content=%q, want %q (QTYPE uppercased, script preserved)", got, `A "pickclosest({'192.0.2.1'})"`)
+	}
+}
+
+// TestAPICreateRecord_LUAInvalid pins the LUA grammar rejection on the REST
+// path: a script mixing a quoted segment with bare text is ambiguous
+// (PowerDNS 5 concatenates adjacent quoted segments without whitespace), so
+// the write is refused with 400 VALIDATION_ERROR before anything reaches
+// PowerDNS.
+func TestAPICreateRecord_LUAInvalid(t *testing.T) {
+	t.Parallel()
+	var sent []models.RRSet
+	h, pdnsSrv := newTestHandlerWithPDNS(t, captureRRSets(t, &sent))
+	defer pdnsSrv.Close()
+
+	body := `{"name":"www.example.com.","type":"LUA","ttl":3600,"records":[{"content":"A \"part1\" foo"}]}`
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
+	r.SetPathValue("zone_id", "example.com.")
+	h.APICreateRecord(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mixed quoted/bare LUA script, got %d (%s)", w.Code, w.Body.String())
+	}
+	var resp apiError
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if resp.Code != ErrCodeValidationError {
+		t.Errorf("expected code %s, got %s", ErrCodeValidationError, resp.Code)
+	}
+	if len(sent) != 0 {
+		t.Errorf("expected no PDNS call for invalid LUA content, got %d sent rrsets", len(sent))
+	}
+}
