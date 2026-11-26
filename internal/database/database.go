@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/babykart/gozone/internal/config"
 	"github.com/babykart/gozone/internal/logger"
@@ -471,9 +472,29 @@ func (db *DB) PurgeActivityLogs(ctx context.Context, retentionDays, batchSize in
 	return totalDeleted, nil
 }
 
+// maxLoginUsernameLen bounds the username stored in login_attempts. The column
+// is indexed and SQLite enforces no VARCHAR limit, so an unbounded value would
+// let oversized login attempts inflate the table, the index and the disk.
+// 255 matches the VARCHAR(255) of the MySQL and PostgreSQL schemas.
+const maxLoginUsernameLen = 255
+
+// truncateUTF8 cuts s to at most max bytes without splitting a UTF-8 rune.
+func truncateUTF8(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	end := max
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 // RecordLoginAttempt stores a login attempt in the login_attempts audit table.
 // userID may be 0 when the attempted username does not exist. The success flag
-// distinguishes successful from failed attempts for forensics.
+// distinguishes successful from failed attempts for forensics. username is
+// truncated to 255 bytes so the audit table cannot be inflated by oversized
+// login attempts.
 func (db *DB) RecordLoginAttempt(ctx context.Context, username, ipAddress string, userID int64, success bool) error {
 	var uid any
 	if userID > 0 {
@@ -485,7 +506,7 @@ func (db *DB) RecordLoginAttempt(ctx context.Context, username, ipAddress string
 	}
 	_, err := db.ExecContext(ctx,
 		"INSERT INTO login_attempts (username, user_id, ip_address, success) VALUES (?, ?, ?, ?)",
-		username, uid, ipAddress, successInt,
+		truncateUTF8(username, maxLoginUsernameLen), uid, ipAddress, successInt,
 	)
 	return err
 }

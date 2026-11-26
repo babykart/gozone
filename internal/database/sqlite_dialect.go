@@ -305,7 +305,7 @@ func (s *sqliteDialect) Migrations() []string {
 		`ALTER TABLE users ADD COLUMN locked_until DATETIME`,
 		`CREATE TABLE IF NOT EXISTS login_attempts (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			username TEXT NOT NULL,
+			username TEXT NOT NULL CHECK (length(CAST(username AS BLOB)) <= 255),
 			user_id INTEGER,
 			ip_address TEXT NOT NULL DEFAULT '',
 			success INTEGER NOT NULL DEFAULT 0,

@@ -3,10 +3,12 @@ package database
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func newLoginAttemptsTestDB(t *testing.T) *DB {
@@ -62,6 +64,105 @@ func TestRecordLoginAttempt_WithUserID(t *testing.T) {
 	}
 	if success != 1 {
 		t.Errorf("expected success=1, got %d", success)
+	}
+}
+
+// abbreviate shortens a possibly huge string for failure output so a 1 MiB
+// username does not flood the test log.
+func abbreviate(s string) string {
+	const max = 24
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
+
+// TestRecordLoginAttempt_TruncatesUsername is the regression test for the H1
+// disk-fill vector: an unauthenticated client controls the login username, so
+// RecordLoginAttempt must bound it to 255 bytes (rune-safe) before INSERT.
+// Inputs within the bound are stored byte-for-byte.
+func TestRecordLoginAttempt_TruncatesUsername(t *testing.T) {
+	cases := []struct {
+		name     string
+		username string
+		want     string // exact expected stored value
+	}{
+		{
+			name:     "exactly 255 ASCII bytes stored unchanged",
+			username: strings.Repeat("a", 255),
+			want:     strings.Repeat("a", 255),
+		},
+		{
+			name:     "300 ASCII bytes truncated to 255",
+			username: strings.Repeat("a", 300),
+			want:     strings.Repeat("a", 255),
+		},
+		{
+			name:     "1 MiB username truncated to 255",
+			username: strings.Repeat("a", 1<<20),
+			want:     strings.Repeat("a", 255),
+		},
+		{
+			// 253 ASCII bytes + one 3-byte rune = 256 bytes total: the
+			// 255-byte cut lands 2 bytes into the rune. A rune-safe
+			// truncation must backtrack past the partial rune instead of
+			// storing invalid UTF-8. (Pure 3-byte-rune repetition would
+			// hide a broken backtrack loop: 255 = 85x3 lands exactly on a
+			// rune boundary.)
+			name:     "rune straddling the 255-byte cut is dropped whole",
+			username: strings.Repeat("a", 253) + "€",
+			want:     strings.Repeat("a", 253),
+		},
+		{
+			name:     "short username unchanged",
+			username: "alice",
+			want:     "alice",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newLoginAttemptsTestDB(t)
+			ctx := context.Background()
+
+			if err := db.RecordLoginAttempt(ctx, tc.username, "1.2.3.4", 0, false); err != nil {
+				t.Fatalf("RecordLoginAttempt(%d-byte username): %v", len(tc.username), err)
+			}
+
+			// Fresh test DB per case, so exactly one row exists.
+			var stored string
+			if err := db.QueryRowContext(ctx, "SELECT username FROM login_attempts").Scan(&stored); err != nil {
+				t.Fatalf("select username: %v", err)
+			}
+			if !utf8.ValidString(stored) {
+				t.Errorf("stored username is not valid UTF-8: %q", abbreviate(stored))
+			}
+			if len(stored) > 255 {
+				t.Errorf("stored username length = %d bytes, want <= 255", len(stored))
+			}
+			if stored != tc.want {
+				t.Errorf("stored username mismatch: got %d bytes (%q), want %d bytes (%q)",
+					len(stored), abbreviate(stored), len(tc.want), abbreviate(tc.want))
+			}
+		})
+	}
+}
+
+// TestLoginAttemptsSchemaRejectsOversizedUsername pins the defense-in-depth
+// schema bound on login_attempts.username: even a writer bypassing
+// RecordLoginAttempt must not bloat the table. The SQLite schema enforces it
+// with CHECK (length(CAST(username AS BLOB)) <= 255); MySQL (strict SQL mode,
+// the server default) and PostgreSQL reject the same insert via the
+// VARCHAR(255) column type, so this assertion holds across the dialect matrix.
+func TestLoginAttemptsSchemaRejectsOversizedUsername(t *testing.T) {
+	db := newLoginAttemptsTestDB(t)
+	ctx := context.Background()
+
+	_, err := db.ExecContext(ctx,
+		"INSERT INTO login_attempts (username, ip_address) VALUES (?, ?)",
+		strings.Repeat("a", 300), "1.2.3.4",
+	)
+	if err == nil {
+		t.Error("expected schema to reject a 300-byte username, got nil error")
 	}
 }
 
