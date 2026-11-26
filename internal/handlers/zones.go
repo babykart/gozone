@@ -682,6 +682,12 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 	paginatedRows, recordPageInfo := paginate(rows, recordPage, recordPerPage)
 
 	logPage, logPerPage := parseLogPaginationParams(r, 10)
+	// Same clamp as the record table above and the global activity page: an
+	// explicit logPerPage over activityLogAllCap must not bypass the cap —
+	// only the "All" (logPerPage=0) branch was guarded.
+	if logPerPage > activityLogAllCap {
+		logPerPage = activityLogAllCap
+	}
 	logs, logTotal := h.getZoneActivityLogs(r.Context(), zoneID, logPage, logPerPage)
 	// Same clamp as getActivityLogs: the zone tab's log pagination shows the
 	// page that was fetched, never "page 1000 / 3".

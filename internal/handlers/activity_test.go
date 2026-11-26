@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/babykart/gozone/internal/models"
 )
@@ -310,5 +311,109 @@ func TestActivityPage_TruncationAbsentUnderCap(t *testing.T) {
 	}
 	if body := w.Body.String(); strings.Contains(body, "Truncated") {
 		t.Errorf("All view under the cap must not render a truncation notice, got: %s", body)
+	}
+}
+
+// TestActivityLogs_ExplicitPerPageClampedToCap pins the explicit-PerPage
+// clamp on the activity page: activityLogAllCap used to guard only the "All"
+// (PerPage=0) branch, so an explicit PerPage above the cap flowed straight
+// into the SQL LIMIT and streamed the whole visible journal — JSON snapshots
+// included — in one response. The clamp lives in ActivityPage (the query
+// helper keeps trusting its caller, same convention as the zone view's
+// record clamp), so this drives the page and reads the rendered stub: at
+// most activityLogAllCap rows come back, the newest stay first, and the
+// pagination partial sits on the clamped per-page with the uncapped total
+// (1005 rows at 1000 per page is page 1 of 2).
+func TestActivityLogs_ExplicitPerPageClampedToCap(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	admin := seedAdminUser(t, h)
+
+	// activityLogAllCap + a few extra rows, each with a distinct action and
+	// an increasing created_at so the rendered order is deterministic.
+	n := activityLogAllCap + 5
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		createdAt := base.Add(time.Duration(i) * time.Second).UTC().Format("2006-01-02 15:04:05")
+		if _, err := h.DB.Exec(
+			"INSERT INTO activity_logs (user_id, zone_id, action, details, created_at) VALUES (?, NULL, ?, ?, ?)",
+			admin.ID, fmt.Sprintf("clamprow%04d", i), fmt.Sprintf("row %d", i), createdAt,
+		); err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+
+	r := withUserContext(httptest.NewRequest(http.MethodGet, fmt.Sprintf("/activity?PerPage=%d", activityLogAllCap*2), nil), admin)
+	w := httptest.NewRecorder()
+	h.ActivityPage(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	body := w.Body.String()
+
+	// The stub prints one action per log row: exactly activityLogAllCap
+	// markers means the clamp reached the SQL LIMIT, not just the maths.
+	if got := strings.Count(body, "clamprow"); got != activityLogAllCap {
+		t.Errorf("explicit PerPage=%d must render exactly %d rows, got %d", activityLogAllCap*2, activityLogAllCap, got)
+	}
+	// Newest first: the first rendered row is the most recent seed, the
+	// kept window ends at the oldest row inside the cap, and the rows just
+	// beyond it are dropped.
+	if first := strings.Index(body, "clamprow"); first < 0 || !strings.HasPrefix(body[first:], fmt.Sprintf("clamprow%04d", n-1)) {
+		t.Errorf("the capped page must render the most recent row first (want clamprow%04d)", n-1)
+	}
+	if !strings.Contains(body, fmt.Sprintf("clamprow%04d", n-activityLogAllCap)) {
+		t.Errorf("the capped page must keep the oldest row inside the cap (clamprow%04d)", n-activityLogAllCap)
+	}
+	if strings.Contains(body, fmt.Sprintf("clamprow%04d", n-activityLogAllCap-1)) {
+		t.Errorf("the capped page must drop the rows beyond the cap (clamprow%04d)", n-activityLogAllCap-1)
+	}
+	// The pagination partial sits on the clamped value with the uncapped
+	// total: 1005 rows at 1000 per page is page 1 of 2.
+	if !strings.Contains(body, "PageInfo=1/2 PerPage=1000") {
+		t.Errorf("pagination must reflect the clamped PerPage with the uncapped total, got: %s", body)
+	}
+}
+
+// TestActivityPage_ExplicitPerPageClampRender is the handler-level companion
+// with an extreme query value: ?PerPage=1000000000 used to bypass the
+// activityLogAllCap guard entirely (only PerPage=0 was capped) and render
+// every visible row. The page must now render exactly activityLogAllCap rows
+// and the pagination partial must sit on the clamped value, proving clamp,
+// SQL LIMIT and page info stayed in sync.
+func TestActivityPage_ExplicitPerPageClampRender(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	admin := seedAdminUser(t, h)
+
+	n := activityLogAllCap + 5
+	for i := 0; i < n; i++ {
+		if _, err := h.DB.Exec(
+			"INSERT INTO activity_logs (user_id, zone_id, action, details) VALUES (?, NULL, 'clamprender', ?)",
+			admin.ID, fmt.Sprintf("row %d", i),
+		); err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+
+	r := withUserContext(httptest.NewRequest(http.MethodGet, "/activity?PerPage=1000000000", nil), admin)
+	w := httptest.NewRecorder()
+	h.ActivityPage(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	body := w.Body.String()
+
+	// The stub prints one action per row: exactly activityLogAllCap markers
+	// means the clamp reached the SQL.
+	if got := strings.Count(body, "clamprender"); got != activityLogAllCap {
+		t.Errorf("PerPage=1000000000 must render exactly %d rows, got %d", activityLogAllCap, got)
+	}
+	// The pagination partial rendered on the clamped value: 1005 rows at
+	// 1000 per page is page 1 of 2, never "PerPage=1000000000".
+	if !strings.Contains(body, "PageInfo=1/2 PerPage=1000") {
+		t.Errorf("pagination partial must reflect the clamped PerPage, got: %s", body)
 	}
 }

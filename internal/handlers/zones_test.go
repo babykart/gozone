@@ -2033,6 +2033,88 @@ func TestViewZone_AllPerPageCapped(t *testing.T) {
 	}
 }
 
+// TestViewZone_LogPerPageClampedToCap pins the zone view's log tab against
+// the same bypass the global activity page had: activityLogAllCap used to
+// guard only the "All" (logPerPage=0) branch, so an explicit
+// ?logPerPage=1000000000 streamed the zone's whole journal — JSON snapshots
+// included — in one response. The zone view now clamps any explicit
+// logPerPage to activityLogAllCap, the same convention as its own record
+// table, keeping the SQL LIMIT, the rendered rows and the log pagination
+// partial on the same value.
+func TestViewZone_LogPerPageClampedToCap(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := r.URL.Path
+		if strings.HasSuffix(path, "/metadata") {
+			w.Write([]byte(`[]`))
+			return
+		}
+		if strings.HasSuffix(path, "/cryptokeys") {
+			w.Write([]byte(`[]`))
+			return
+		}
+		if strings.Contains(path, "/servers/localhost") && !strings.Contains(path, "/zones/") {
+			w.Write([]byte(`{"id":"localhost","type":"Server","version":"4.9.0"}`))
+			return
+		}
+		w.Write([]byte(`{"id":"capped.example.com.","name":"capped.example.com.","kind":"Native","serial":2024010100,"rrsets":[]}`))
+	})
+	defer pdnsSrv.Close()
+
+	admin := seedAdminUser(t, h)
+
+	// One row over the cap, all scoped to the viewed zone. Each details text
+	// carries a distinctive marker so the rendered log section is countable.
+	n := activityLogAllCap + 1
+	for i := 0; i < n; i++ {
+		if _, err := h.DB.Exec(
+			"INSERT INTO activity_logs (user_id, zone_id, action, details) VALUES (?, 'capped.example.com.', 'zone_log_clamp', ?)",
+			admin.ID, fmt.Sprintf("zlogrow %d", i),
+		); err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+
+	// The shared zone_view stub renders records only; layer a logs-aware
+	// definition over this test's own template set so the log tab is
+	// observable (redefining a template replaces the earlier definition).
+	tmpl, err := h.Tmpl.Parse(`{{define "zone_view.html"}}View Zone: {{.Zone.Name}} Records: {{range .Records}}{{.Record.Content}} {{end}} Logs: {{range .Logs}}{{.Details}}|{{end}}{{if .LogPageInfo}} LogPageInfo={{.LogPageInfo.Current}}/{{.LogPageInfo.TotalPages}} LogPerPage={{.LogPageInfo.PerPage}} LogTotal={{.LogPageInfo.Total}}{{end}}{{end}}`)
+	if err != nil {
+		t.Fatalf("redefine zone_view stub: %v", err)
+	}
+	h.Tmpl = tmpl
+
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, admin)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/zones/capped.example.com.?logPerPage=1000000000", nil)
+	r.SetPathValue("zone_id", "capped.example.com.")
+	r = r.WithContext(ctx)
+	h.ViewZone(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	body := w.Body.String()
+
+	// Restrict the marker count to the activity-log section of the page.
+	logSection := body
+	if idx := strings.Index(body, " Logs: "); idx >= 0 {
+		logSection = body[idx:]
+	}
+	if got := strings.Count(logSection, "zlogrow"); got != activityLogAllCap {
+		t.Errorf("logPerPage=1000000000 must render exactly %d log rows, got %d", activityLogAllCap, got)
+	}
+	// The log pagination partial sits on the clamped value with the real
+	// row count: 1001 rows at 1000 per page is page 1 of 2.
+	for _, want := range []string{"LogPageInfo=1/2", "LogPerPage=1000", "LogTotal=1001"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("log pagination must reflect the clamped PerPage, output missing %q", want)
+		}
+	}
+}
+
 func TestViewZone_SortOrder(t *testing.T) {
 	t.Parallel()
 	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {

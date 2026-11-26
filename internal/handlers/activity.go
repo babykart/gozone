@@ -19,6 +19,15 @@ func (h *Handler) ActivityPage(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 
 	page, perPage := parsePaginationParams(r, 10)
+	// An explicit PerPage above activityLogAllCap is clamped to the cap, same
+	// convention as the zone view's record table: the cap used to guard only
+	// the "All" (PerPage=0) branch, so PerPage=1<<30 flowed straight into the
+	// SQL LIMIT and streamed the whole visible journal — JSON snapshots
+	// included — in one response. Clamping here keeps the truncation flag,
+	// the pagination partial and the SQL LIMIT on the same value.
+	if perPage > activityLogAllCap {
+		perPage = activityLogAllCap
+	}
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
 	action := strings.TrimSpace(r.URL.Query().Get("action"))
 	fromDate := strings.TrimSpace(r.URL.Query().Get("from"))
