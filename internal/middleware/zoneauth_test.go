@@ -545,6 +545,256 @@ func TestCheckZoneAccess_RejectsInvalidZoneID(t *testing.T) {
 	}
 }
 
+// --- M7: RFC 2317 zones (zone id carries a "/") ---------------------------
+//
+// chi routes on URL.RawPath when it is non-empty (vendor chi/v5 mux.go
+// routeHTTP), so a zone id whose "/" travelled percent-encoded (%2F) reaches
+// the zone middlewares still encoded. The middleware must percent-decode the
+// {zone_id} path value exactly once — gated on RawPath — before
+// canonicalisation, so authorization, the per-zone lock, the PowerDNS path
+// and the audit trail all key on the real zone id.
+
+const (
+	// rfc2317ZoneID is the canonical RFC 2317 reverse-delegation zone id.
+	rfc2317ZoneID = "0/25.2.0.192.in-addr.arpa."
+	// rfc2317ZoneIDEncoded is rfc2317ZoneID as it must appear in a request
+	// target: the "/" has to travel percent-encoded or chi would parse it as
+	// a segment separator.
+	rfc2317ZoneIDEncoded = "0%2F25.2.0.192.in-addr.arpa."
+)
+
+// rfc2317RawPathRequest builds the request chi hands to the zone middlewares
+// for a {zone_id} spelled with %2F: net/http decodes %2F into URL.Path but
+// keeps the original spelling in URL.RawPath, and chi routes on RawPath when
+// it is non-empty, so the {zone_id} path value arrives still percent-encoded
+// — exactly what the SetPathValue call reproduces here.
+func rfc2317RawPathRequest(t *testing.T, method, target, rawZoneSegment string) *http.Request {
+	t.Helper()
+	r := httptest.NewRequest(method, target, nil)
+	if r.URL.RawPath == "" {
+		t.Fatalf("harness: target %q must populate URL.RawPath — chi routes on it when non-empty", target)
+	}
+	r.SetPathValue("zone_id", rawZoneSegment)
+	return r
+}
+
+// TestCanonicalizeZoneID_DecodesPercentEncodedZoneID is the M7 regression:
+// the %2F-spelled zone id must be percent-decoded (exactly once) before
+// canonicalisation, so the downstream handler observes the decoded canonical
+// form — the value that keys the per-zone lock, the PowerDNS path and the
+// audit trail.
+func TestCanonicalizeZoneID_DecodesPercentEncodedZoneID(t *testing.T) {
+	rr := httptest.NewRecorder()
+	r := rfc2317RawPathRequest(t, http.MethodGet, "/zones/"+rfc2317ZoneIDEncoded, rfc2317ZoneIDEncoded)
+
+	var seen string
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.PathValue("zone_id")
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+	if seen != rfc2317ZoneID {
+		t.Errorf("downstream handler must observe the decoded canonical zone ID %q, got %q", rfc2317ZoneID, seen)
+	}
+}
+
+// TestCheckZoneAccess_DecodesPercentEncodedZoneID mirrors the decode on the
+// user-accessible gate: an admin (who skips the grant probe) must still hand
+// the DECODED canonical id downstream, and a non-admin whose grant is stored
+// canonical must pass the probe for the %2F-spelled URL — an undecoded probe
+// keys on the wrong spelling and the grant misses (403).
+func TestCheckZoneAccess_DecodesPercentEncodedZoneID(t *testing.T) {
+	db := newTestAuthDB(t)
+
+	serve := func(user *models.User) (*httptest.ResponseRecorder, string) {
+		rr := httptest.NewRecorder()
+		r := rfc2317RawPathRequest(t, http.MethodGet, "/zones/"+rfc2317ZoneIDEncoded, rfc2317ZoneIDEncoded)
+		r = withTestUser(r, user)
+		var seen string
+		CheckZoneAccess(db)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = r.PathValue("zone_id")
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rr, r)
+		return rr, seen
+	}
+
+	t.Run("admin skips probe but hands the decoded id downstream", func(t *testing.T) {
+		rr, seen := serve(&models.User{ID: 1, Username: "admin", Role: "admin"})
+		if rr.Code != http.StatusOK {
+			t.Errorf("expected 200 for admin, got %d (body: %s)", rr.Code, rr.Body.String())
+		}
+		if seen != rfc2317ZoneID {
+			t.Errorf("downstream handler must observe the decoded canonical zone ID %q, got %q", rfc2317ZoneID, seen)
+		}
+	})
+
+	t.Run("granted non-admin passes for the %2F-spelled URL", func(t *testing.T) {
+		userID := seedTestUser(t, db, "rfc2317member", "user", true)
+		seedZoneAccess(t, db, userID, rfc2317ZoneID) // grant stored canonical
+		rr, seen := serve(&models.User{ID: userID, Username: "rfc2317member", Role: "user"})
+		if rr.Code != http.StatusOK {
+			t.Errorf("expected 200 for member granted the canonical zone, got %d (body: %s)", rr.Code, rr.Body.String())
+		}
+		if seen != rfc2317ZoneID {
+			t.Errorf("downstream handler must observe the decoded canonical zone ID %q, got %q", rfc2317ZoneID, seen)
+		}
+	})
+}
+
+// TestCanonicalizeZoneID_UnescapeError_BadRequest pins the decode-error
+// contract: a {zone_id} segment that is not valid percent-encoding must be
+// refused with an unconditional 400 BEFORE any validity or authorization
+// logic. The IsValidZoneID re-check must NOT see it ("%zz" passes that
+// predicate, so routing the decode error through rejectInvalidZoneID would
+// wave it through).
+func TestCanonicalizeZoneID_UnescapeError_BadRequest(t *testing.T) {
+	rr := httptest.NewRecorder()
+	// httptest.NewRequest rejects invalid escapes at parse time, so build the
+	// URL fields explicitly — the shape chi's RawPath routing would produce.
+	r := httptest.NewRequest(http.MethodGet, "/zones/x", nil)
+	r.URL.Path = "/zones/x"
+	r.URL.RawPath = "/zones/%zz"
+	r.SetPathValue("zone_id", "%zz")
+
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("next handler must not run when the zone id cannot be percent-decoded")
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for an undecodable zone id, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+	if body := rr.Body.String(); body != "invalid zone id\n" {
+		t.Errorf("web rejection must keep the plain-text body %q, got %q", "invalid zone id\n", body)
+	}
+}
+
+// TestCheckZoneAccess_UnescapeError_BadRequest is the same contract on the
+// user-accessible gate, exercised with an ADMIN user so the rejection cannot
+// be mistaken for an authorization outcome: the decode error maps to 400
+// before the CanManageDNS shortcut.
+func TestCheckZoneAccess_UnescapeError_BadRequest(t *testing.T) {
+	db := newTestAuthDB(t)
+	admin := &models.User{ID: 1, Username: "admin", Role: "admin"}
+
+	rr := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/zones/x", nil)
+	r.URL.Path = "/zones/x"
+	r.URL.RawPath = "/zones/%zz"
+	r.SetPathValue("zone_id", "%zz")
+	r = withTestUser(r, admin)
+
+	CheckZoneAccess(db)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("next handler must not run when the zone id cannot be percent-decoded")
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for an undecodable zone id (admin user, so authz cannot be the reason), got %d", rr.Code)
+	}
+}
+
+// TestCanonicalizeZoneID_UnescapeError_APIEnvelope pins the API branch of the
+// decode-error rejection: the standard JSON envelope with the string
+// VALIDATION_ERROR code, not a plain-text body.
+func TestCanonicalizeZoneID_UnescapeError_APIEnvelope(t *testing.T) {
+	rr := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/x", nil)
+	r.URL.Path = "/api/v1/zones/x"
+	r.URL.RawPath = "/api/v1/zones/%zz"
+	r.Header.Set("Accept", "application/json")
+	r.SetPathValue("zone_id", "%zz")
+
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("next handler must not run when the zone id cannot be percent-decoded")
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("API rejection must be JSON, got Content-Type %q", ct)
+	}
+	assertAPIErrorEnvelope(t, rr, "VALIDATION_ERROR")
+}
+
+// TestCanonicalizeZoneID_DoubleEncodedPercent_PassesThrough guards the
+// RawPath gate: a zone id whose percent sign was itself encoded
+// ("0%252F25..." on the wire) arrives with URL.RawPath EMPTY (net/http only
+// keeps RawPath when it differs from the re-encoded Path), so the middleware
+// must NOT decode — the literal "%2F" spelling IS the zone id. Decoding here
+// would alias a different, literal-percent zone onto the slash zone. (The
+// lowercase hex in the expected value is NormalizeZoneName's pre-existing
+// lowercasing, not decoding: canonicalisation always lowercases the id.)
+func TestCanonicalizeZoneID_DoubleEncodedPercent_PassesThrough(t *testing.T) {
+	rr := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/zones/0%252F25.2.0.192.in-addr.arpa.", nil)
+	if r.URL.RawPath != "" {
+		t.Fatalf("harness: a double-encoded target must leave URL.RawPath empty, got %q", r.URL.RawPath)
+	}
+	r.SetPathValue("zone_id", "0%2F25.2.0.192.in-addr.arpa.") // chi reads the segment from the decoded Path
+
+	var seen string
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.PathValue("zone_id")
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+	if seen == rfc2317ZoneID {
+		t.Errorf("a %%252F-spelled zone id must NOT be decoded onto the slash zone %q", rfc2317ZoneID)
+	}
+	if seen != "0%2f25.2.0.192.in-addr.arpa." {
+		t.Errorf("a zone id with empty RawPath must keep its literal-percent spelling (lowercased by canonicalisation), got %q", seen)
+	}
+}
+
+// TestCanonicalizeZoneID_LiteralPercent_PassesThrough is the compatibility
+// pin for zone ids containing a literal percent sign (spelled %25 on the
+// wire): with no RawPath the middleware must not decode and must not reject
+// residual percents — such ids are legitimate today and stay untouched.
+func TestCanonicalizeZoneID_LiteralPercent_PassesThrough(t *testing.T) {
+	rr := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/zones/foo%25bar.example.", nil)
+	if r.URL.RawPath != "" {
+		t.Fatalf("harness: a %%25-encoded target must leave URL.RawPath empty, got %q", r.URL.RawPath)
+	}
+	r.SetPathValue("zone_id", "foo%bar.example.")
+
+	var seen string
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.PathValue("zone_id")
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+	if seen != "foo%bar.example." {
+		t.Errorf("a literal-percent zone id must pass through unchanged, got %q", seen)
+	}
+}
+
+// TestCanonicalizeZoneID_EncodedDotOnly_Rejected locks the
+// decode-then-validate ORDER: "%2E%2E" decodes to ".." which the existing
+// dot-only rejection (rejectInvalidZoneID via IsValidZoneID) must still
+// catch — the decode happens BEFORE the validity re-check, never after.
+func TestCanonicalizeZoneID_EncodedDotOnly_Rejected(t *testing.T) {
+	rr := httptest.NewRecorder()
+	r := rfc2317RawPathRequest(t, http.MethodGet, "/zones/%2E%2E", "%2E%2E")
+
+	CanonicalizeZoneID()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("next handler must not run for an encoded dot-only zone id")
+	})).ServeHTTP(rr, r)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for the encoded dot-only id, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+}
+
 // TestCheckZoneAccess_OperatorWithoutGrant_Passes is the operator fast-path
 // contract: the DNS operator role may manage every zone, so a zone-scoped
 // route must pass the operator through WITHOUT a group grant — exactly like

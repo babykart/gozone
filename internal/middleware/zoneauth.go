@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/babykart/gozone/internal/database"
 	"github.com/babykart/gozone/internal/dnsops"
@@ -20,7 +21,11 @@ func CheckZoneAccess(db *database.DB) func(next http.Handler) http.Handler {
 				}
 				return
 			}
-			zoneID := canonicalizeZonePathValue(r)
+			zoneID, err := canonicalizeZonePathValue(r)
+			if err != nil {
+				rejectUndecodableZoneID(w, r)
+				return
+			}
 			// Routes without a {zone_id} parameter (e.g. /zones list, /api/v1/stats)
 			// are handled by handler-level filtering (dnsops.FilterZonesForUser).
 			// This middleware only guards routes that carry a specific zone in the URL.
@@ -89,10 +94,22 @@ func CheckZoneAccess(db *database.DB) func(next http.Handler) http.Handler {
 // routes where the access probe is skipped) mount this middleware instead, so
 // no path can reach a handler with a non-canonical zone ID. It is a no-op for
 // routes without a {zone_id} parameter.
+//
+// The value is percent-decoded exactly once before canonicalisation (see
+// canonicalizeZonePathValue): an RFC 2317 zone id carries a "/" and only
+// reaches a {zone_id} route percent-encoded. A value that fails decoding is
+// refused with an unconditional 400 (the decode-once contract: chi routes on
+// RawPath when non-empty, the path value is already decoded when it is
+// empty, and decode errors fail closed with the same envelope as other
+// validation rejections).
 func CanonicalizeZoneID() func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			zoneID := canonicalizeZonePathValue(r)
+			zoneID, err := canonicalizeZonePathValue(r)
+			if err != nil {
+				rejectUndecodableZoneID(w, r)
+				return
+			}
 			if zoneID != "" && rejectInvalidZoneID(w, r, zoneID) {
 				return
 			}
@@ -117,18 +134,50 @@ func rejectInvalidZoneID(w http.ResponseWriter, r *http.Request, zoneID string) 
 	return true
 }
 
-// canonicalizeZonePathValue normalises the {zone_id} path value in place and
-// returns it ("" when the route carries no zone). Without this, two spellings
-// of one zone take different mutexes and different audit keys, and an alias
-// write can silently drop a concurrent one.
-func canonicalizeZonePathValue(r *http.Request) string {
-	zoneID := r.PathValue("zone_id")
-	if zoneID == "" {
-		return ""
+// rejectUndecodableZoneID writes the shared 400 response for a {zone_id}
+// path value that is not valid percent-encoding. It is deliberately separate
+// from rejectInvalidZoneID: the IsValidZoneID predicate would wave an
+// undecodable value like "%zz" through, so a decode error must never be
+// routed through that re-check. The API surface gets the standard JSON
+// envelope, web routes a plain body.
+func rejectUndecodableZoneID(w http.ResponseWriter, r *http.Request) {
+	if isAPIRequest(r) {
+		writeAPIErrorEnvelope(w, http.StatusBadRequest, "VALIDATION_ERROR", "invalid zone id")
+	} else {
+		http.Error(w, "invalid zone id", http.StatusBadRequest)
 	}
-	if canonical := dnsops.NormalizeZoneName(zoneID); canonical != zoneID {
+}
+
+// canonicalizeZonePathValue decodes and canonicalises the {zone_id} path
+// value in place and returns it ("" when the route carries no zone). Without
+// this, two spellings of one zone take different mutexes and different audit
+// keys, and an alias write can silently drop a concurrent one.
+//
+// Decode-once contract: chi routes on URL.RawPath when it is non-empty, so a
+// {zone_id} that had to travel percent-encoded (an RFC 2317 zone id carries
+// "/", spelled %2F on the wire) arrives here still encoded; when RawPath is
+// empty net/http has already decoded the path and the path value must NOT be
+// decoded again (a literal-percent id like "foo%bar.example." would not
+// survive a second decode). The value is therefore percent-decoded exactly
+// once — gated on RawPath — and then canonicalised. A value that fails
+// decoding returns an error; both zone middlewares refuse it with an
+// unconditional 400 before any validity or authorization logic.
+func canonicalizeZonePathValue(r *http.Request) (string, error) {
+	raw := r.PathValue("zone_id")
+	if raw == "" {
+		return "", nil
+	}
+	zoneID := raw
+	if r.URL.RawPath != "" {
+		decoded, err := url.PathUnescape(zoneID)
+		if err != nil {
+			return "", err
+		}
+		zoneID = decoded
+	}
+	if canonical := dnsops.NormalizeZoneName(zoneID); canonical != raw {
 		r.SetPathValue("zone_id", canonical)
-		zoneID = canonical
+		return canonical, nil
 	}
-	return zoneID
+	return zoneID, nil
 }
