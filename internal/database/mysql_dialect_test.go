@@ -527,7 +527,7 @@ func TestMySQLIntegration_Migrations(t *testing.T) {
 
 // TestMySQLIntegration_RevokeToken is a regression test:
 // RevokeToken previously used "ON CONFLICT(jti) DO NOTHING" which MySQL
-// rejects. The fix routes through InsertIgnore.
+// rejects. The fix routes through a dialect-native upsert.
 func TestMySQLIntegration_RevokeToken(t *testing.T) {
 	dsn := skipIfNoDSN(t, "GOZONE_TEST_MYSQL_DSN")
 	db := newIntegrationDB(t, "mysql", dsn)
@@ -538,7 +538,7 @@ func TestMySQLIntegration_RevokeToken(t *testing.T) {
 	jti := "test-jti-mysql"
 	expires := time.Now().Add(1 * time.Hour)
 
-	if err := db.RevokeToken(ctx, jti, uid, expires); err != nil {
+	if err := db.RevokeToken(ctx, jti, uid, expires, time.Now()); err != nil {
 		t.Fatalf("RevokeToken failed: %v", err)
 	}
 	revoked, err := db.IsTokenRevoked(ctx, jti)
@@ -548,7 +548,7 @@ func TestMySQLIntegration_RevokeToken(t *testing.T) {
 	if !revoked {
 		t.Error("expected token to be revoked")
 	}
-	if err := db.RevokeToken(ctx, jti, uid, expires); err != nil {
+	if err := db.RevokeToken(ctx, jti, uid, expires, time.Now()); err != nil {
 		t.Errorf("duplicate RevokeToken should be a no-op, got: %v", err)
 	}
 }
@@ -817,5 +817,21 @@ func TestMySQLIntegration_APIKeyScopeColumnBackfill(t *testing.T) {
 	}
 	if scope != "api:write" {
 		t.Errorf("expected scope default 'api:write', got %q", scope)
+	}
+}
+
+// TestMySQLDialect_RevokeTokenUpsertSQL pins the exact native upsert behind
+// RevokeToken: one atomic INSERT ... ON DUPLICATE KEY UPDATE whose LEAST()
+// keeps the EARLIEST revoked_at on conflict. A logout or policy denial
+// landing inside the refresh grace window pulls revoked_at back to now, and
+// a later in-flight refresh re-asserting now+60s must not push it out again.
+//
+// RED-COMPILE: RevokeTokenUpsert does not exist on the dialect yet.
+func TestMySQLDialect_RevokeTokenUpsertSQL(t *testing.T) {
+	d := &mysqlDialect{}
+	want := "INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) " +
+		"ON DUPLICATE KEY UPDATE revoked_at = LEAST(revoked_tokens.revoked_at, VALUES(revoked_at))"
+	if got := d.RevokeTokenUpsert(); got != want {
+		t.Errorf("RevokeTokenUpsert =\n%s\nwant:\n%s", got, want)
 	}
 }

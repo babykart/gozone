@@ -332,7 +332,7 @@ Auth middleware (on protected routes)
   ├── Extract from cookie "gozone_session"
   ├── Fallback: Authorization: Bearer <JWT>
   ├── ParseToken → Claims{UserID, Username, Role, AuthProvider, SessionID, credential_version, jti}
-  ├── CheckTokenRevoked (SELECT COUNT FROM revoked_tokens WHERE jti = ?)
+  ├── CheckTokenRevoked (SELECT COUNT FROM revoked_tokens WHERE jti = ? AND revoked_at <= now)
   ├── loadUser(DB, UserID) → ensure enabled
   ├── Reject when the token's credential_version is stale (password rotated,
   │   manual lock or disable landed after issuance — no clock/granularity race)
@@ -341,7 +341,7 @@ Auth middleware (on protected routes)
   ├── applySessionPolicy (when idle/absolute configured):
   │     ├── SessionTracker.Touch(sid) → idle check
   │     ├── absolute cap check (SessionID-keyed firstSeen)
-  │     └── transparent refresh near expiry (new jti, revoke old, preserved sid)
+  │     └── transparent refresh near expiry (new jti, old jti revoked with 60 s grace, preserved sid)
   └── context.WithValue(UserContextKey, user)
 
 CSRF middleware (gorilla/csrf):
@@ -359,7 +359,7 @@ POST /logout (form: CSRF token)
   │
 LogoutHandler
   ├── Parse JWT, extract jti + user.ID
-  ├── RevokeToken(jti, user.ID, expires_at) → INSERT INTO revoked_tokens
+  ├── RevokeToken(jti, user.ID, expires_at, effective_at=now) → revoked_tokens upsert (earliest effective_at wins)
   ├── INSERT activity_logs (action='logout')
   ├── Set-Cookie: gozone_session=; Expires=epoch
   └── redirect /login
@@ -487,8 +487,10 @@ restarts and applies across cluster instances.
 
 ### JWT Revocation
 
-- `LogoutHandler` writes the JWT ID (`jti`) to `revoked_tokens`.
-- `Auth` middleware checks `revoked_tokens` on every authenticated request.
+- `LogoutHandler` writes the JWT ID (`jti`) to `revoked_tokens` with an immediate effective time.
+- `Auth` middleware checks `revoked_tokens` on every authenticated request; a revocation only rejects once its effective time (`revoked_at`) is reached.
+- The transparent JWT refresh revokes the old `jti` with a 60 s grace (`revoked_at = now + 60 s`) so concurrent requests still carrying the pre-refresh cookie are not logged out; logout and session-policy denials revoke immediately.
+- Re-revoking a `jti` keeps the earliest effective time, so a denial landing inside the grace window pulls the cutoff back.
 - `CleanupRevokedTokens` (every 1h) deletes expired entries.
 - The default `auth.session_duration_hours` (24h) bounds the worst case: a leaked token can only be replayed until it expires, even without logout.
 

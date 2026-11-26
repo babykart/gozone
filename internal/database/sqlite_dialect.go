@@ -163,6 +163,16 @@ func (s *sqliteDialect) SSOIDTokenUpsert() string {
 	return `INSERT INTO sso_id_tokens (session_id, id_token, expires_at) VALUES (?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET id_token = excluded.id_token, expires_at = excluded.expires_at`
 }
 
+// RevokeTokenUpsert: ON CONFLICT(jti) DO UPDATE with MIN() keeping the
+// EARLIEST revoked_at on conflict — a logout or policy denial landing inside
+// the refresh grace window pulls the effective time back, and a later
+// in-flight refresh re-asserting its grace deadline must not push it out
+// again. revoked_at is bound explicitly so the write does not rely on the
+// column's CURRENT_TIMESTAMP default.
+func (s *sqliteDialect) RevokeTokenUpsert() string {
+	return `INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) ON CONFLICT(jti) DO UPDATE SET revoked_at = MIN(revoked_tokens.revoked_at, excluded.revoked_at)`
+}
+
 // LockMigrations is a no-op for SQLite. SQLite serializes writers at the
 // database-file level and MaxOpenConns is set to 1, so concurrent migration
 // races from a single process are impossible. Cross-process concurrency (the

@@ -545,7 +545,7 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 				if claims.ExpiresAt != nil {
 					expiresAt = claims.ExpiresAt.Time
 				}
-				if err := h.DB.RevokeToken(ctx, claims.ID, user.ID, expiresAt); err != nil {
+				if err := h.DB.RevokeToken(ctx, claims.ID, user.ID, expiresAt, time.Now()); err != nil {
 					logger.Error("failed to revoke token on logout", "user_id", user.ID, "error", err)
 				}
 			}

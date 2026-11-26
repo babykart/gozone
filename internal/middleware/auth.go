@@ -384,6 +384,15 @@ func AuthWithPolicy(db *database.DB, secret []byte, tracker *SessionTracker, acc
 	}
 }
 
+// refreshRevocationGrace defers the revocation of the superseded jti on the
+// transparent refresh path: concurrent/in-flight requests still carrying the
+// pre-refresh cookie (a parallel tab, an XHR racing the Set-Cookie) must
+// survive the refresh instead of being bounced to /login. It bounds a stolen
+// old token to +60 s of usability — and even then the token stays
+// tracker-gated via the preserved SessionID. Fixed ceiling by convention,
+// deliberately not a config knob.
+const refreshRevocationGrace = 60 * time.Second
+
 // applySessionPolicy enforces the idle/absolute limits and, when appropriate,
 // transparently refreshes the access JWT. It runs after the token is validated
 // and the user loaded, so a refreshed cookie lands on the response before the
@@ -459,10 +468,10 @@ func applySessionPolicy(w http.ResponseWriter, r *http.Request, db *database.DB,
 		logger.Error("failed to refresh session token", "user_id", user.ID, "error", err)
 		return true
 	}
-	// Best-effort: revoke the superseded access token so it cannot be replayed.
-	// A revocation failure does not block the refresh — the old token is near
-	// expiry anyway.
-	if err := db.RevokeToken(r.Context(), claims.ID, user.ID, claims.ExpiresAt.Time); err != nil {
+	// Best-effort: revoke the superseded access token so it cannot be replayed
+	// past the grace window. A revocation failure does not block the refresh —
+	// the old token is near expiry anyway.
+	if err := db.RevokeToken(r.Context(), claims.ID, user.ID, claims.ExpiresAt.Time, now.Add(refreshRevocationGrace)); err != nil {
 		logger.Error("failed to revoke refreshed token", "user_id", user.ID, "error", err)
 	}
 	setSessionCookie(w, r, newToken, now.Add(accessTTL))
@@ -487,7 +496,7 @@ func revokeOnPolicyDenial(ctx context.Context, db *database.DB, claims *Claims, 
 	if claims.ExpiresAt != nil {
 		expiresAt = claims.ExpiresAt.Time
 	}
-	if err := db.RevokeToken(ctx, claims.ID, user.ID, expiresAt); err != nil {
+	if err := db.RevokeToken(ctx, claims.ID, user.ID, expiresAt, time.Now()); err != nil {
 		logger.Error("failed to revoke session token on policy denial", "user_id", user.ID, "error", err)
 	}
 }

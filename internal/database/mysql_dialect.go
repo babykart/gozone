@@ -114,6 +114,17 @@ func (m *mysqlDialect) SSOIDTokenUpsert() string {
 	return `INSERT INTO sso_id_tokens (session_id, id_token, expires_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE id_token = VALUES(id_token), expires_at = VALUES(expires_at)`
 }
 
+// RevokeTokenUpsert: ON DUPLICATE KEY UPDATE with LEAST() keeping the
+// EARLIEST revoked_at on conflict — a logout or policy denial landing inside
+// the refresh grace window pulls the effective time back, and a later
+// in-flight refresh re-asserting its grace deadline must not push it out
+// again. The deliberate VALUES() form works on both MySQL 8 and MariaDB,
+// which share this dialect struct. revoked_at is bound explicitly so the
+// write does not rely on the column's CURRENT_TIMESTAMP default.
+func (m *mysqlDialect) RevokeTokenUpsert() string {
+	return `INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE revoked_at = LEAST(revoked_tokens.revoked_at, VALUES(revoked_at))`
+}
+
 // Bounds for MySQL named-lock acquisition: the per-attempt wait and the total
 // number of attempts before giving up. Migration and zone locks share these
 // bounds so every cluster-wide lock acquisition stays finite.

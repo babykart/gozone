@@ -41,12 +41,12 @@ func TestRevokeTokenRoundTrip(t *testing.T) {
 		t.Fatal("token should not be revoked before RevokeToken")
 	}
 
-	if err := db.RevokeToken(ctx, "jti-1", uid, time.Now().UTC().Add(time.Hour)); err != nil {
+	if err := db.RevokeToken(ctx, "jti-1", uid, time.Now().UTC().Add(time.Hour), time.Now()); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
-	// Revoking the same jti twice must be idempotent (ON CONFLICT DO NOTHING).
-	if err := db.RevokeToken(ctx, "jti-1", uid, time.Now().UTC().Add(time.Hour)); err != nil {
+	// Revoking the same jti twice must be idempotent (earliest-effective-wins upsert).
+	if err := db.RevokeToken(ctx, "jti-1", uid, time.Now().UTC().Add(time.Hour), time.Now()); err != nil {
 		t.Fatalf("RevokeToken (second call): %v", err)
 	}
 
@@ -66,10 +66,10 @@ func TestCleanupRevokedTokens(t *testing.T) {
 	uidValid := seedUser(t, db, "valid-user")
 
 	// An already-expired revocation and a still-valid one.
-	if err := db.RevokeToken(ctx, "expired", uidExpired, time.Now().UTC().Add(-time.Hour)); err != nil {
+	if err := db.RevokeToken(ctx, "expired", uidExpired, time.Now().UTC().Add(-time.Hour), time.Now()); err != nil {
 		t.Fatalf("RevokeToken expired: %v", err)
 	}
-	if err := db.RevokeToken(ctx, "valid", uidValid, time.Now().UTC().Add(time.Hour)); err != nil {
+	if err := db.RevokeToken(ctx, "valid", uidValid, time.Now().UTC().Add(time.Hour), time.Now()); err != nil {
 		t.Fatalf("RevokeToken valid: %v", err)
 	}
 
@@ -113,7 +113,7 @@ func TestRevokedTokens_CascadeOnUserDelete(t *testing.T) {
 		t.Fatalf("seed user: %v", err)
 	}
 
-	if err := db.RevokeToken(ctx, "jti-cascade", uid, time.Now().UTC().Add(time.Hour)); err != nil {
+	if err := db.RevokeToken(ctx, "jti-cascade", uid, time.Now().UTC().Add(time.Hour), time.Now()); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 	if revoked, _ := db.IsTokenRevoked(ctx, "jti-cascade"); !revoked {
@@ -150,7 +150,7 @@ func TestRevokeToken_NormalizesExpiryToUTC(t *testing.T) {
 
 	zone := time.FixedZone("local-offset", 2*60*60) // UTC+2
 	local := time.Date(2026, 10, 3, 12, 0, 0, 0, zone)
-	if err := db.RevokeToken(ctx, "jti-utc", uid, local); err != nil {
+	if err := db.RevokeToken(ctx, "jti-utc", uid, local, time.Now()); err != nil {
 		t.Fatalf("RevokeToken: %v", err)
 	}
 
@@ -166,5 +166,166 @@ func TestRevokeToken_NormalizesExpiryToUTC(t *testing.T) {
 	}
 	if stored.Location() != time.UTC {
 		t.Errorf("stored expires_at location = %v, want UTC (naive columns must hold UTC wall time, not a local offset)", stored.Location())
+	}
+}
+
+// TestRevokeTokenUpsertSQL pins the exact native upsert statement per
+// dialect (mirrors TestSSOIDTokenUpsertSQL): one atomic INSERT ... ON
+// CONFLICT / ON DUPLICATE KEY UPDATE whose MIN()/LEAST() keeps the EARLIEST
+// revoked_at on conflict, so a logout or policy denial landing inside the
+// refresh grace window pulls revoked_at back to now and a later in-flight
+// refresh re-asserting now+60s cannot push it out again.
+func TestRevokeTokenUpsertSQL(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"sqlite",
+			"INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) " +
+				"ON CONFLICT(jti) DO UPDATE SET revoked_at = MIN(revoked_tokens.revoked_at, excluded.revoked_at)"},
+		{"mysql",
+			"INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) " +
+				"ON DUPLICATE KEY UPDATE revoked_at = LEAST(revoked_tokens.revoked_at, VALUES(revoked_at))"},
+		{"postgres",
+			"INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) " +
+				"ON CONFLICT (jti) DO UPDATE SET revoked_at = LEAST(revoked_tokens.revoked_at, EXCLUDED.revoked_at)"},
+	}
+	queries := map[string]string{
+		"sqlite":   (&sqliteDialect{}).RevokeTokenUpsert(),
+		"mysql":    (&mysqlDialect{}).RevokeTokenUpsert(),
+		"postgres": (&postgresDialect{}).RevokeTokenUpsert(),
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := queries[c.name]; got != c.query {
+				t.Errorf("RevokeTokenUpsert =\n%s\nwant:\n%s", got, c.query)
+			}
+		})
+	}
+}
+
+// TestRevokeToken_TruncatesEffectiveTime pins the whole-second truncation of
+// the effective time: a fractional "immediate" revocation must not be stored
+// rounded UP by a dialect without fractional DATETIME precision (MySQL
+// DATETIME rounds >= 500 ms binds to the next second), which would make the
+// revocation briefly future-dated.
+func TestRevokeToken_TruncatesEffectiveTime(t *testing.T) {
+	db := newRevokedTokensTestDB(t)
+	ctx := context.Background()
+	uid := seedUser(t, db, "trunc")
+
+	effectiveAt := time.Now().UTC().Add(333 * time.Millisecond)
+	if err := db.RevokeToken(ctx, "jti-trunc", uid, effectiveAt.Add(time.Hour), effectiveAt); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	var stored time.Time
+	if err := db.QueryRowContext(ctx,
+		"SELECT revoked_at FROM revoked_tokens WHERE jti = ?", "jti-trunc",
+	).Scan(&stored); err != nil {
+		t.Fatalf("select revoked_at: %v", err)
+	}
+	want := effectiveAt.UTC().Truncate(time.Second)
+	if stored.Unix() != want.Unix() {
+		t.Errorf("persisted revoked_at = %v, want the whole-second truncation %v", stored.UTC(), want)
+	}
+}
+
+// TestIsTokenRevokedRespectsEffectiveTime pins the M2 grace-window semantics:
+// a revocation row only bites once its revoked_at has been reached. The
+// transparent JWT refresh writes its revocation with revoked_at = now+60s so
+// concurrent requests still carrying the old cookie are not logged out,
+// while logout and policy-denial revocations write revoked_at = now and bite
+// immediately. Rows are seeded with raw SQL so the read-path cutoff is
+// exercised independently of the RevokeToken write path.
+func TestIsTokenRevokedRespectsEffectiveTime(t *testing.T) {
+	db := newRevokedTokensTestDB(t)
+	ctx := context.Background()
+	uid := seedUser(t, db, "effective")
+
+	now := time.Now().UTC()
+	expiresAt := now.Add(time.Hour)
+	cases := []struct {
+		name      string
+		revokedAt time.Time
+		want      bool
+	}{
+		// Inside the refresh grace window: the row exists but must not bite.
+		{"future_revoked_at_not_yet_effective", now.Add(time.Minute), false},
+		// revoked_at at now (truncated to whole seconds — MySQL DATETIME has
+		// no fractional precision) is already effective.
+		{"now_revoked_at_effective", now.Truncate(time.Second), true},
+		// A logout/denial-style past revoked_at is effective.
+		{"past_revoked_at_effective", now.Add(-time.Minute), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jti := "jti-effective-" + tc.name
+			if _, err := db.ExecContext(ctx,
+				`INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)`,
+				jti, uid, expiresAt, tc.revokedAt,
+			); err != nil {
+				t.Fatalf("seed revocation row: %v", err)
+			}
+			revoked, err := db.IsTokenRevoked(ctx, jti)
+			if err != nil {
+				t.Fatalf("IsTokenRevoked: %v", err)
+			}
+			if revoked != tc.want {
+				t.Errorf("IsTokenRevoked with revoked_at %v = %v, want %v", tc.revokedAt, revoked, tc.want)
+			}
+		})
+	}
+}
+
+// TestRevokeTokenEarliestEffectiveWins pins the conflict semantics of the
+// revocation upsert: re-revoking an already-revoked jti must keep the
+// EARLIEST revoked_at. A logout or policy denial landing inside the refresh
+// grace window pulls revoked_at back to now; a later in-flight refresh
+// re-asserting now+60s must not push it out again — earliest-effective-wins
+// closes that race.
+func TestRevokeTokenEarliestEffectiveWins(t *testing.T) {
+	db := newRevokedTokensTestDB(t)
+	ctx := context.Background()
+	uid := seedUser(t, db, "earliest")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	future := now.Add(time.Minute)
+	earlierFuture := now.Add(30 * time.Second)
+	expiresAt := now.Add(time.Hour)
+
+	cases := []struct {
+		name            string
+		firstEffective  time.Time
+		secondEffective time.Time
+		want            time.Time
+	}{
+		// A later denial (now) pulls an earlier grace revocation (future) back.
+		{"future_then_now_pulls_back", future, now, now},
+		// A later refresh (future) must not push an immediate denial (now) out.
+		{"now_then_future_keeps_now", now, future, now},
+		// Between two grace values the earlier one wins.
+		{"future_then_earlier_future", future, earlierFuture, earlierFuture},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			jti := "jti-earliest-" + tc.name
+			if err := db.RevokeToken(ctx, jti, uid, expiresAt, tc.firstEffective); err != nil {
+				t.Fatalf("first RevokeToken: %v", err)
+			}
+			if err := db.RevokeToken(ctx, jti, uid, expiresAt, tc.secondEffective); err != nil {
+				t.Fatalf("second RevokeToken: %v", err)
+			}
+			var stored time.Time
+			if err := db.QueryRowContext(ctx,
+				"SELECT revoked_at FROM revoked_tokens WHERE jti = ?", jti,
+			).Scan(&stored); err != nil {
+				t.Fatalf("select revoked_at: %v", err)
+			}
+			// Compare at whole-second precision: MySQL DATETIME has no
+			// fractional seconds.
+			if stored.Unix() != tc.want.Unix() {
+				t.Errorf("persisted revoked_at = %v, want the earliest of the two (%v)", stored.UTC(), tc.want)
+			}
+		})
 	}
 }

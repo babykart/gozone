@@ -473,7 +473,7 @@ func TestPostgresIntegration_RevokeToken(t *testing.T) {
 	jti := "test-jti-pg"
 	expires := time.Now().Add(1 * time.Hour)
 
-	if err := db.RevokeToken(ctx, jti, uid, expires); err != nil {
+	if err := db.RevokeToken(ctx, jti, uid, expires, time.Now()); err != nil {
 		t.Fatalf("RevokeToken failed: %v", err)
 	}
 	revoked, err := db.IsTokenRevoked(ctx, jti)
@@ -483,7 +483,7 @@ func TestPostgresIntegration_RevokeToken(t *testing.T) {
 	if !revoked {
 		t.Error("expected token to be revoked")
 	}
-	if err := db.RevokeToken(ctx, jti, uid, expires); err != nil {
+	if err := db.RevokeToken(ctx, jti, uid, expires, time.Now()); err != nil {
 		t.Errorf("duplicate RevokeToken should be a no-op, got: %v", err)
 	}
 }

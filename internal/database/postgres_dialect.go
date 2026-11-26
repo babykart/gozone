@@ -79,6 +79,16 @@ func (p *postgresDialect) SSOIDTokenUpsert() string {
 	return `INSERT INTO sso_id_tokens (session_id, id_token, expires_at) VALUES (?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET id_token = EXCLUDED.id_token, expires_at = EXCLUDED.expires_at`
 }
 
+// RevokeTokenUpsert: ON CONFLICT (jti) DO UPDATE with LEAST() keeping the
+// EARLIEST revoked_at on conflict — a logout or policy denial landing inside
+// the refresh grace window pulls the effective time back, and a later
+// in-flight refresh re-asserting its grace deadline must not push it out
+// again. revoked_at is bound explicitly so the write does not rely on the
+// column's CURRENT_TIMESTAMP default.
+func (p *postgresDialect) RevokeTokenUpsert() string {
+	return `INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?) ON CONFLICT (jti) DO UPDATE SET revoked_at = LEAST(revoked_tokens.revoked_at, EXCLUDED.revoked_at)`
+}
+
 func (p *postgresDialect) InsertIgnore(table string, columns, conflictColumns []string) string {
 	// conflictColumns is REQUIRED for PostgreSQL: ON CONFLICT (col1, col2, ...)
 	// must match an existing UNIQUE constraint or PRIMARY KEY on the table.

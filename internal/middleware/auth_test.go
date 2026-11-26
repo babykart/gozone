@@ -117,7 +117,7 @@ func TestParseToken_Revoked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := db.RevokeToken(context.Background(), claims.ID, user.ID, claims.ExpiresAt.Time); err != nil {
+	if err := db.RevokeToken(context.Background(), claims.ID, user.ID, claims.ExpiresAt.Time, time.Now()); err != nil {
 		t.Fatalf("revoke token: %v", err)
 	}
 
@@ -1032,7 +1032,7 @@ func TestAuth_RevokedTokenClearsCookieSecureBehindTrustedProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.RevokeToken(context.Background(), claims.ID, claims.UserID, time.Now().Add(time.Hour)); err != nil {
+	if err := db.RevokeToken(context.Background(), claims.ID, claims.UserID, time.Now().Add(time.Hour), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 

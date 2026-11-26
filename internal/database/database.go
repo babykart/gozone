@@ -384,30 +384,40 @@ func (db *DB) Close() error {
 }
 
 // RevokeToken records a JWT ID (jti) in the revocation list so that the
-// corresponding token can no longer be used, even if it has not expired.
-// Uses InsertIgnore for dialect-portable conflict handling (SQLite: INSERT
-// OR IGNORE, MySQL: INSERT IGNORE, PostgreSQL: ON CONFLICT DO NOTHING).
-func (db *DB) RevokeToken(ctx context.Context, jti string, userID int64, expiresAt time.Time) error {
-	// Normalize to UTC at this choke point: callers routinely pass JWT exp
-	// claims built from time.Unix (local zone). A non-UTC wall time stored in
-	// a naive DATETIME/TIMESTAMP column shifts the purge cutoff by the zone
-	// offset, which on a negative offset deletes the revocation before the
-	// token actually expires and resurrects a logged-out JWT.
-	_, err := db.InsertIgnore(ctx,
-		"revoked_tokens",
-		[]string{"jti", "user_id", "expires_at"},
-		[]string{"jti"},
-		jti, userID, expiresAt.UTC(),
+// corresponding token can no longer be used once the revocation takes
+// effect. effectiveAt is when it starts rejecting: logout and policy
+// denials pass now (immediate), the transparent JWT refresh passes now plus
+// its grace window so concurrent requests carrying the pre-refresh cookie
+// survive. On conflict the EARLIEST effective time wins (dialect upsert),
+// so a denial racing an in-flight refresh cannot be pushed back out.
+func (db *DB) RevokeToken(ctx context.Context, jti string, userID int64, expiresAt, effectiveAt time.Time) error {
+	// Normalize both timestamps to UTC at this choke point: callers routinely
+	// pass JWT exp claims built from time.Unix (local zone). A non-UTC wall
+	// time stored in a naive DATETIME/TIMESTAMP column shifts the purge
+	// cutoff and the effective-time comparison by the zone offset. Binding
+	// revoked_at explicitly (instead of relying on the column's
+	// CURRENT_TIMESTAMP default) keeps every write on the UTC invariant
+	// without depending on dialect defaults. The effective time is truncated
+	// to whole seconds: MySQL DATETIME has no fractional precision and rounds
+	// a fractional bind (>= 500 ms) UP to the next second, which would make
+	// an "immediate" revocation briefly future-dated. Truncating down keeps
+	// logout/denial immediacy truthful on every dialect; the refresh grace
+	// loses at most one second.
+	_, err := db.ExecContext(ctx, db.dialect.RevokeTokenUpsert(),
+		jti, userID, expiresAt.UTC(), effectiveAt.UTC().Truncate(time.Second),
 	)
 	return err
 }
 
-// IsTokenRevoked reports whether the given JWT ID has been revoked.
+// IsTokenRevoked reports whether the given JWT ID has been revoked and the
+// revocation has taken effect. A revocation becomes rejecting only at its
+// effective time (revoked_at): the transparent JWT refresh defers it by a
+// grace window, while logout and policy denials bite immediately.
 func (db *DB) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
 	var count int
 	err := db.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM revoked_tokens WHERE jti = ?",
-		jti,
+		"SELECT COUNT(*) FROM revoked_tokens WHERE jti = ? AND revoked_at <= ?",
+		jti, time.Now().UTC(),
 	).Scan(&count)
 	if err != nil {
 		return false, err

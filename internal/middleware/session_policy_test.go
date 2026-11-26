@@ -229,7 +229,11 @@ func TestAuthWithPolicy_RefreshReissuesNearExpiry(t *testing.T) {
 	if !found || newCookie == "" || newCookie == tok {
 		t.Error("expected a refreshed session cookie distinct from the original")
 	}
-	// The old jti was revoked.
+	// M2: the refresh revokes the old jti with a 60-second grace
+	// (revoked_at = now+60s), so it is NOT yet effectively revoked — a
+	// concurrent request still carrying the old cookie must keep working
+	// until the grace elapses. (Idle/absolute policy denials still revoke
+	// immediately; see the replay tests above.)
 	claims, err := ParseToken(tok, testSecret)
 	if err != nil {
 		t.Fatalf("parse original token: %v", err)
@@ -238,8 +242,8 @@ func TestAuthWithPolicy_RefreshReissuesNearExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IsTokenRevoked: %v", err)
 	}
-	if !revoked {
-		t.Error("expected the old jti to be revoked after refresh")
+	if revoked {
+		t.Error("expected the old jti to survive the refresh grace window (effective revocation deferred by 60s)")
 	}
 	// The refreshed token keeps the SessionID and gets a fresh expiry.
 	newClaims, err := ParseToken(newCookie, testSecret)
@@ -251,6 +255,77 @@ func TestAuthWithPolicy_RefreshReissuesNearExpiry(t *testing.T) {
 	}
 	if !newClaims.ExpiresAt.Time.After(time.Now().Add(50 * time.Minute)) {
 		t.Error("refreshed token should have a fresh ~1h expiry")
+	}
+}
+
+// TestAuthWithPolicy_RefreshKeepsOldTokenAliveDuringGrace is the M2
+// regression: the transparent refresh must NOT immediately kill the old jti.
+// A concurrent request carrying the pre-refresh cookie (a parallel tab, an
+// in-flight XHR racing the Set-Cookie) must be served — and refreshed again,
+// with a distinct jti — during the 60-second grace window, not bounced to
+// /login.
+func TestAuthWithPolicy_RefreshKeepsOldTokenAliveDuringGrace(t *testing.T) {
+	db := newTestAuthDB(t)
+	uid := seedTestUser(t, db, "gracinguser", "user", true)
+	accessTTL := time.Hour // refresh threshold = 5 min (10% capped)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: 0, Absolute: 2 * time.Hour, AccessTTL: accessTTL})
+	defer tr.Close()
+	sid := "sid-grace"
+	// Token expires in 1 minute → within the 5-minute threshold → refresh.
+	tok := issueTokenWithSID(t, &models.User{ID: uid, Username: "gracinguser", Role: "user"}, sid, time.Minute)
+	now := time.Now()
+	if err := db.SessionInsert(context.Background(), sid, now.Add(-5*time.Minute), now, now.Add(time.Hour)); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	refreshCookie := func(rec *httptest.ResponseRecorder) string {
+		t.Helper()
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == constants.SessionCookieName && c.Value != "" && c.Value != tok {
+				return c.Value
+			}
+		}
+		return ""
+	}
+
+	// First request with the original token: refreshed as usual.
+	rec1 := runPolicy(t, db, tr, accessTTL, tok, "/dashboard")
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first request: expected 200, got %d", rec1.Code)
+	}
+	cookie1 := refreshCookie(rec1)
+	if cookie1 == "" {
+		t.Fatal("first request should have been refreshed (fresh session cookie)")
+	}
+
+	// Second request REPLAYING the same original cookie — the concurrent-tab
+	// case. During the grace window it must succeed and be refreshed again
+	// (distinct jti), not be redirected to /login.
+	rec2 := runPolicy(t, db, tr, accessTTL, tok, "/dashboard")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second request with the pre-refresh cookie must survive the grace window: got %d (Location %q), want 200",
+			rec2.Code, rec2.Header().Get("Location"))
+	}
+	cookie2 := refreshCookie(rec2)
+	if cookie2 == "" {
+		t.Fatal("second request should have been refreshed again (fresh session cookie)")
+	}
+	if cookie1 == cookie2 {
+		t.Error("each refresh must mint a distinct token")
+	}
+	origClaims, err := ParseToken(tok, testSecret)
+	if err != nil {
+		t.Fatalf("parse original token: %v", err)
+	}
+	claims2, err := ParseToken(cookie2, testSecret)
+	if err != nil {
+		t.Fatalf("parse second refreshed token: %v", err)
+	}
+	if claims2.ID == origClaims.ID {
+		t.Error("second refresh must mint a distinct jti")
+	}
+	if claims2.SessionID != sid {
+		t.Errorf("second refreshed token SessionID = %q, want %q", claims2.SessionID, sid)
 	}
 }
 

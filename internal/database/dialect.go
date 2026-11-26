@@ -88,6 +88,14 @@ type Dialect interface {
 	// concurrent stores for the same session serialize on the row lock
 	// instead of racing a DELETE+INSERT pair into a unique violation.
 	SSOIDTokenUpsert() string
+	// RevokeTokenUpsert returns the static SQL for the atomic upsert of one
+	// revoked_tokens row, keyed by its jti primary key. On conflict the
+	// EARLIEST revoked_at wins: a logout or policy denial landing inside the
+	// transparent-refresh grace window pulls the effective time back to now,
+	// and a later in-flight refresh re-asserting its grace deadline must not
+	// push it out again. expires_at and revoked_at are bound explicitly so
+	// the write does not rely on the column's CURRENT_TIMESTAMP default.
+	RevokeTokenUpsert() string
 	// LockMigrations acquires a cluster-wide lock so that only one instance
 	// runs migrations at a time. The returned release function must be called
 	// when migrations are finished.
