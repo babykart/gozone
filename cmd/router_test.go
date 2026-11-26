@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"html"
 	"html/template"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 	"github.com/babykart/gozone/internal/config"
 	"github.com/babykart/gozone/internal/constants"
+	"github.com/babykart/gozone/internal/database"
 	"github.com/babykart/gozone/internal/handlers"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
@@ -387,4 +390,157 @@ func TestChangePasswordPairRateLimit_RouterLevel(t *testing.T) {
 	if code := bob(sharedIP); code != http.StatusBadRequest {
 		t.Fatalf("bob attempt 1 from the shared IP %s: got %d, want 400 (bob must not inherit alice's exhausted pair bucket)", sharedIP, code)
 	}
+}
+
+// seedZoneGrant grants userID access to zoneID through a zone group keyed on
+// the given (canonical) zone spelling — the membership row CheckZoneAccess
+// and dnsops.CanAccessZone probe. ExecReturnID, never a raw LastInsertId:
+// lib/pq does not implement it, and these seeds must run on the PostgreSQL
+// dialect matrix.
+func seedZoneGrant(t *testing.T, db *database.DB, userID int64, zoneID string) {
+	t.Helper()
+	groupID, err := db.ExecReturnID(context.Background(), `INSERT INTO zone_groups (name, description) VALUES (?, '')`, "g-"+zoneID)
+	if err != nil {
+		t.Fatalf("seed zone_group: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO zone_group_members (group_id, user_id) VALUES (?, ?)`, groupID, userID,
+	); err != nil {
+		t.Fatalf("seed zone_group_member: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO zone_group_zones (group_id, zone_id) VALUES (?, ?)`, groupID, zoneID,
+	); err != nil {
+		t.Fatalf("seed zone_group_zone: %v", err)
+	}
+}
+
+// TestRFC2317ZoneExport_RouterLevel is the M7 end-to-end regression, driven
+// through the REAL production router (buildRouter) with a real session JWT
+// and a real API key: an RFC 2317 zone id carries a "/", so its only viable
+// URL spelling percent-encodes the slash (%2F), and every layer — chi's
+// RawPath routing, the zone middlewares, the handlers and the PowerDNS
+// client — must add up to exactly one decode. The mock PowerDNS captures
+// every request path as it arrived on the wire: a zone id that reaches the
+// pdns client still percent-encoded comes out double-escaped (%252F), and an
+// undecoded grant probe misses the canonical grant row (403).
+//
+// rfc2317ZoneID / rfc2317ZoneEscaped come from zone_url_encoding_test.go
+// (same package).
+func TestRFC2317ZoneExport_RouterLevel(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	cfg := config.DefaultConfig()
+	// csrf.Protect requires a 32-byte key at construction time (Load() would
+	// derive these from the secret key).
+	cfg.Server.JWTKey = make([]byte, 32)
+	cfg.Server.CSRFKey = make([]byte, 32)
+
+	// Mock PowerDNS: one response serves both GetZone and ListRecords (the
+	// export fetches the same zone URL twice); every request path is captured
+	// exactly as it arrived (EscapedPath) for the single-escape assertion.
+	var mu sync.Mutex
+	var pdnsPaths []string
+	_, pdnsClient := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pdnsPaths = append(pdnsPaths, r.URL.EscapedPath())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"` + rfc2317ZoneID + `","name":"` + rfc2317ZoneID + `","kind":"Native","serial":2024010100,` + // #nosec G104 -- test helper
+			`"rrsets":[{"name":"` + rfc2317ZoneID + `","type":"SOA","ttl":3600,` +
+			`"records":[{"content":"ns1.example.com. hostmaster.example.com. 2024010100 3600 900 1209600 3600","disabled":false}]}]}`))
+	})
+
+	h := handlers.New(db, pdnsClient, cfg, changePasswordTestTemplates())
+	router, cleanup := buildRouter(cfg, db, h, nil)
+	t.Cleanup(cleanup)
+
+	adminID := testutil.SeedTestUser(t, db, "rfc2317admin", "CorrectPass1!", "admin", true)
+	memberID := testutil.SeedTestUser(t, db, "rfc2317member", "CorrectPass1!", "user", true)
+	outsiderID := testutil.SeedTestUser(t, db, "rfc2317outsider", "CorrectPass1!", "user", true)
+	seedZoneGrant(t, db, memberID, rfc2317ZoneID) // grant stored canonical
+	testutil.SeedTestAPIKey(t, db, adminID, "rfc2317-api-key", nil)
+
+	sessionCookie := func(userID int64, username, role string) *http.Cookie {
+		jwt, err := middleware.GenerateToken(&models.User{ID: userID, Username: username, Role: role},
+			cfg.Server.JWTKey, time.Duration(cfg.Auth.SessionDurationHours)*time.Hour)
+		if err != nil {
+			t.Fatalf("mint session token for %s: %v", username, err)
+		}
+		return &http.Cookie{Name: constants.SessionCookieName, Value: jwt}
+	}
+
+	// do runs one request through the production router and returns the
+	// response plus the PowerDNS paths that request triggered.
+	do := func(req *http.Request) (*httptest.ResponseRecorder, []string) {
+		mu.Lock()
+		before := len(pdnsPaths)
+		mu.Unlock()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		mu.Lock()
+		seen := append([]string(nil), pdnsPaths[before:]...)
+		mu.Unlock()
+		return w, seen
+	}
+
+	// assertSingleEscaped asserts every captured PowerDNS path carries the
+	// zone id with the slash percent-encoded EXACTLY once.
+	assertSingleEscaped := func(t *testing.T, paths []string) {
+		t.Helper()
+		if len(paths) == 0 {
+			t.Fatal("expected the export to reach PowerDNS, but no PDNS request was captured")
+		}
+		for _, p := range paths {
+			if strings.Contains(p, "%252F") {
+				t.Errorf("PowerDNS path %q double-escapes the zone id (%%252F): the zone id reached the pdns client still percent-encoded", p)
+			}
+			if !strings.Contains(p, rfc2317ZoneEscaped) {
+				t.Errorf("PowerDNS path %q must carry the zone id as %q (exactly one %%2F)", p, rfc2317ZoneEscaped)
+			}
+		}
+	}
+
+	webExport := func(cookie *http.Cookie) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/zones/"+rfc2317ZoneEscaped+"/export?format=bind", nil)
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		return r
+	}
+
+	t.Run("admin session exports; PDNS sees the slash encoded exactly once", func(t *testing.T) {
+		w, paths := do(webExport(sessionCookie(adminID, "rfc2317admin", "admin")))
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (body: %.200s)", w.Code, w.Body.String())
+		}
+		assertSingleEscaped(t, paths)
+	})
+
+	t.Run("granted member exports the slash zone", func(t *testing.T) {
+		w, paths := do(webExport(sessionCookie(memberID, "rfc2317member", "user")))
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for the granted member, got %d (body: %.200s)", w.Code, w.Body.String())
+		}
+		assertSingleEscaped(t, paths)
+	})
+
+	t.Run("ungranted member is denied before PowerDNS", func(t *testing.T) {
+		w, paths := do(webExport(sessionCookie(outsiderID, "rfc2317outsider", "user")))
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for the ungranted member, got %d", w.Code)
+		}
+		if len(paths) != 0 {
+			t.Errorf("a denied export must not reach PowerDNS, captured %v", paths)
+		}
+	})
+
+	t.Run("API key export carries the slash encoded exactly once", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/"+rfc2317ZoneEscaped+"/export", nil)
+		r.Header.Set("X-API-Key", "rfc2317-api-key")
+		w, paths := do(r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (body: %.200s)", w.Code, w.Body.String())
+		}
+		assertSingleEscaped(t, paths)
+	})
 }
