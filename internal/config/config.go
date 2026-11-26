@@ -912,6 +912,17 @@ func (cfg *Config) validate() error {
 		return fmt.Errorf("invalid admin.username: %w", err)
 	}
 
+	// admin.password seeds the first admin's credentials: an empty value
+	// would bootstrap an admin whose password is the empty string (bcrypt
+	// happily hashes "" and the login compare then succeeds), so an empty
+	// password fails config load instead of silently seeding. The built-in
+	// default keeps the documented quickstart behaviour; under
+	// server.require_secret_key the default is refused separately (see
+	// SeedAdminUser).
+	if cfg.Admin.Password == "" {
+		return fmt.Errorf("admin.password must not be empty: set admin.password in config.yaml or GOZONE_ADMIN_PASSWORD")
+	}
+
 	if err := cfg.validateOIDC(); err != nil {
 		return err
 	}

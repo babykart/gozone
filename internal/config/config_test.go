@@ -343,6 +343,98 @@ func TestValidate_PasswordMinLengthExceedsMaxLength(t *testing.T) {
 	}
 }
 
+// TestValidate_EmptyAdminPassword pins the bootstrap guard: admin.password
+// seeds the first admin's credentials, and bcrypt happily hashes and compares
+// the empty string — so an empty value (an explicit YAML
+// `admin.password: ""`, or any path leaving it empty) would silently
+// bootstrap an admin that authenticates with the empty password. Config
+// validation must refuse it.
+func TestValidate_EmptyAdminPassword(t *testing.T) {
+	t.Run("empty password rejected", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		cfg.Admin.Password = ""
+		err := cfg.validate()
+		if err == nil {
+			t.Fatal("validate() must reject an empty admin.password, got nil")
+		}
+		if !strings.Contains(err.Error(), "admin.password must not be empty") {
+			t.Errorf("error must name admin.password, got: %v", err)
+		}
+	})
+
+	t.Run("default password accepted", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("validate() must accept the built-in default admin.password: %v", err)
+		}
+	})
+
+	t.Run("unique password accepted", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		cfg.Admin.Password = "unique-initial-password"
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("validate() must accept a unique admin.password: %v", err)
+		}
+	})
+}
+
+// TestLoad_EmptyAdminPassword drives the same guard end-to-end through Load:
+// only the config file can produce an empty admin.password (env overrides skip
+// empty values), so the YAML paths are what must surface the error.
+func TestLoad_EmptyAdminPassword(t *testing.T) {
+	t.Run("explicit empty string rejected", func(t *testing.T) {
+		_, err := Load(writeTempConfig(t, "admin:\n  password: \"\"\n"))
+		if err == nil {
+			t.Fatal("Load must reject an empty admin.password, got nil")
+		}
+		if !strings.Contains(err.Error(), "admin.password must not be empty") {
+			t.Errorf("error must name admin.password, got: %v", err)
+		}
+	})
+
+	t.Run("key with no value keeps the default", func(t *testing.T) {
+		// yaml.v3 treats an explicit null as "no override": the field keeps
+		// its pre-decode value, so `password:` with no value is equivalent to
+		// omitting the key and the documented default survives.
+		cfg, err := Load(writeTempConfig(t, "admin:\n  password:\n"))
+		if err != nil {
+			t.Fatalf("admin.password with no value must keep the default: %v", err)
+		}
+		if cfg.Admin.Password != "admin" {
+			t.Errorf("expected default admin password preserved, got %q", cfg.Admin.Password)
+		}
+	})
+
+	t.Run("empty env override does not mask a non-empty file value", func(t *testing.T) {
+		// envString skips empty environment values ("unset"), so an empty
+		// GOZONE_ADMIN_PASSWORD must leave the file's password in place — the
+		// load succeeds and the FILE value is what the admin is seeded with.
+		// A file value is needed to distinguish "env skipped" from "env
+		// applied as empty" (both would reject an empty file value).
+		t.Setenv("GOZONE_ADMIN_PASSWORD", "")
+		cfg, err := Load(writeTempConfig(t, "admin:\n  password: \"from-file\"\n"))
+		if err != nil {
+			t.Fatalf("an empty GOZONE_ADMIN_PASSWORD must not mask the file's admin.password: %v", err)
+		}
+		if cfg.Admin.Password != "from-file" {
+			t.Errorf("expected the file's admin.password to survive an empty env override, got %q", cfg.Admin.Password)
+		}
+	})
+
+	t.Run("omitted admin section keeps the default", func(t *testing.T) {
+		cfg, err := Load(writeTempConfig(t, "server:\n  host: \"127.0.0.1\"\n"))
+		if err != nil {
+			t.Fatalf("omitting admin.password must keep the documented default: %v", err)
+		}
+		if cfg.Admin.Password != "admin" {
+			t.Errorf("expected default admin password preserved, got %q", cfg.Admin.Password)
+		}
+	})
+}
+
 // TestLoad_RequireSecretKey pins the multi-replica guard: with
 // server.require_secret_key set, the missing/placeholder secret is a hard
 // error instead of an ephemeral-key warning.

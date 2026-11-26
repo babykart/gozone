@@ -68,6 +68,44 @@ func TestSeedAdminUser_RefusesDefaultPasswordInHardenedMode(t *testing.T) {
 	}
 }
 
+// TestSeedAdminUser_RefusesEmptyPassword pins the defense-in-depth guard for
+// the exported seed API: an empty admin password would be hashed by bcrypt and
+// later compared successfully at login, silently bootstrapping a passwordless
+// admin. SeedAdminUser must refuse it before touching the database, for
+// callers that bypass config validation.
+func TestSeedAdminUser_RefusesEmptyPassword(t *testing.T) {
+	db := newTestDB(t)
+
+	cfg := config.DefaultConfig()
+	cfg.Auth.BcryptCost = 4
+	cfg.Admin.Password = ""
+
+	err := SeedAdminUser(context.Background(), db, cfg)
+	if err == nil || !strings.Contains(err.Error(), "empty admin password") {
+		t.Fatalf("an empty admin password must be refused, got %v", err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("no admin may be seeded with an empty password, got %d users", count)
+	}
+
+	// Fail-loud also on a POPULATED database: the guard sits before the
+	// COUNT(*) fast-path, so an empty configured password must surface as an
+	// error even when no seeding would take place (mirror of the
+	// RequireSecretKey refusal semantics).
+	if _, err := db.Exec(
+		"INSERT INTO users (username, email, password_hash, role) VALUES ('existing', 'existing@test.local', 'hash', 'admin')",
+	); err != nil {
+		t.Fatalf("seed existing user: %v", err)
+	}
+	if err := SeedAdminUser(context.Background(), db, cfg); err == nil || !strings.Contains(err.Error(), "empty admin password") {
+		t.Fatalf("an empty admin password must be refused even on a populated database, got %v", err)
+	}
+}
+
 func TestSeedAdminUser_DefaultPasswordWarning(t *testing.T) {
 	db := newTestDB(t)
 

@@ -55,6 +55,12 @@ func SeedAdminUser(ctx context.Context, db *DB, cfg *config.Config) error {
 	if cfg.Server.RequireSecretKey && cfg.Admin.Password == config.DefaultAdminPassword {
 		return fmt.Errorf("seed admin: refusing the built-in default admin password while server.require_secret_key is set: choose a unique initial password (admin.password in config.yaml or GOZONE_ADMIN_PASSWORD)")
 	}
+	// An empty password would hash and compare successfully at login, silently
+	// bootstrapping a passwordless admin. config.Load already rejects it; this
+	// guard covers the exported API for direct callers that skip validation.
+	if cfg.Admin.Password == "" {
+		return fmt.Errorf("seed admin: refusing an empty admin password: set admin.password in config.yaml or GOZONE_ADMIN_PASSWORD")
+	}
 	// Usernames and emails are stored lowercase (the schema's lowercased
 	// generated columns carry UNIQUE indexes). Fold the configured bootstrap
 	// values the same way so the seed insert and the username lookups below
