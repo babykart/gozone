@@ -296,10 +296,71 @@ func TestChangePassword_WrongCurrentRejected(t *testing.T) {
 	if w.Code == http.StatusSeeOther {
 		t.Errorf("wrong current password should not be accepted (got redirect 303)")
 	}
+	if !strings.Contains(w.Body.String(), "Current password is incorrect") {
+		t.Errorf("expected the wrong-current-password error message in the body, got: %s", w.Body.String())
+	}
 	var unchanged string
 	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&unchanged)
 	if unchanged != hash {
 		t.Error("password hash should be unchanged after rejected change")
+	}
+}
+
+// TestChangePassword_ReuseRejected pins the history-reuse rejection of the
+// self-service flow: with password.history_size > 0, a new password found in
+// the user's history is refused with the reuse error and the stored hash is
+// left untouched (the old password still verifies). It is a regression guard
+// for the bcrypt-out-of-transaction restructure (advisory M5): the reuse
+// decision must survive the move of the comparisons ahead of the short
+// compare-and-swap write transaction.
+func TestChangePassword_ReuseRejected(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	h.Cfg.Password.HistorySize = 3
+	_ = seedAdminUser(t, h)
+	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
+
+	// A previous password sits in the history, exactly as an earlier
+	// rotation recorded it.
+	prevHash, err := bcrypt.GenerateFromPassword([]byte("Reused1!x"), 4)
+	if err != nil {
+		t.Fatalf("hash: %v", err)
+	}
+	if _, err := h.DB.ExecContext(context.Background(),
+		`INSERT INTO password_history (user_id, password_hash) VALUES (?, ?)`,
+		uid, string(prevHash)); err != nil {
+		t.Fatalf("seed password history: %v", err)
+	}
+
+	var hash string
+	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash)
+
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey,
+		&models.User{ID: uid, Username: "target", Role: "user", PasswordHash: hash})
+
+	// "Reused1!x" passes the strict policy (length + all classes) and is NOT
+	// the current password, so only the history check can reject it.
+	body := "current_password=Oldpass1!&new_password=Reused1!x&confirm_password=Reused1!x"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/change-password", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(ctx)
+	h.ChangePassword(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("a reused password must be rejected with 400, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Password was used recently") {
+		t.Errorf("expected the reuse error message in the body, got: %s", w.Body.String())
+	}
+
+	var unchanged string
+	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&unchanged)
+	if unchanged != hash {
+		t.Error("password hash must be unchanged after a rejected reuse")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(unchanged), []byte("Oldpass1!")); err != nil {
+		t.Errorf("the old password must still verify after the rejected change: %v", err)
 	}
 }
 

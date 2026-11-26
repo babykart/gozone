@@ -8,6 +8,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/babykart/gozone/internal/constants"
+	"github.com/babykart/gozone/internal/database"
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/validators"
@@ -48,13 +49,19 @@ func (h *Handler) ChangePasswordPage(w http.ResponseWriter, r *http.Request) {
 //
 // It verifies the current password, validates the new one against the policy
 // and history, writes the new hash, and clears must_change_password so the
-// force-change gate reopens. The whole operation runs in a transaction.
+// force-change gate reopens.
 //
-// The current password hash is refetched inside the transaction rather than
-// read from the request context: loadUser no longer selects password_hash,
-// and reading it under the tx closes the TOCTOU window
-// between the verify and the UPDATE — the hash we compare is the same one we
-// will overwrite a few statements down.
+// The flow runs in two phases so the expensive bcrypt work never holds a
+// database transaction: on SQLite's single-connection pool an open
+// transaction serializes every other request behind it for the duration of
+// the comparisons. Phase one runs on the plain DB handle — refetch the
+// current hash (loadUser no longer selects password_hash, so it is not in
+// the request context), verify the current password, refuse a new password
+// identical to the current one, run the history reuse check, hash the new
+// password. Phase two is a short transaction: a compare-and-swap write
+// (SetUserPasswordIfMatch) keyed on the hash verified in phase one — a
+// concurrent change matches zero rows and rolls the whole change back —
+// plus the history record and the audit entry.
 func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 	if user == nil {
@@ -106,19 +113,12 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	tx, err := h.DB.BeginTx(ctx, nil)
-	if err != nil {
-		h.renderInternalError(w, r, "Failed to begin transaction", err)
-		return
-	}
-	defer tx.Rollback()
 
-	// Refetch the current hash inside the tx so the verify-and-replace
-	// sequence is atomic: loadUser no longer carries the
-	// hash in the request context, and reading it under the transaction
-	// means the hash we bcrypt-compare is the same row we UPDATE below.
+	// Phase one — no transaction held. Refetch the current hash from the
+	// plain DB handle: loadUser no longer carries it in the request context,
+	// and this read is the value the phase-two compare-and-swap keys on.
 	var currentHash string
-	if err := tx.QueryRowContext(ctx,
+	if err := h.DB.QueryRowContext(ctx,
 		"SELECT password_hash FROM users WHERE id = ?", user.ID,
 	).Scan(&currentHash); err != nil {
 		h.renderInternalError(w, r, "Failed to verify current password", err)
@@ -137,21 +137,23 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// to 0, i.e. no reuse check at all). Otherwise a user whose password an
 	// admin reset (must_change_password forced) — or whose password simply
 	// expired — can "change" to the very password a third party already
-	// knows, clearing the forced-change flag with no real rotation. Reuses
-	// the hash refetched under the transaction, so the compare is atomic
-	// with the UPDATE below.
+	// knows, clearing the forced-change flag with no real rotation.
 	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(newPassword)); err == nil {
 		h.renderError(w, r, "New password must be different from the current password")
 		return
 	}
 
+	// History reuse check: the current password counts as used via the
+	// explicit currentHash comparison inside PasswordMatchesAny. The hashes
+	// are loaded and compared before the transaction opens — bcrypt
+	// comparisons must never hold SQLite's single-connection pool.
 	if h.Cfg.Password.HistorySize > 0 {
-		reused, err := tx.PasswordHistoryReused(ctx, user.ID, newPassword, h.Cfg.Password.HistorySize)
+		historyHashes, err := h.DB.PasswordHistoryHashes(ctx, user.ID, h.Cfg.Password.HistorySize)
 		if err != nil {
 			h.renderInternalError(w, r, "Failed to check password history", err)
 			return
 		}
-		if reused {
+		if database.PasswordMatchesAny(newPassword, currentHash, historyHashes) {
 			h.renderError(w, r, "Password was used recently; choose a different one")
 			return
 		}
@@ -163,6 +165,15 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Phase two — short compare-and-swap transaction: only the write, the
+	// history record and the audit entry run under the transaction.
+	tx, err := h.DB.BeginTx(ctx, nil)
+	if err != nil {
+		h.renderInternalError(w, r, "Failed to begin transaction", err)
+		return
+	}
+	defer tx.Rollback()
+
 	// tokens_valid_after is written from the Go clock (UTC, truncated to
 	// the second) instead of the SQL CURRENT_TIMESTAMP: the Auth middleware
 	// compares it against the JWT iat claim, which is second-granularity. A
@@ -170,11 +181,16 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// keeps microseconds) or a non-UTC session offset (MySQL/PostgreSQL),
 	// either of which cuts off the token re-issued just below.
 	tva := time.Now().UTC().Truncate(time.Second)
-	if _, err := tx.ExecContext(ctx,
-		"UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 0, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ?",
-		string(hash), tva, user.ID,
-	); err != nil {
+	swapped, err := tx.SetUserPasswordIfMatch(ctx, user.ID, currentHash, string(hash), 0, tva)
+	if err != nil {
 		h.renderInternalError(w, r, "Failed to update password", err)
+		return
+	}
+	if !swapped {
+		// The stored hash no longer equals the one verified in phase one:
+		// another change landed in between. Nothing was written (the
+		// deferred rollback releases the transaction); the user retries.
+		h.renderError(w, r, "Your password was changed while you were editing this form. Try again.")
 		return
 	}
 

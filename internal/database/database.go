@@ -672,6 +672,40 @@ func (db *DB) AdminUnlockUser(ctx context.Context, userID int64) error {
 	return err
 }
 
+// SetUserPasswordIfMatch writes a new password hash inside the transaction,
+// but only when the stored hash still equals expectedHash — the hash the
+// caller verified before doing the expensive bcrypt work outside the
+// transaction. This compare-and-swap keeps verify-and-replace atomic without
+// holding the transaction (and, on SQLite's single-connection pool, every
+// other database client) open across the bcrypt comparisons: a concurrent
+// password change makes the WHERE clause match zero rows and the caller
+// rolls back instead of overwriting the other change.
+//
+// The write touches exactly the columns the password-rotation flows set:
+// password_hash, password_changed_at (refreshed to CURRENT_TIMESTAMP),
+// must_change_password, tokens_valid_after and credential_version
+// (incremented — every password set invalidates outstanding sessions and API
+// keys). tva must already be UTC-truncated to the second by the caller: the
+// Auth middleware compares it against second-granularity JWT iat claims.
+// History rows remain the caller's job via RecordPassword.
+//
+// A mismatch (including an unknown user id) is NOT an error: it returns
+// (false, nil) and the caller treats it as a lost race and rolls back.
+func (tx *Tx) SetUserPasswordIfMatch(ctx context.Context, userID int64, expectedHash, newHash string, mustChange int, tva time.Time) (bool, error) {
+	res, err := tx.ExecContext(ctx,
+		`UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, must_change_password = ?, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?`,
+		newHash, mustChange, tva, userID, expectedHash,
+	)
+	if err != nil {
+		return false, fmt.Errorf("compare-and-swap password: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("compare-and-swap password: %w", err)
+	}
+	return n > 0, nil
+}
+
 // Begin starts a transaction with automatic placeholder rebinding.
 func (db *DB) Begin() (*Tx, error) {
 	return db.BeginTx(context.Background(), nil)

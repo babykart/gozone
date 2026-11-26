@@ -24,8 +24,8 @@ import (
 )
 
 // rowQuerier is the subset of *database.DB / *database.Tx that resolveUser
-// needs. Accepting either lets unlock run on a bare DB handle while
-// reset-password runs inside a transaction.
+// needs. Accepting either lets callers resolve a user on a bare DB handle or
+// inside a transaction.
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
@@ -117,7 +117,7 @@ func newResetPasswordCmd() *cobra.Command {
 // resolveUser resolves a user by numeric ID or (case-insensitive) username,
 // returning the numeric ID and the canonical username. It is shared by the
 // unlock and reset-password subcommands and accepts either a *database.DB or
-// a *database.Tx so reset-password can run it inside its transaction.
+// a *database.Tx.
 func resolveUser(ctx context.Context, q rowQuerier, ident string) (int64, string, error) {
 	if id, perr := strconv.ParseInt(ident, 10, 64); perr == nil && id > 0 {
 		var username string
@@ -215,8 +215,13 @@ func openDatabaseFor(cfg *config.DatabaseConfig, migrate bool) (*database.DB, er
 // resetUserPassword resolves the target user, hashes the new password with the
 // configured bcrypt cost, writes it (rejecting recent reuse when history is
 // enabled), and records an audit entry attributing the action to the shell
-// operator. The lookup, reuse check, update and history write run in a single
-// transaction; the audit entry is written after the commit, best-effort (see
+// operator. The flow runs in two phases so the expensive bcrypt work never
+// holds a transaction (on SQLite's single-connection pool an open transaction
+// serializes every other database client behind it): phase one, on the plain
+// DB handle, resolves the user, runs the reuse check and hashes the new
+// password; phase two is a short transaction holding only a guarded UPDATE
+// (compare-and-swap on the hash verified in phase one) and the history
+// record. The audit entry is written after the commit, best-effort (see
 // below).
 func resetUserPassword(cfg *config.Config, ident, password string, migrate bool) error {
 	logger.Init(cfg.Logging.Level)
@@ -230,25 +235,31 @@ func resetUserPassword(cfg *config.Config, ident, password string, migrate bool)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-	defer tx.Rollback() // #nosec G104 -- committed explicitly on success
-
-	userID, username, err := resolveUser(ctx, tx, ident)
+	userID, username, err := resolveUser(ctx, db, ident)
 	if err != nil {
 		return err
 	}
 
-	// Reject reuse of a recent password (includes the current one, which is
-	// part of the history).
+	// Read the hash the phase-two compare-and-swap keys on, on the plain DB
+	// handle: the reuse check compares against it and the guarded UPDATE
+	// refuses to overwrite a password that changed since this read.
+	var currentHash string
+	if err := db.QueryRowContext(ctx,
+		`SELECT password_hash FROM users WHERE id = ?`, userID,
+	).Scan(&currentHash); err != nil {
+		return fmt.Errorf("load current password hash: %w", err)
+	}
+
+	// Reject reuse of a recent password (the current one counts as used via
+	// the explicit currentHash comparison inside PasswordMatchesAny). Runs
+	// before the transaction opens: bcrypt comparisons must not hold the
+	// connection.
 	if cfg.Password.HistorySize > 0 {
-		reused, err := tx.PasswordHistoryReused(ctx, userID, password, cfg.Password.HistorySize)
+		historyHashes, err := db.PasswordHistoryHashes(ctx, userID, cfg.Password.HistorySize)
 		if err != nil {
 			return fmt.Errorf("check password history: %w", err)
 		}
-		if reused {
+		if database.PasswordMatchesAny(password, currentHash, historyHashes) {
 			return fmt.Errorf("password was used recently; choose a different one")
 		}
 	}
@@ -265,21 +276,31 @@ func resetUserPassword(cfg *config.Config, ident, password string, migrate bool)
 		return fmt.Errorf("hash password: %w", err)
 	}
 
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback() // #nosec G104 -- committed explicitly on success
+
 	// tokens_valid_after is written from the Go clock (UTC, truncated to
 	// the second) instead of the SQL CURRENT_TIMESTAMP: the Auth middleware
 	// compares it against the JWT iat claim, which is second-granularity,
 	// while a SQL-side value can carry sub-second precision (PostgreSQL) or
 	// a non-UTC session offset (MySQL/PostgreSQL).
 	tva := time.Now().UTC().Truncate(time.Second)
+	// The UPDATE stays local rather than going through
+	// tx.SetUserPasswordIfMatch because it also bumps updated_at; the
+	// AND password_hash clause is the same compare-and-swap guard: a
+	// password changed since the phase-one read matches zero rows.
 	res, err := tx.ExecContext(ctx,
-		"UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ?",
-		string(hash), tva, userID,
+		"UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?",
+		string(hash), tva, userID, currentHash,
 	)
 	if err != nil {
 		return fmt.Errorf("update password: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("user id=%d not found", userID)
+		return fmt.Errorf("user's password changed concurrently; retry")
 	}
 
 	if cfg.Password.HistorySize > 0 {

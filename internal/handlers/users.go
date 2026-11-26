@@ -314,13 +314,16 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Fetch the target user to compare current role/enabled and enforce guards.
+	// password_hash comes along for the password-change path: it is the value
+	// the compare-and-swap write keys on and the reuse check compares against.
 	var target models.User
 	var targetEnabled int
+	var currentHash string
 	err = h.DB.QueryRowContext(r.Context(),
-		`SELECT id, username, email, first_name, last_name, role, enabled
+		`SELECT id, username, email, first_name, last_name, role, enabled, password_hash
 		 FROM users WHERE id = ?`, userID,
 	).Scan(&target.ID, &target.Username, &target.Email, &target.FirstName, &target.LastName,
-		&target.Role, &targetEnabled)
+		&target.Role, &targetEnabled, &currentHash)
 	if err != nil {
 		h.renderErrorStatus(w, r, http.StatusNotFound, "User not found")
 		return
@@ -342,6 +345,40 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+
+	// Pre-transaction password work: the reuse check and the bcrypt hash are
+	// the expensive part of a password change, and on SQLite's
+	// single-connection pool any work done while a transaction holds the
+	// connection blocks every other request for its duration. They therefore
+	// run BEFORE the transaction opens; the transaction itself performs only
+	// the short compare-and-swap write (SetUserPasswordIfMatch), which keeps
+	// verify-and-replace atomic.
+	var newHash string
+	if newPassword != "" {
+		// Prevent reuse of a recent password (the current one counts as used
+		// via the explicit currentHash comparison inside PasswordMatchesAny).
+		// Gated on HistorySize > 0: with history disabled, admin resets must
+		// keep accepting any policy-valid password, including a repeat of the
+		// current one.
+		if h.Cfg.Password.HistorySize > 0 {
+			historyHashes, err := h.DB.PasswordHistoryHashes(ctx, userID, h.Cfg.Password.HistorySize)
+			if err != nil {
+				h.renderInternalError(w, r, "Failed to check password history", err)
+				return
+			}
+			if database.PasswordMatchesAny(newPassword, currentHash, historyHashes) {
+				h.renderError(w, r, "Password was used recently; choose a different one")
+				return
+			}
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), h.Cfg.Auth.BcryptCost)
+		if err != nil {
+			h.renderError(w, r, passwordHashErrorMessage(err))
+			return
+		}
+		newHash = string(hash)
+	}
+
 	tx, err := h.DB.BeginTx(ctx, nil)
 	if err != nil {
 		h.renderInternalError(w, r, "Failed to begin transaction", err)
@@ -395,33 +432,24 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update password if provided
+	// Update password if provided. The write is a compare-and-swap keyed on
+	// the hash read before the transaction opened: a concurrent password
+	// change matches zero rows, and the whole update — profile changes
+	// included — rolls back instead of overwriting the other change. The
+	// reuse check and the bcrypt hash already ran before the transaction
+	// opened (see above).
 	if newPassword != "" {
-		// Prevent reuse of a recent password (includes the current one, which
-		// is part of the history). Checked inside the transaction.
-		if h.Cfg.Password.HistorySize > 0 {
-			reused, err := tx.PasswordHistoryReused(ctx, userID, newPassword, h.Cfg.Password.HistorySize)
-			if err != nil {
-				h.renderInternalError(w, r, "Failed to check password history", err)
-				return
-			}
-			if reused {
-				h.renderError(w, r, "Password was used recently; choose a different one")
-				return
-			}
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), h.Cfg.Auth.BcryptCost)
-		if err != nil {
-			h.renderError(w, r, passwordHashErrorMessage(err))
-			return
-		}
-		_, err = tx.ExecContext(ctx, "UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ?", string(hash), tva, userID)
+		swapped, err := tx.SetUserPasswordIfMatch(ctx, userID, currentHash, newHash, 1, tva)
 		if err != nil {
 			h.renderInternalError(w, r, "Failed to update password", err)
 			return
 		}
+		if !swapped {
+			h.renderError(w, r, "The user's password was changed while you were editing. No changes were saved. Review and retry.")
+			return
+		}
 		if h.Cfg.Password.HistorySize > 0 {
-			if err := tx.RecordPassword(ctx, userID, string(hash)); err != nil {
+			if err := tx.RecordPassword(ctx, userID, newHash); err != nil {
 				h.renderInternalError(w, r, "Failed to record password history", err)
 				return
 			}
