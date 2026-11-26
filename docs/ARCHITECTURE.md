@@ -398,7 +398,7 @@ GET /auth/oidc/<provider>/callback?code=…&state=…
   │
   ▼ resolveSSOUser
   ├── FindUserByExternalIdentity(iss, sub)        ← existing link (external_identities)
-   ├── else email link (only if email_verified):   FindUserByEmail → link identity  (links EXISTING account, regardless of auto_provision; ADMIN accounts are never e-mail-linked — the match is skipped and resolution falls through to the conflict path)
+   ├── else email link (only if email_verified):   FindUserByEmail → link identity  (links EXISTING account, regardless of auto_provision; PRIVILEGED accounts (admin/operator) are never e-mail-linked — the match is skipped and resolution falls through to the conflict path)
    ├── else auto_provision (if enabled):           CreateExternalUser + link        (gates only NEW account creation)
   └── syncSSOAttributes (IdP-authoritative):
         ├── role (role_claim + admin_role_values, last-admin guarded)

@@ -500,17 +500,20 @@ func TestResolveSSOUser_UnverifiedEmailNoAutoProvision(t *testing.T) {
 }
 
 // The oidc.allowed_email_domains filter gates every path that establishes a
-// NEW SSO association: e-mail linking (to any existing account, admins
-// included) and auto-provisioning. Existing (issuer, subject) links are
-// deliberately exempt — they were established under an earlier policy.
+// NEW SSO association: e-mail linking (privileged accounts — admin/operator —
+// are never e-mail-linked) and auto-provisioning. Existing (issuer, subject)
+// links are deliberately exempt — they were established under an earlier
+// policy.
 func TestResolveSSOUser_EmailLinkBlockedByDomainFilter(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
 	h.Cfg.OIDC.AutoProvision = false
 	h.Cfg.OIDC.AllowedEmailDomains = []string{"corp.example.com"}
 	ctx := context.Background()
-	// Local admin whose e-mail also exists at a public IdP: without the
-	// filter, any verified match there would link straight into the account.
+	// Local admin whose e-mail also exists at a public IdP: the privilege
+	// guard already refuses to e-mail-link an admin regardless of the
+	// filter; the filter independently blocks the e-mail-link path for
+	// non-privileged accounts whose domain is not allowed.
 	_, err := h.DB.ExecContext(ctx,
 		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, ?, ?, 1)`,
 		"adminvictim", "root@gmail.com", "$2a$04$placeholderhashplaceholderhashplaceholderhashplaceholde", "admin")
@@ -816,6 +819,138 @@ func TestResolveSSOUser_AlreadyLinkedAdminSucceeds(t *testing.T) {
 	}
 	if got.Role != "admin" {
 		t.Errorf("expected role admin, got %q", got.Role)
+	}
+}
+
+// TestResolveSSOUser_OperatorEmailNotLinked_AutoProvisionOff extends the
+// IdP-admin-takeover regression to OPERATOR accounts (advisory M1): an IdP
+// asserting the VERIFIED e-mail of a local operator must never be linked to
+// that operator. E-mail auto-linking must skip privileged accounts
+// (admin/operator) and fall through to the same no-linked-account error as
+// any unmatched identity; no external-identities row may be created for the
+// operator.
+func TestResolveSSOUser_OperatorEmailNotLinked_AutoProvisionOff(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = false
+	ctx := context.Background()
+	opID := insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, ?, ?, 1)`,
+		"localops", "ops@example.com", "$2a$04$placeholderhashplaceholderhashplaceholderhashplaceholde", "operator")
+
+	claims := &oidc.Claims{
+		Issuer: "https://idp.example.com", Subject: "sub-operator-takeover",
+		Email: "ops@example.com", EmailVerified: true,
+	}
+	_, err := h.resolveSSOUser(ctx, claims)
+	if err == nil {
+		t.Fatal("expected error: a verified operator email must not be SSO-linked (auto_provision off)")
+	}
+	if !strings.Contains(err.Error(), "no linked local account and auto_provision is disabled") {
+		t.Errorf("expected the no-linked-account fall-through error, got %v", err)
+	}
+	linked, err := h.DB.FindUserByExternalIdentity(ctx, claims.Issuer, claims.Subject)
+	if err != nil {
+		t.Fatalf("FindUserByExternalIdentity: %v", err)
+	}
+	if linked != nil {
+		t.Errorf("operator must not be linked via email auto-link, got %+v", linked)
+	}
+	var identityRows int
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM external_identities WHERE user_id = ?", opID).Scan(&identityRows); err != nil {
+		t.Fatalf("count external_identities: %v", err)
+	}
+	if identityRows != 0 {
+		t.Errorf("operator account must have no external identity rows, got %d", identityRows)
+	}
+	// The operator row itself is untouched.
+	var role string
+	if err := h.DB.QueryRowContext(ctx, "SELECT role FROM users WHERE id = ?", opID).Scan(&role); err != nil {
+		t.Fatalf("read operator role: %v", err)
+	}
+	if role != "operator" {
+		t.Errorf("operator role changed to %q", role)
+	}
+}
+
+// TestResolveSSOUser_OperatorEmailNotLinked_AutoProvisionOn is the same
+// operator-takeover regression with auto_provision on: skipping the operator
+// e-mail link falls through to CreateExternalUser, which hits the
+// unique-email constraint and surfaces the provisioning-conflict error — a
+// single clean failure instead of a silent operator takeover. No identity
+// row, no second user.
+func TestResolveSSOUser_OperatorEmailNotLinked_AutoProvisionOn(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = true
+	h.Cfg.OIDC.DefaultRole = "user"
+	ctx := context.Background()
+	opID := insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, ?, ?, 1)`,
+		"localops", "ops@example.com", "$2a$04$placeholderhashplaceholderhashplaceholderhashplaceholde", "operator")
+
+	claims := &oidc.Claims{
+		Issuer: "https://idp.example.com", Subject: "sub-operator-takeover",
+		Email: "ops@example.com", EmailVerified: true,
+		PreferredUsername: "attacker",
+	}
+	_, err := h.resolveSSOUser(ctx, claims)
+	if err == nil {
+		t.Fatal("expected error: a verified operator email must not be SSO-linked (auto_provision on)")
+	}
+	if !strings.Contains(err.Error(), "account provisioning conflict") {
+		t.Errorf("expected the provisioning-conflict error, got %v", err)
+	}
+	linked, lerr := h.DB.FindUserByExternalIdentity(ctx, claims.Issuer, claims.Subject)
+	if lerr != nil {
+		t.Fatalf("FindUserByExternalIdentity: %v", lerr)
+	}
+	if linked != nil {
+		t.Errorf("operator must not be linked via email auto-link, got %+v", linked)
+	}
+	var identityRows int
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM external_identities WHERE user_id = ?", opID).Scan(&identityRows); err != nil {
+		t.Fatalf("count external_identities: %v", err)
+	}
+	if identityRows != 0 {
+		t.Errorf("operator account must have no external identity rows, got %d", identityRows)
+	}
+	var userCount int
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM users WHERE email = ?", claims.Email).Scan(&userCount); err != nil {
+		t.Fatalf("count users by email: %v", err)
+	}
+	if userCount != 1 {
+		t.Errorf("exactly one user with the operator email must exist, got %d", userCount)
+	}
+}
+
+// TestResolveSSOUser_AlreadyLinkedOperatorSucceeds pins the unaffected side
+// of the guard: an operator whose (issuer, subject) identity was linked
+// BEFORE (or by an administrator) must keep resolving by that link — step 1
+// of resolution is not subject to the e-mail-link privilege guard.
+func TestResolveSSOUser_AlreadyLinkedOperatorSucceeds(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = false // link resolution must not depend on provisioning
+	ctx := context.Background()
+	op, err := h.DB.CreateExternalUser(ctx, "linkedops", "linkedops@example.com", "", "", "operator",
+		"https://idp.example.com", "sub-linked-ops")
+	if err != nil {
+		t.Fatalf("CreateExternalUser: %v", err)
+	}
+	claims := &oidc.Claims{Issuer: "https://idp.example.com", Subject: "sub-linked-ops"}
+	got, err := h.resolveSSOUser(ctx, claims)
+	if err != nil {
+		t.Fatalf("resolveSSOUser for an already-linked operator: %v", err)
+	}
+	if got.ID != op.ID {
+		t.Errorf("expected the pre-linked operator %d, got %d", op.ID, got.ID)
+	}
+	if got.Role != "operator" {
+		t.Errorf("expected role operator, got %q", got.Role)
 	}
 }
 

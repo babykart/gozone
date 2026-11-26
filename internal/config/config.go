@@ -270,10 +270,11 @@ type OIDCConfig struct {
 	AllowLocalLogin bool `yaml:"allow_local_login"`
 	// AutoProvision creates a local user automatically on first successful SSO
 	// login. It gates ONLY the creation of new accounts: linking an existing
-	// local account by a verified email always works (email_verified must be
-	// true), as does a pre-existing external-identity link. When false and no
-	// matching existing account is found, login is refused. Default false —
-	// operators must opt in to JIT provisioning.
+	// ordinary local account by a verified email always works
+	// (email_verified must be true) — privileged accounts (admin/operator)
+	// are never e-mail-linked — as does a pre-existing external-identity
+	// link. When false and no matching existing account is found, login is
+	// refused. Default false — operators must opt in to JIT provisioning.
 	AutoProvision bool `yaml:"auto_provision"`
 	// RequireVerifiedEmail gates email-based linking to an existing local
 	// account on the IdP's email_verified claim. Default true (secure): an
@@ -322,9 +323,10 @@ type OIDCConfig struct {
 	// and auto-provisioning require the claim's e-mail domain to be listed —
 	// with public provider presets (Google, GitHub) an unrestricted config
 	// lets any IdP account link to an existing account or become a
-	// provisioned user. Admin accounts are never e-mail-linked regardless of
-	// this filter: whoever controls the IdP must not gain control of the
-	// GoZone admin. Matching is exact on the lowercased domain;
+	// provisioned user. Privileged accounts (admin or operator) are never
+	// e-mail-linked regardless of this filter: whoever controls the IdP must
+	// not gain control of an admin, nor of an operator (an operator holds
+	// full DNS control). Matching is exact on the lowercased domain;
 	// entries are normalized (trimmed, lowercased, one leading "@" stripped)
 	// at load time. Existing (issuer, subject) links are unaffected: they
 	// were established deliberately and keep working. Empty (default) accepts
