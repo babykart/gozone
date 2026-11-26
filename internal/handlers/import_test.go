@@ -75,6 +75,40 @@ www IN A 192.0.2.1
 	}
 }
 
+// TestImportZone_RFC2317ZoneRedirectEscaped is the M7 regression on the
+// import flow: the success redirect back to the zone view must
+// percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
+// the zone id into two path segments and 404 the follow-up GET.
+func TestImportZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, importPDNS())
+	defer srv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	bindContent := `$ORIGIN example.com.
+$TTL 3600
+@ IN SOA ns1.example.com. hostmaster.example.com. 2024010100 3600 900 1209600 3600
+@ IN NS ns1.example.com.
+www IN A 192.0.2.1`
+
+	body := fmt.Sprintf("--boundary\r\nContent-Disposition: form-data; name=\"zonefile\"; filename=\"test.zone\"\r\nContent-Type: text/plain\r\n\r\n%s\r\n--boundary--\r\n", bindContent)
+	r := httptest.NewRequest(http.MethodPost, "/zones/x/import", strings.NewReader(body))
+	r.SetPathValue("zone_id", "0/25.2.0.192.in-addr.arpa.")
+	r.Header.Set("Content-Type", "multipart/form-data; boundary=boundary")
+	r = withUserContext(r, &models.User{ID: 1, Username: "test", Role: "admin"})
+
+	w := httptest.NewRecorder()
+	h.ImportZone(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d body=%s", w.Code, w.Body.String())
+	}
+	if loc, want := w.Header().Get("Location"), "/zones/0%2F25.2.0.192.in-addr.arpa."; loc != want {
+		t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+	}
+}
+
 func TestImportZone_CSV(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, importPDNS())

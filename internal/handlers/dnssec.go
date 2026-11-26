@@ -46,7 +46,7 @@ func (h *Handler) CreateCryptokey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther) // #nosec G710
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // ToggleCryptokey activates or deactivates a DNSSEC key.
@@ -86,7 +86,7 @@ func (h *Handler) ToggleCryptokey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther) // #nosec G710
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // DeleteCryptokey deletes a DNSSEC key from a zone.
@@ -115,7 +115,7 @@ func (h *Handler) DeleteCryptokey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther) // #nosec G710
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // GetDNSSECAlgorithms returns the list of supported DNSSEC algorithms.
@@ -138,5 +138,5 @@ func (h *Handler) ClearZoneCache(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log clear_zone_cache", "zone_id", zoneID, "error", err)
 	}
 
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther) // #nosec G710
+	zoneRedirect(w, r, zoneID, "")
 }

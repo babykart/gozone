@@ -481,8 +481,7 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "apply_template", Details: fmt.Sprintf("Applied template %s", templateIDStr)}); err != nil {
 		logger.Error("failed to log activity", "error", err)
 	}
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // getTemplateRecords returns all records for a template. ctx propagates

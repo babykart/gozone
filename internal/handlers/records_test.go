@@ -124,6 +124,70 @@ func TestCreateRecord_Success(t *testing.T) {
 	}
 }
 
+// TestCreateRecord_RFC2317ZoneRedirectEscaped is the M7 regression on the web
+// create flow: both CreateRecord redirects (success → zone view, missing
+// fields → create page) must percent-encode an RFC 2317 zone id. A raw "/"
+// in the Location would split the zone id into two path segments, so the
+// follow-up GET would match {zone_id} with a truncated id and 404.
+func TestCreateRecord_RFC2317ZoneRedirectEscaped(t *testing.T) {
+	t.Parallel()
+	const zoneID = "0/25.2.0.192.in-addr.arpa."
+	const wantZoneView = "/zones/0%2F25.2.0.192.in-addr.arpa."
+
+	t.Run("success redirect", func(t *testing.T) {
+		h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPatch {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(models.Zone{ID: zoneID, Name: zoneID, Kind: "Native"})
+		})
+		defer pdnsSrv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+		user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+		ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+		// An absolute name keeps the record-name validator (which rejects "/"
+		// labels) out of the way; the assertion targets the redirect only.
+		body := "name=www.example.com.&type=A&content=1.2.3.4&ttl=300"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/zones/x/records/create", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.SetPathValue("zone_id", zoneID)
+		r = r.WithContext(ctx)
+		h.CreateRecord(w, r)
+
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+		}
+		if loc := w.Header().Get("Location"); loc != wantZoneView {
+			t.Errorf("Location = %q, want the percent-encoded %q", loc, wantZoneView)
+		}
+	})
+
+	t.Run("missing fields redirect to records/new", func(t *testing.T) {
+		h := newTestHandler(t)
+		user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+		ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/zones/x/records/create", strings.NewReader("name=&type=&content="))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.SetPathValue("zone_id", zoneID)
+		r = r.WithContext(ctx)
+		h.CreateRecord(w, r)
+
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303, got %d", w.Code)
+		}
+		if loc, want := w.Header().Get("Location"), wantZoneView+"/records/new"; loc != want {
+			t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+		}
+	})
+}
+
 // TestCreateRecord_RejectsInvalidTTLOrPriority guards the TTL/priority
 // validation contract: a
 // non-numeric or non-positive TTL, or a non-numeric/negative priority, must be

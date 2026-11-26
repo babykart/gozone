@@ -94,8 +94,7 @@ func (h *Handler) CreateRecord(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if name == "" || recordType == "" || content == "" {
-		// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-		http.Redirect(w, r, "/zones/"+zoneID+"/records/new", http.StatusSeeOther)
+		zoneRedirect(w, r, zoneID, "/records/new")
 		return
 	}
 
@@ -134,8 +133,7 @@ func (h *Handler) CreateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // EditRecordPage renders the record edit form (GET /zones/{zone_id}/records/edit?name=...&type=...&content=...&priority=...).
@@ -236,8 +234,7 @@ func (h *Handler) UpdateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // InlineUpdateRecord updates a record via AJAX and returns JSON (POST /zones/{zone_id}/records/inline-update).
@@ -461,8 +458,7 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	if err := r.ParseForm(); err != nil {
-		// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-		http.Redirect(w, r, "/zones/"+zoneID+"/records/new", http.StatusSeeOther)
+		zoneRedirect(w, r, zoneID, "/records/new")
 		return
 	}
 
@@ -538,8 +534,7 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log create_record activity", "zone_id", zoneID, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // batchLogEntry captures the user-facing details of one submitted record row
@@ -1085,8 +1080,7 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log delete_record activity", "zone_id", zoneID, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // recordIdentity uniquely identifies a single record within an RRSet on the

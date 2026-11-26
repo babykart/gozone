@@ -428,6 +428,49 @@ func TestApplyTemplateToZone(t *testing.T) {
 	}
 }
 
+// TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped is the M7 regression on
+// the apply-template flow: the success redirect back to the zone view must
+// percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
+// the zone id into two path segments and 404 the follow-up GET.
+func TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			// Empty zone: the merge fetch reads no existing records.
+			w.Write([]byte(`{"rrsets":[]}`)) // #nosec G104 -- test helper
+			return
+		}
+		if r.Method == http.MethodPatch {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	defer srv.Close()
+
+	templateID := seedTemplate(t, h, "rfc2317-tmpl", "")
+	// An absolute record name keeps the record-name validator (which rejects
+	// "/" labels) out of the way; the assertion targets the redirect only.
+	seedTemplateRecord(t, h, templateID, "www.example.com.", "A", "{{IP}}", 3600)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	body := "template_id=" + strconv.FormatInt(templateID, 10) + "&var_IP=10.0.0.1"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/x/apply-template", strings.NewReader(body))
+	r.SetPathValue("zone_id", "0/25.2.0.192.in-addr.arpa.")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, user)
+	h.ApplyTemplateToZone(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if loc, want := w.Header().Get("Location"), "/zones/0%2F25.2.0.192.in-addr.arpa."; loc != want {
+		t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+	}
+}
+
 // TestApplyTemplateToZone_NoDuplicateRRSets is the wire-level regression:
 // the PATCH body sent to PowerDNS must carry at most one RRSet per name+type.
 // PowerDNS 4.2+ answers 422 to duplicates, so a template with two @ NS rows

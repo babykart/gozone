@@ -92,6 +92,35 @@ func TestCreateCryptokey(t *testing.T) {
 	}
 }
 
+// TestCreateCryptokey_RFC2317ZoneRedirectEscaped is the M7 regression on the
+// DNSSEC create flow: the success redirect back to the zone view must
+// percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
+// the zone id into two path segments and 404 the follow-up GET.
+func TestCreateCryptokey_RFC2317ZoneRedirectEscaped(t *testing.T) {
+	t.Parallel()
+	var rectifyCalls int
+	h, srv := newTestHandlerWithPDNS(t, dnssecHandlerWithCounter(&rectifyCalls))
+	defer srv.Close()
+
+	userID := seedUserWithHash(t, h, "rfc2317crypto", "pass", "admin")
+	user := &models.User{ID: userID, Username: "rfc2317crypto", Role: "admin"}
+
+	body := "keytype=ksk&algorithm=ecdsa256"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/x/cryptokeys/create", strings.NewReader(body))
+	r.SetPathValue("zone_id", "0/25.2.0.192.in-addr.arpa.")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, user)
+	h.CreateCryptokey(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if loc, want := w.Header().Get("Location"), "/zones/0%2F25.2.0.192.in-addr.arpa."; loc != want {
+		t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+	}
+}
+
 func TestToggleCryptokey_Activate(t *testing.T) {
 	t.Parallel()
 	var rectifyCalls int

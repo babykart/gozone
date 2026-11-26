@@ -29,6 +29,19 @@ func normalizeZoneName(name string) string {
 	return dnsops.NormalizeZoneName(name)
 }
 
+// zoneRedirect issues the shared 303 See Other redirect back into a zone
+// page after a zone-scoped POST. The zone id segment is percent-encoded so an
+// RFC 2317 reverse-delegation id (0/25.2.0.192.in-addr.arpa.) keeps its "/"
+// inside ONE path segment: a raw slash would split the id across two
+// segments, and the follow-up GET would match the {zone_id} route with a
+// truncated id and 404 (or reach the wrong zone).
+func zoneRedirect(w http.ResponseWriter, r *http.Request, zoneID, suffix string) {
+	// #nosec G710 -- fixed same-origin "/zones/" prefix, the zone segment is
+	// url.PathEscape'd, and suffixes are static route paths ("" or
+	// "/records/new"): no user-controlled host or path reaches the Location.
+	http.Redirect(w, r, "/zones/"+url.PathEscape(zoneID)+suffix, http.StatusSeeOther)
+}
+
 // PageInfo holds pagination state for template rendering.
 type PageInfo struct {
 	Current    int
@@ -739,8 +752,7 @@ func (h *Handler) RectifyZone(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log rectify_zone activity", "zone_id", zoneID, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // NotifyZone sends a NOTIFY message to slave servers for a zone (POST /zones/{zone_id}/notify).
@@ -759,8 +771,7 @@ func (h *Handler) NotifyZone(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log notify_zone activity", "zone_id", zoneID, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // CreateMetadata creates a zone metadata entry (POST /zones/{zone_id}/metadata/create).
@@ -813,8 +824,7 @@ func (h *Handler) CreateMetadata(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log create_metadata activity", "zone_id", zoneID, "kind", kind, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // DeleteMetadata removes a zone metadata entry (POST /zones/{zone_id}/metadata/delete).
@@ -847,8 +857,7 @@ func (h *Handler) DeleteMetadata(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log delete_metadata activity", "zone_id", zoneID, "kind", kind, "error", err)
 	}
 
-	// #nosec G710 -- zoneID from chi r.PathValue, controlled by route pattern
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 func (h *Handler) getZoneActivityLogs(ctx context.Context, zoneID string, page, perPage int) ([]models.ActivityLog, int) {

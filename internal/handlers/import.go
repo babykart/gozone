@@ -185,8 +185,7 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log import_zone activity", "zone_id", zoneID, "error", err)
 	}
 
-	// #nosec G710 — redirect target is "/zones/" + zoneID (chi PathValue, route-controlled); no user-controlled host/path.
-	http.Redirect(w, r, "/zones/"+zoneID, http.StatusSeeOther)
+	zoneRedirect(w, r, zoneID, "")
 }
 
 // buildImportMergePatch merges the parsed (wire-form) import RRSets into the

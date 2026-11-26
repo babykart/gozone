@@ -1099,6 +1099,35 @@ func TestRectifyZone_Success(t *testing.T) {
 	}
 }
 
+// TestRectifyZone_RFC2317ZoneRedirectEscaped is the M7 regression on the zone
+// tools flow: the rectify success redirect back to the zone view must
+// percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
+// the zone id into two path segments and 404 the follow-up GET.
+func TestRectifyZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	defer pdnsSrv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/x/rectify", nil)
+	r.SetPathValue("zone_id", "0/25.2.0.192.in-addr.arpa.")
+	r = r.WithContext(ctx)
+	h.RectifyZone(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d", w.Code)
+	}
+	if loc, want := w.Header().Get("Location"), "/zones/0%2F25.2.0.192.in-addr.arpa."; loc != want {
+		t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+	}
+}
+
 func TestRectifyZone_NonAdmin(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
