@@ -1,12 +1,13 @@
 {{define "record_edit.html"}}
 {{template "app_layout_start" .}}
+{{$zoneIDURL := pathescape .Zone.ID}}
 <div class="page-header">
     <div>
-        <a href="/zones" class="breadcrumb">Zones</a> / <a href="/zones/{{.Zone.ID}}" class="breadcrumb">{{.Zone.Name}}</a> / <h2>Edit Record</h2>
+        <a href="/zones" class="breadcrumb">Zones</a> / <a href="/zones/{{$zoneIDURL}}" class="breadcrumb">{{.Zone.Name}}</a> / <h2>Edit Record</h2>
     </div>
 </div>
 
-<form method="POST" action="/zones/{{.Zone.ID}}/records/update" class="card">
+<form method="POST" action="/zones/{{$zoneIDURL}}/records/update" class="card">
     <input type="hidden" name="gorilla.csrf.Token" value="{{ .CSRFToken }}">
     <input type="hidden" name="name" value="{{.Record.Name}}">
     <div class="form-row">
@@ -63,7 +64,7 @@
     </div>
     <div class="form-actions">
         <button type="submit" class="btn btn-primary">Update Record</button>
-        <a href="/zones/{{.Zone.ID}}" class="btn btn-secondary">Cancel</a>
+        <a href="/zones/{{$zoneIDURL}}" class="btn btn-secondary">Cancel</a>
     </div>
 </form>
 {{template "app_layout_end" .}}

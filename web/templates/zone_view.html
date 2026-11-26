@@ -1,5 +1,6 @@
 {{define "zone_view.html"}}
 {{template "app_layout_start" .}}
+{{$zoneIDURL := pathescape .Zone.ID}}
 <div class="page-header">
     <div>
         <a href="/zones" class="breadcrumb">Zones</a> / <h2>{{.Zone.Name}}</h2>
@@ -8,9 +9,9 @@
         <form method="GET" class="search-form inline">
             <input type="search" name="search" value="{{.Search}}" placeholder="Filter records..." class="search-input" aria-label="Filter records">
         </form>
-        <a href="/zones/{{.Zone.ID}}/records/new" class="btn btn-primary">Add Record</a>
-        <a href="/zones/{{.Zone.ID}}/export?format=bind" class="btn btn-secondary">BIND</a>
-        <a href="/zones/{{.Zone.ID}}/export?format=csv" class="btn btn-secondary">CSV</a>
+        <a href="/zones/{{$zoneIDURL}}/records/new" class="btn btn-primary">Add Record</a>
+        <a href="/zones/{{$zoneIDURL}}/export?format=bind" class="btn btn-secondary">BIND</a>
+        <a href="/zones/{{$zoneIDURL}}/export?format=csv" class="btn btn-secondary">CSV</a>
     </div>
 </div>
 
@@ -85,12 +86,12 @@
                 </td>
                 <td class="actions-cell">
                     <span class="rv"><button type="button" class="btn btn-sm btn-secondary" data-action="edit-record">Edit</button>
-                    <a class="btn btn-sm btn-secondary" href="/zones/{{$zoneID}}/records/edit?name={{urlquery .Name}}&amp;type={{urlquery .Type}}&amp;content={{urlquery .Record.Content}}&amp;priority={{if .Record.Priority}}{{.Record.Priority}}{{else}}0{{end}}">Edit page</a></span>
+                    <a class="btn btn-sm btn-secondary" href="/zones/{{$zoneIDURL}}/records/edit?name={{urlquery .Name}}&amp;type={{urlquery .Type}}&amp;content={{urlquery .Record.Content}}&amp;priority={{if .Record.Priority}}{{.Record.Priority}}{{else}}0{{end}}">Edit page</a></span>
                     <span class="ev hidden">
                         <button type="button" class="btn btn-sm btn-primary" data-action="save-record">Save</button>
                         <button type="button" class="btn btn-sm btn-secondary" data-action="cancel-edit">Cancel</button>
                     </span>
-                    <form method="POST" action="/zones/{{$zoneID}}/records/delete" class="inline record-delete" data-confirm="Delete record {{.Name}}?">
+                    <form method="POST" action="/zones/{{$zoneIDURL}}/records/delete" class="inline record-delete" data-confirm="Delete record {{.Name}}?">
                         <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
                         <input type="hidden" name="name" value="{{.Name}}">
                         <input type="hidden" name="type" value="{{.Type}}">
@@ -112,7 +113,7 @@
 <div class="empty-state">
     <h3>No records</h3>
     <p>{{if .Search}}No records match your search.{{else}}Add DNS records to this zone.{{end}}</p>
-    <a href="/zones/{{.Zone.ID}}/records/new" class="btn btn-primary">Add Record</a>
+    <a href="/zones/{{$zoneIDURL}}/records/new" class="btn btn-primary">Add Record</a>
 </div>
 {{end}}
 
@@ -137,7 +138,7 @@
                     {{end}}
                 </td>
                 <td class="actions-cell">
-                    <form method="POST" action="/zones/{{$zoneID}}/metadata/delete" class="inline" data-confirm="Delete metadata {{.Kind}}?">
+                    <form method="POST" action="/zones/{{$zoneIDURL}}/metadata/delete" class="inline" data-confirm="Delete metadata {{.Kind}}?">
                         <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
                         <input type="hidden" name="kind" value="{{.Kind}}">
                         <button type="submit" class="btn btn-sm btn-danger">Delete</button>
@@ -153,7 +154,7 @@
     {{end}}
     <details class="mt-1">
         <summary class="summary-toggle">Add Metadata</summary>
-        <form method="POST" action="/zones/{{.Zone.ID}}/metadata/create" class="mt-0-75">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/metadata/create" class="mt-0-75">
             <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
             <div class="form-row">
                 <div class="form-group">
@@ -202,12 +203,12 @@
                 </td>
                 <td class="actions-cell">
                     {{if $.CanManageDNS}}
-                    <form method="POST" action="/zones/{{$zoneID}}/cryptokeys/{{.ID}}/toggle" class="inline">
+                    <form method="POST" action="/zones/{{$zoneIDURL}}/cryptokeys/{{.ID}}/toggle" class="inline">
                         <input type="hidden" name="gorilla.csrf.Token" value="{{$.CSRFToken}}">
                         <input type="hidden" name="active" value="{{if .Active}}false{{else}}true{{end}}">
                         <button type="submit" class="btn btn-sm {{if .Active}}btn-secondary{{else}}btn-primary{{end}}">{{if .Active}}Deactivate{{else}}Activate{{end}}</button>
                     </form>
-                    <form method="POST" action="/zones/{{$zoneID}}/cryptokeys/{{.ID}}/delete" class="inline" data-confirm="Delete key {{.ID}}?">
+                    <form method="POST" action="/zones/{{$zoneIDURL}}/cryptokeys/{{.ID}}/delete" class="inline" data-confirm="Delete key {{.ID}}?">
                         <input type="hidden" name="gorilla.csrf.Token" value="{{$.CSRFToken}}">
                         <button type="submit" class="btn btn-sm btn-danger">Delete</button>
                     </form>
@@ -225,7 +226,7 @@
     {{if $.CanManageDNS}}
     <details class="mt-1">
         <summary class="summary-toggle">Create Key</summary>
-        <form method="POST" action="/zones/{{.Zone.ID}}/cryptokeys/create" class="mt-0-75">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/cryptokeys/create" class="mt-0-75">
             <input type="hidden" name="gorilla.csrf.Token" value="{{.CSRFToken}}">
             <div class="form-row">
                 <div class="form-group flex-1">
@@ -255,7 +256,7 @@
     {{if .Templates}}
     <details class="mb-0-75">
         <summary class="summary-toggle">Apply Template</summary>
-        <form method="POST" action="/zones/{{.Zone.ID}}/apply-template" class="panel-muted">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/apply-template" class="panel-muted">
             <input type="hidden" name="gorilla.csrf.Token" value="{{.CSRFToken}}">
             <div class="form-row mb-1">
                 <div class="form-group flex-1">
@@ -282,7 +283,7 @@
     {{end}}
     <details>
         <summary class="summary-toggle">Import Zone File</summary>
-        <form method="POST" action="/zones/{{.Zone.ID}}/import" enctype="multipart/form-data" class="mt-0-5">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/import" enctype="multipart/form-data" class="mt-0-5">
             <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
             <div class="form-group">
                 <label for="import-zonefile">Zone File (.zone or .csv)</label>
@@ -312,15 +313,15 @@
     <h3>Danger Zone</h3>
     <div class="action-bar">
         {{if .CanManageDNS}}
-        <form method="POST" action="/zones/{{.Zone.ID}}/cache/clear" class="inline">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/cache/clear" class="inline">
             <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
             <button type="submit" class="btn btn-secondary">Clear Cache</button>
         </form>
-        <form method="POST" action="/zones/{{.Zone.ID}}/rectify" class="inline">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/rectify" class="inline">
             <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
             <button type="submit" class="btn btn-secondary">Rectify</button>
         </form>
-        <form method="POST" action="/zones/{{.Zone.ID}}/notify" class="inline">
+        <form method="POST" action="/zones/{{$zoneIDURL}}/notify" class="inline">
             <input type="hidden" name="gorilla.csrf.Token" value="{{ $.CSRFToken }}">
             <button type="submit" class="btn btn-secondary">Notify</button>
         </form>

@@ -1282,3 +1282,180 @@ test('toggleActivityChange is a no-op when the change row is missing', () => {
 
     assert.strictEqual(btn.attrs['aria-expanded'], 'false', 'a missing panel leaves aria-expanded untouched');
 });
+
+// --- RFC 2317 zone IDs in generated fetch URLs -------------------------------
+//
+// Reverse-delegation zones carry a slash in their PowerDNS zone ID
+// ("0/25.2.0.192.in-addr.arpa."). The zone ID is read raw from data-zone-id
+// (a dataset value, correctly unescaped) and interpolated into the request
+// path; without encodeURIComponent the slash makes the ID span two path
+// segments, so the {zone_id} route value truncates to "0" and the request
+// 404s or hits the wrong zone.
+
+test('saveRecordRow percent-encodes a slash-carrying (RFC 2317) zone ID in the fetch URL', async () => {
+    const row = stubInlineRow();
+    row.attrs['data-zone-id'] = '0/25.2.0.192.in-addr.arpa.';
+    const btn = { closest(sel) { return sel === 'tr' ? row : null; } };
+
+    const payload = {
+        success: true,
+        record: {
+            name: 'www.example.com', type: 'CNAME', ttl: 60,
+            records: [{ content: 'backup.example.com.', priority: 0, disabled: false }]
+        },
+        updated: { content: 'backup.example.com.', priority: 0, disabled: false }
+    };
+    const doc = stubDocument();
+    doc.setElement('notification', withClassList({ textContent: '', className: 'notification hidden' }));
+    const prevDocument = global.document;
+    const prevFetch = global.fetch;
+    const calls = [];
+
+    global.fetch = function(url, opts) {
+        calls.push({ url: url, body: opts.body });
+        return Promise.resolve({
+            ok: true,
+            redirected: false,
+            headers: { get: function() { return 'application/json'; } },
+            json: function() { return Promise.resolve(payload); }
+        });
+    };
+    global.document = doc;
+
+    try {
+        app.saveRecordRow(btn);
+        await new Promise(function(res) { setTimeout(res, 10); });
+    } finally {
+        global.fetch = prevFetch;
+        global.document = prevDocument;
+    }
+
+    assert.strictEqual(calls.length, 1, 'exactly one inline-update request');
+    assert.strictEqual(
+        calls[0].url,
+        '/zones/0%2F25.2.0.192.in-addr.arpa./records/inline-update',
+        'the slash in the zone ID must be %2F-encoded so the ID stays one path segment'
+    );
+    assert.strictEqual(
+        row.attrs['data-zone-id'],
+        '0/25.2.0.192.in-addr.arpa.',
+        'the row dataset keeps the raw zone ID — only the URL is encoded'
+    );
+});
+
+// stubConfirmDialogElement models the modal confirmDialog() lazily builds via
+// document.createElement: an overlay with Cancel/Confirm buttons whose click
+// listeners are captured so the test can resolve the dialog. classList comes
+// from withClassList (backed by className, like the browser's live classList).
+function stubConfirmDialogElement() {
+    const listeners = { ok: [], cancel: [], overlay: [] };
+    const okBtn = {
+        textContent: '',
+        className: '',
+        addEventListener(type, fn) { if (type === 'click') listeners.ok.push(fn); },
+        focus() {}
+    };
+    const cancelBtn = {
+        textContent: '',
+        className: '',
+        addEventListener(type, fn) { if (type === 'click') listeners.cancel.push(fn); },
+        focus() {}
+    };
+    const el = {
+        className: '',
+        innerHTML: '',
+        attrs: {},
+        setAttribute(name, value) { this.attrs[name] = value; },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+        querySelector(sel) {
+            if (sel === '[data-confirm-ok]') return okBtn;
+            if (sel === '[data-confirm-cancel]') return cancelBtn;
+            return null;
+        },
+        addEventListener(type, fn) { if (type === 'click') listeners.overlay.push(fn); },
+        clickOk() { for (const fn of listeners.ok) fn(); }
+    };
+    return withClassList(el);
+}
+
+// stubBulkDeleteDocument wires the DOM surface the records bulk-delete flow
+// touches: one checked record row, the bulk bar carrying the raw zone ID, the
+// confirm-dialog element createElement() hands out, and the notification
+// region. Returns the dialog stub so the test can click Confirm.
+function stubBulkDeleteDocument(zoneID) {
+    const doc = stubDocument();
+    const dialog = stubConfirmDialogElement();
+    const recordRow = {
+        attrs: {
+            'data-name': 'www.example.com',
+            'data-type': 'A',
+            'data-original-content': '192.0.2.1',
+            'data-original-priority': '0'
+        },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+    };
+    const checkbox = { checked: true, closest(sel) { return sel === 'tr' ? recordRow : null; } };
+    const bar = {
+        attrs: { 'data-csrf': 'csrf-token', 'data-zone-id': zoneID },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; }
+    };
+    doc.createElement = () => dialog;
+    doc.body = { appendChild() {} };
+    doc.querySelectorAll = (sel) => (sel === '.record-select' ? [checkbox] : []);
+    doc.setElement('confirm-dialog-message', { textContent: '' });
+    doc.setElement('bulk-actions-bar', bar);
+    doc.setElement('notification', withClassList({ textContent: '', className: 'notification hidden' }));
+    return { doc, dialog };
+}
+
+test('records bulk delete percent-encodes a slash-carrying (RFC 2317) zone ID in the endpoint URL', async () => {
+    const ctx = stubBulkDeleteDocument('0/25.2.0.192.in-addr.arpa.');
+    const btn = {
+        attrs: { 'data-action': 'bulk-delete-selected' },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+        closest(sel) { return sel === '[data-action]' ? this : null; }
+    };
+
+    const prevDocument = global.document;
+    const prevWindow = global.window;
+    const prevFetch = global.fetch;
+    const prevSetTimeout = global.setTimeout;
+    const calls = [];
+    let reloads = 0;
+
+    global.document = ctx.doc;
+    global.window = { location: { reload() { reloads++; } } };
+    global.setTimeout = function() { return 1; }; // never fire the notification auto-hide
+    global.fetch = function(url, opts) {
+        calls.push({ url: url, body: opts.body });
+        return Promise.resolve({
+            ok: true,
+            redirected: false,
+            headers: { get: function() { return 'application/json'; } },
+            json: function() { return Promise.resolve({ success: true, deleted: 1 }); }
+        });
+    };
+
+    try {
+        app.initDelegatedListeners();
+        // Click "Delete selected": bulkDelete runs up to the confirm dialog.
+        ctx.doc.dispatch('click', btn);
+        await new Promise((res) => prevSetTimeout(res, 10));
+        // Operator confirms: the fetch must go out against the encoded URL.
+        ctx.dialog.clickOk();
+        await new Promise((res) => prevSetTimeout(res, 10));
+    } finally {
+        global.document = prevDocument;
+        global.window = prevWindow;
+        global.fetch = prevFetch;
+        global.setTimeout = prevSetTimeout;
+    }
+
+    assert.strictEqual(calls.length, 1, 'exactly one bulk-delete request after confirmation');
+    assert.strictEqual(
+        calls[0].url,
+        '/zones/0%2F25.2.0.192.in-addr.arpa./records/bulk-delete',
+        'the slash in the zone ID must be %2F-encoded so the ID stays one path segment'
+    );
+    assert.strictEqual(reloads, 1, 'a successful bulk delete reloads the page');
+});

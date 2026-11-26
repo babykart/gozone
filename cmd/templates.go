@@ -78,6 +78,7 @@ func templateFuncMap(assetVer string) template.FuncMap {
 		"add":          func(a, b int) int { return a + b },
 		"sub":          func(a, b int) int { return a - b },
 		"urlquery":     url.QueryEscape,
+		"pathescape":   url.PathEscape,
 		"relativeName": relativeName,
 		"assetVersion": func() string { return assetVer },
 		"dict": func(values ...interface{}) (map[string]interface{}, error) {

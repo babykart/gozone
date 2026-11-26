@@ -8,6 +8,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -43,6 +44,7 @@ func testTemplateSet() *template.Template {
 		"add":          func(a, b int) int { return a + b },
 		"sub":          func(a, b int) int { return a - b },
 		"urlquery":     func(s string) string { return s },
+		"pathescape":   url.PathEscape,
 		"relativeName": func(recordName, zoneName string) string { return recordName },
 		"assetVersion": func() string { return "testv" },
 		"dict": func(values ...interface{}) (map[string]interface{}, error) {

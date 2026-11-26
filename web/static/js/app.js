@@ -265,7 +265,7 @@ function saveRecordRow(btn) {
     formData.append('comment', comment);
     if (commentClear) formData.append('comment_clear', '1');
 
-    fetch('/zones/' + zoneID + '/records/inline-update', {
+    fetch('/zones/' + encodeURIComponent(zoneID) + '/records/inline-update', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: formData.toString()
@@ -759,7 +759,7 @@ var bulkSpecs = [
         selectAllAction: 'select-all-records',
         deleteAction: 'bulk-delete-selected',
         barId: 'bulk-actions-bar',
-        endpoint: function(bar) { return '/zones/' + bar.getAttribute('data-zone-id') + '/records/bulk-delete'; },
+        endpoint: function(bar) { return '/zones/' + encodeURIComponent(bar.getAttribute('data-zone-id')) + '/records/bulk-delete'; },
         appendRowFields: function(fd, row) {
             fd.append('name', row.getAttribute('data-name'));
             fd.append('type', row.getAttribute('data-type'));

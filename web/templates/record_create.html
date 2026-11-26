@@ -1,12 +1,13 @@
 {{define "record_create.html"}}
 {{template "app_layout_start" .}}
+{{$zoneIDURL := pathescape .Zone.ID}}
 <div class="page-header">
     <div>
-        <a href="/zones" class="breadcrumb">Zones</a> / <a href="/zones/{{.Zone.ID}}" class="breadcrumb">{{.Zone.Name}}</a> / <h2>Add Records</h2>
+        <a href="/zones" class="breadcrumb">Zones</a> / <a href="/zones/{{$zoneIDURL}}" class="breadcrumb">{{.Zone.Name}}</a> / <h2>Add Records</h2>
     </div>
 </div>
 
-<form method="POST" action="/zones/{{.Zone.ID}}/records/batch-create" class="card" id="batch-form">
+<form method="POST" action="/zones/{{$zoneIDURL}}/records/batch-create" class="card" id="batch-form">
     <input type="hidden" name="gorilla.csrf.Token" value="{{ .CSRFToken }}">
 
     <div id="record-rows">
@@ -64,7 +65,7 @@
 
     <div class="form-actions">
         <button type="submit" class="btn btn-primary">Create Records</button>
-        <a href="/zones/{{.Zone.ID}}" class="btn btn-secondary">Cancel</a>
+        <a href="/zones/{{$zoneIDURL}}" class="btn btn-secondary">Cancel</a>
     </div>
 </form>
 {{template "app_layout_end" .}}

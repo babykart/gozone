@@ -38,15 +38,16 @@
     <tbody>
         {{$csrf := .CSRFToken}}
         {{range .Zones}}
+        {{$zoneIDURL := pathescape .Zone.ID}}
         <tr data-zone-id="{{.Zone.ID}}">
             {{if $.CanManageDNS}}<td class="col-select"><input type="checkbox" class="zone-select" aria-label="Select zone {{.Zone.Name}}"></td>{{end}}
-            <td><a href="/zones/{{.Zone.ID}}"><strong>{{.Zone.Name}}</strong></a></td>
+            <td><a href="/zones/{{$zoneIDURL}}"><strong>{{.Zone.Name}}</strong></a></td>
             <td><span class="badge badge-kind-{{.Zone.Kind}}">{{.Zone.Kind}}</span></td>
             <td>{{.Zone.Serial}}</td>
             <td></td>
             <td>{{if .Zone.DNSSEC}}<span class="badge badge-active">Yes</span>{{else}}<span class="badge badge-disabled">No</span>{{end}}</td>
             <td>
-                <a href="/zones/{{.Zone.ID}}" class="btn btn-sm btn-secondary">View</a>
+                <a href="/zones/{{$zoneIDURL}}" class="btn btn-sm btn-secondary">View</a>
                 {{if $.CanManageDNS}}
                 <form method="POST" action="/zones/delete" class="inline" data-confirm="Delete zone {{.Zone.Name}}? This cannot be undone.">
                     <input type="hidden" name="gorilla.csrf.Token" value="{{$csrf}}">
