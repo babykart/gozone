@@ -96,6 +96,14 @@ same envelope as handler-level errors, so an API client never receives a
 
 ## Zones
 
+> **Zone IDs with slashes (RFC 2317):** reverse delegation zones such as
+> `0/25.2.0.192.in-addr.arpa.` contain a `/`. In any `{zone_id}` path segment
+> the `/` must be percent-encoded as `%2F`, e.g.
+> `GET /api/v1/zones/0%2F25.2.0.192.in-addr.arpa.`; the same encoding applies
+> to the web UI links and the MCP zone export fallback URL. The server decodes
+> the path value once and keys authorization, locks and the audit trail on the
+> canonical (decoded, lowercase, trailing-dot) form.
+
 ### List zones
 
 ```bash
