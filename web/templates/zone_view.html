@@ -46,12 +46,12 @@
                 <th>Actions</th>
             </tr>
         </thead>
-        <tbody>
+        <tbody id="record-rows">
             {{$zoneID := .Zone.ID}}
             {{$csrf := .CSRFToken}}
             {{$zoneName := .Zone.Name}}
             {{range .Records}}
-            <tr data-name="{{.Name}}" data-type="{{.Type}}" data-zone-id="{{$zoneID}}" data-csrf="{{$csrf}}" data-original-content="{{.Record.Content}}" data-original-priority="{{if .Record.Priority}}{{.Record.Priority}}{{else}}0{{end}}" data-disabled="{{.Record.Disabled}}">
+            <tr class="record-row" data-name="{{.Name}}" data-type="{{.Type}}" data-zone-id="{{$zoneID}}" data-csrf="{{$csrf}}" data-original-content="{{.Record.Content}}" data-original-priority="{{if .Record.Priority}}{{.Record.Priority}}{{else}}0{{end}}" data-disabled="{{.Record.Disabled}}">
                 <td class="col-select"><input type="checkbox" class="record-select" aria-label="Select record {{.Name}}"></td>
                 <td class="col-name"><span class="rv rv-name">{{relativeName .Name $zoneName}}</span><span class="ev ev-name hidden">{{.Name}}</span></td>
                 <td class="nowrap"><span class="badge badge-type badge-type-{{.Type}}">{{.Type}}</span></td>
