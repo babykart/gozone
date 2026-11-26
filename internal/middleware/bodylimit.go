@@ -12,11 +12,15 @@ import (
 const (
 	DefaultBodyLimit int64 = 1 << 20  // 1 MiB
 	ImportBodyLimit  int64 = 10 << 20 // 10 MiB
+	LoginBodyLimit   int64 = 8 << 10  // 8 KiB
 )
 
 // BodyLimit wraps r.Body with http.MaxBytesReader to cap the number of bytes
 // a client can send. The limit is 1 MiB by default; POST routes ending in
-// "/import" (zone import) get 10 MiB for BIND/CSV zone files.
+// "/import" (zone import) get 10 MiB for BIND/CSV zone files; POST /login gets
+// 8 KiB — a login form needs only a username (≤32), a password (≤72) and a
+// CSRF token, so the tight cap bounds both the pre-parse work on anonymous
+// requests and the size of the input reaching the login-attempt audit trail.
 //
 // When the limit is exceeded, the underlying read returns an error which the
 // handler surfaces as a 400/413 — the server additionally closes the
@@ -26,6 +30,9 @@ func BodyLimit(next http.Handler) http.Handler {
 		limit := DefaultBodyLimit
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/import") {
 			limit = ImportBodyLimit
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/login" {
+			limit = LoginBodyLimit
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next.ServeHTTP(w, r)
