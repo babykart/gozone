@@ -3,11 +3,12 @@ package database
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/babykart/gozone/internal/models"
 )
@@ -111,11 +112,28 @@ func (tx *Tx) LinkExternalIdentity(ctx context.Context, userID int64, issuer, su
 }
 
 // CreateExternalUser provisions a local user from an SSO login and links the
-// external identity, in a single transaction. The created user has a random,
-// non-bcrypt password hash so local username/password login is impossible for
-// SSO-only accounts (the bcrypt compare in the Login handler always fails).
-// Returns the newly created user.
-func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName, lastName, role, issuer, subject string) (*models.User, error) {
+// external identity, in a single transaction. The created user stores a valid
+// bcrypt hash (at bcryptCost) of a random secret that is never persisted, so
+// local username/password login is impossible for SSO-only accounts — and the
+// Login compare pays the same cost as any wrong password, so the account
+// cannot be enumerated by compare time. (Rows provisioned before this change
+// store a non-bcrypt hex placeholder; the Login handler shims those for
+// timing parity — see handlers.Login.) Returns the newly created user.
+func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName, lastName, role, issuer, subject string, bcryptCost int) (*models.User, error) {
+	// The placeholder hash is a valid bcrypt hash of a random secret that is
+	// never persisted: no submitted password can match it, but the hash
+	// parses and costs like a real one. bcrypt runs BEFORE the transaction
+	// opens — hashing must never hold SQLite's single-connection pool (house
+	// rule; see handlers.CreateUser).
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, fmt.Errorf("generate placeholder secret: %w", err)
+	}
+	placeholder, err := bcrypt.GenerateFromPassword(secret, bcryptCost)
+	if err != nil {
+		return nil, fmt.Errorf("hash placeholder secret: %w", err)
+	}
+
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin tx: %w", err)
@@ -134,13 +152,6 @@ func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName
 	username = strings.ToLower(username)
 	email = strings.ToLower(email)
 
-	// Random placeholder hash: not a valid bcrypt hash, so local login always
-	// fails. 32 bytes hex (64 chars) keeps it within the password_hash column.
-	placeholder, err := randomLoginHash()
-	if err != nil {
-		return nil, fmt.Errorf("generate placeholder hash: %w", err)
-	}
-
 	// password_changed_at is set explicitly (UTC, per the project
 	// convention): the placeholder hash is not a real password, but the age
 	// anchor must still be the provisioning time — and the SQLite schema
@@ -151,7 +162,7 @@ func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName
 	userID, err := tx.ExecReturnID(ctx,
 		`INSERT INTO users (username, email, password_hash, first_name, last_name, role, enabled, password_changed_at, has_local_password)
 		 VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0)`,
-		username, email, placeholder, firstName, lastName, role, now,
+		username, email, string(placeholder), firstName, lastName, role, now,
 	)
 	if err != nil {
 		return nil, err
@@ -182,16 +193,6 @@ func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName
 		UpdatedAt:         now,
 		PasswordChangedAt: now,
 	}, nil
-}
-
-// randomLoginHash returns a random hex string used as a non-loginable password
-// hash for SSO-provisioned accounts.
-func randomLoginHash() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
 
 // ZoneGroupIDByNameTx looks up a zone_group ID by its (unique) name inside the

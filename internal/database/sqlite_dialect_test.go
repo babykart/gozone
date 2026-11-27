@@ -386,8 +386,8 @@ func TestMigrate_SQLitePopulatedUsersUpgrade(t *testing.T) {
 // TestMigrate_SQLiteHasLocalPasswordBackfill verifies the upgrade path that
 // introduces users.has_local_password: existing rows are backfilled by hash
 // shape — a bcrypt hash ("$2" prefix) keeps the DEFAULT 1 (a real local
-// password exists), while the non-bcrypt placeholder hash written by SSO
-// provisioning flips to 0. The seeded schema stops right before
+// password exists), while the non-bcrypt placeholder hash legacy SSO
+// provisioning wrote flips to 0. The seeded schema stops right before
 // that migration (located by matching the statement text, following the
 // populated-users upgrade test above), then migrate() replays the full
 // remaining sequence over the populated table.
@@ -432,8 +432,9 @@ func TestMigrate_SQLiteHasLocalPasswordBackfill(t *testing.T) {
 	}
 
 	// One positive case (bcrypt, the only hash shape the app writes) and one
-	// negative case (the 64-hex placeholder SSO provisioning writes). The
-	// backfill keys on the "$2" prefix only.
+	// negative case (the 64-hex placeholder legacy SSO provisioning wrote
+	// before the placeholder became a real bcrypt hash). The backfill keys on
+	// the "$2" prefix only.
 	seeds := []struct {
 		username string
 		hash     string

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestExternalIdentitiesLookupNotFound(t *testing.T) {
@@ -26,7 +28,7 @@ func TestCreateExternalUserAndLookup(t *testing.T) {
 
 	const issuer = "https://gitea.example.com"
 	const subject = "gitea-user-42"
-	user, err := db.CreateExternalUser(ctx, "alice", "alice@example.com", "Alice", "Smith", "user", issuer, subject)
+	user, err := db.CreateExternalUser(ctx, "alice", "alice@example.com", "Alice", "Smith", "user", issuer, subject, bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -45,12 +47,16 @@ func TestCreateExternalUserAndLookup(t *testing.T) {
 }
 
 func TestCreateExternalUserPlaceholderPasswordNotLoginable(t *testing.T) {
-	// SSO-provisioned users must not be able to log in locally. The placeholder
-	// hash is random (not bcrypt), so a bcrypt compare always fails — but we at
-	// least assert the stored hash does not start with the bcrypt prefix.
+	// SSO-provisioned users must not be able to log in locally, but the
+	// stored hash must still be a REAL bcrypt hash — of a random secret that
+	// is never persisted — so the Login compare runs in the same timing band
+	// as a real wrong password (a non-bcrypt placeholder fails the compare in
+	// ~300ns and enumerates the account; F1). The passed bcryptCost must be
+	// honoured so the band matches the configured cost.
 	db := newTestDB(t)
 	ctx := context.Background()
-	user, err := db.CreateExternalUser(ctx, "bob", "bob@example.com", "", "", "user", "iss", "sub")
+	const cost = 7 // distinctive: neither the bcrypt default nor MinCost
+	user, err := db.CreateExternalUser(ctx, "bob", "bob@example.com", "", "", "user", "iss", "sub", cost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -59,8 +65,19 @@ func TestCreateExternalUserPlaceholderPasswordNotLoginable(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT password_hash, has_local_password FROM users WHERE id = ?", user.ID).Scan(&hash, &marker); err != nil {
 		t.Fatalf("read hash: %v", err)
 	}
-	if len(hash) != 64 { // 32 bytes hex
-		t.Errorf("placeholder hash length = %d, want 64", len(hash))
+	// Parseable bcrypt at the passed cost...
+	gotCost, err := bcrypt.Cost([]byte(hash))
+	if err != nil {
+		t.Fatalf("stored hash must be valid bcrypt (parseable cost), got error: %v", err)
+	}
+	if gotCost != cost {
+		t.Errorf("stored hash cost = %d, want %d (the passed bcryptCost)", gotCost, cost)
+	}
+	// ...of a secret that is not the submitted password: a wrong-password
+	// compare fails with ErrMismatchedHashAndPassword (valid format), not an
+	// invalid-hash error.
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte("some-wrong-password")); !errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+		t.Errorf("compare against a wrong password = %v, want ErrMismatchedHashAndPassword (valid bcrypt of an unknown secret)", err)
 	}
 	// The placeholder is not a local password: the row must carry
 	// has_local_password = 0 so password-expiry policies (password.max_age_days)
@@ -73,7 +90,7 @@ func TestCreateExternalUserPlaceholderPasswordNotLoginable(t *testing.T) {
 func TestLinkExternalIdentityIdempotent(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	user, err := db.CreateExternalUser(ctx, "carol", "carol@example.com", "", "", "user", "iss", "sub")
+	user, err := db.CreateExternalUser(ctx, "carol", "carol@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -102,7 +119,7 @@ func TestLinkExternalIdentityIdempotent(t *testing.T) {
 func TestFindUserByEmail(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	_, err := db.CreateExternalUser(ctx, "dave", "Dave@Example.com", "", "", "user", "iss", "sub")
+	_, err := db.CreateExternalUser(ctx, "dave", "Dave@Example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -135,7 +152,7 @@ func TestFindUserByEmail_UsesEmailIndex(t *testing.T) {
 	// revert to "LOWER(email) = LOWER(?)" would show a SCAN with no index.
 	db := newTestDB(t)
 	ctx := context.Background()
-	if _, err := db.CreateExternalUser(ctx, "ivy", "Ivy@Example.com", "", "", "user", "iss", "sub"); err != nil {
+	if _, err := db.CreateExternalUser(ctx, "ivy", "Ivy@Example.com", "", "", "user", "iss", "sub", bcrypt.MinCost); err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
 	rows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN
@@ -165,7 +182,7 @@ func TestFindUserByEmail_UsesEmailIndex(t *testing.T) {
 func TestExternalIdentityCascadesOnUserDelete(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	user, err := db.CreateExternalUser(ctx, "erin", "erin@example.com", "", "", "user", "iss", "sub")
+	user, err := db.CreateExternalUser(ctx, "erin", "erin@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -185,10 +202,10 @@ func TestExternalIdentityCascadesOnUserDelete(t *testing.T) {
 func TestCreateExternalUserUsernameCollision(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	if _, err := db.CreateExternalUser(ctx, "frank", "frank@example.com", "", "", "user", "iss1", "sub1"); err != nil {
+	if _, err := db.CreateExternalUser(ctx, "frank", "frank@example.com", "", "", "user", "iss1", "sub1", bcrypt.MinCost); err != nil {
 		t.Fatalf("first CreateExternalUser: %v", err)
 	}
-	_, err := db.CreateExternalUser(ctx, "frank", "frank2@example.com", "", "", "user", "iss2", "sub2")
+	_, err := db.CreateExternalUser(ctx, "frank", "frank2@example.com", "", "", "user", "iss2", "sub2", bcrypt.MinCost)
 	if err == nil {
 		t.Fatal("expected unique violation for duplicate username")
 	}
@@ -239,11 +256,11 @@ func TestLinkExternalIdentity_ConflictRejection(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
 
-	a, err := db.CreateExternalUser(ctx, "user-a", "a@test.local", "", "", "user", "iss-a", "sub-a")
+	a, err := db.CreateExternalUser(ctx, "user-a", "a@test.local", "", "", "user", "iss-a", "sub-a", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser A: %v", err)
 	}
-	b, err := db.CreateExternalUser(ctx, "user-b", "b@test.local", "", "", "user", "iss-b", "sub-b")
+	b, err := db.CreateExternalUser(ctx, "user-b", "b@test.local", "", "", "user", "iss-b", "sub-b", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser B: %v", err)
 	}
@@ -281,7 +298,7 @@ func TestLinkExternalIdentity_ConflictRejection(t *testing.T) {
 func TestSetUserRole(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	user, err := db.CreateExternalUser(ctx, "hugo", "hugo@example.com", "", "", "user", "iss", "sub")
+	user, err := db.CreateExternalUser(ctx, "hugo", "hugo@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}

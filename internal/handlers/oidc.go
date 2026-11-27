@@ -348,7 +348,7 @@ func (h *Handler) resolveSSOUser(ctx context.Context, claims *oidc.Claims) (*mod
 	if email == "" {
 		email = "sso+" + shortHash(claims.Issuer+claims.Subject) + "@gozone.local"
 	}
-	user, err := h.DB.CreateExternalUser(ctx, username, email, first, last, role, claims.Issuer, claims.Subject)
+	user, err := h.DB.CreateExternalUser(ctx, username, email, first, last, role, claims.Issuer, claims.Subject, h.Cfg.Auth.BcryptCost)
 	if err != nil {
 		// A username/email collision with an existing account that was not
 		// reachable by the email-link path (e.g. email not verified) surfaces

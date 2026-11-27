@@ -31,12 +31,13 @@ type User struct {
 	// admin/operator resets a user's password and when a password expires.
 	MustChangePassword bool `json:"-"`
 	// HasLocalPassword reports whether the account holds a real local
-	// password. SSO-provisioned accounts store a random non-bcrypt
-	// placeholder hash instead, so password-age policies
-	// (password.max_age_days) must not apply to them — there is no local
-	// credential to expire. True for every locally created account (column
-	// DEFAULT 1); cleared only by SSO provisioning, set again by any real
-	// password set (self-service, admin, CLI reset).
+	// password. SSO-provisioned accounts store a valid bcrypt hash of a
+	// random secret that is never persisted (legacy rows: a non-bcrypt
+	// placeholder), so password-age policies (password.max_age_days) must
+	// not apply to them — there is no local credential to expire. True for
+	// every locally created account (column DEFAULT 1); cleared only by SSO
+	// provisioning, set again by any real password set (self-service, admin,
+	// CLI reset).
 	HasLocalPassword bool `json:"-"`
 	// TokensValidAfter is the cutoff before which every session JWT is
 	// considered revoked. The Auth middleware rejects any access

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/babykart/gozone/internal/constants"
 	"github.com/babykart/gozone/internal/database"
@@ -287,7 +288,7 @@ func TestIssueSSOSessionSetsCookieAndLogs(t *testing.T) {
 	h := newTestHandler(t)
 	h.Cfg.Server.JWTKey = []byte("test-jwt-signing-key-for-sso-test!")
 	ctx := context.Background()
-	user, err := h.DB.CreateExternalUser(ctx, "ssoalice", "ssoalice@example.com", "Alice", "", "user", "iss", "sub")
+	user, err := h.DB.CreateExternalUser(ctx, "ssoalice", "ssoalice@example.com", "Alice", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -327,7 +328,7 @@ func TestIssueSSOSession_StoresHintServerSide(t *testing.T) {
 	h := newTestHandler(t)
 	h.Cfg.Server.JWTKey = []byte("test-jwt-signing-key-for-hint-store!")
 	ctx := context.Background()
-	user, err := h.DB.CreateExternalUser(ctx, "bigtoken", "bigtoken@example.com", "", "", "user", "iss", "sub")
+	user, err := h.DB.CreateExternalUser(ctx, "bigtoken", "bigtoken@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -377,7 +378,7 @@ func TestResolveSSOUser_ExistingLink(t *testing.T) {
 	h := newTestHandler(t)
 	ctx := context.Background()
 	user, err := h.DB.CreateExternalUser(ctx, "linked", "linked@example.com", "", "", "user",
-		"https://idp.example.com", "sub-1")
+		"https://idp.example.com", "sub-1", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -446,11 +447,11 @@ func TestLinkIdentity_ConflictRefused(t *testing.T) {
 	h := newTestHandler(t)
 	ctx := context.Background()
 
-	a, err := h.DB.CreateExternalUser(ctx, "holder", "holder@example.com", "", "", "user", "https://idp.example.com", "sub-conflict")
+	a, err := h.DB.CreateExternalUser(ctx, "holder", "holder@example.com", "", "", "user", "https://idp.example.com", "sub-conflict", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser A: %v", err)
 	}
-	b, err := h.DB.CreateExternalUser(ctx, "other", "other@example.com", "", "", "user", "https://idp.example.com", "sub-other")
+	b, err := h.DB.CreateExternalUser(ctx, "other", "other@example.com", "", "", "user", "https://idp.example.com", "sub-other", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser B: %v", err)
 	}
@@ -610,7 +611,7 @@ func TestResolveSSOUser_ExistingLinkUnaffectedByDomainFilter(t *testing.T) {
 	h.Cfg.OIDC.AllowedEmailDomains = []string{"corp.example.com"}
 	ctx := context.Background()
 	user, err := h.DB.CreateExternalUser(ctx, "legacy", "legacy@gmail.com", "", "", "user",
-		"https://idp.example.com", "sub-legacy")
+		"https://idp.example.com", "sub-legacy", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -805,7 +806,7 @@ func TestResolveSSOUser_AlreadyLinkedAdminSucceeds(t *testing.T) {
 	h.Cfg.OIDC.AutoProvision = false // link resolution must not depend on provisioning
 	ctx := context.Background()
 	admin, err := h.DB.CreateExternalUser(ctx, "linkedadmin", "linkedadmin@example.com", "", "", "admin",
-		"https://idp.example.com", "sub-linked-admin")
+		"https://idp.example.com", "sub-linked-admin", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -937,7 +938,7 @@ func TestResolveSSOUser_AlreadyLinkedOperatorSucceeds(t *testing.T) {
 	h.Cfg.OIDC.AutoProvision = false // link resolution must not depend on provisioning
 	ctx := context.Background()
 	op, err := h.DB.CreateExternalUser(ctx, "linkedops", "linkedops@example.com", "", "", "operator",
-		"https://idp.example.com", "sub-linked-ops")
+		"https://idp.example.com", "sub-linked-ops", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -977,6 +978,39 @@ func TestResolveSSOUser_ProvisionNew(t *testing.T) {
 	}
 	if got.FirstName != "New" || got.LastName != "Bie" {
 		t.Errorf("expected New/Bie, got %q/%q", got.FirstName, got.LastName)
+	}
+}
+
+// TestResolveSSOUser_ProvisionedHashUsesConfiguredBcryptCost proves the F1
+// plumb-through: the OIDC provisioning path passes h.Cfg.Auth.BcryptCost to
+// CreateExternalUser, so the stored placeholder hash is a valid bcrypt hash
+// at the configured cost — a login compare against it runs in the same
+// timing band as a real local account (no enumeration via compare time).
+func TestResolveSSOUser_ProvisionedHashUsesConfiguredBcryptCost(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = true
+	h.Cfg.Auth.BcryptCost = 7 // distinctive: neither the bcrypt default nor MinCost
+	ctx := context.Background()
+	claims := &oidc.Claims{
+		Issuer: "https://idp.example.com", Subject: "sub-cost",
+		Email: "cost@example.com", EmailVerified: false,
+		PreferredUsername: "costuser",
+	}
+	got, err := h.resolveSSOUser(ctx, claims)
+	if err != nil {
+		t.Fatalf("resolveSSOUser: %v", err)
+	}
+	var hash string
+	if err := h.DB.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id = ?", got.ID).Scan(&hash); err != nil {
+		t.Fatalf("read stored hash: %v", err)
+	}
+	cost, err := bcrypt.Cost([]byte(hash))
+	if err != nil {
+		t.Fatalf("stored hash must be valid bcrypt (parseable cost), got error: %v", err)
+	}
+	if cost != 7 {
+		t.Errorf("stored hash cost = %d, want 7 (h.Cfg.Auth.BcryptCost plumb-through)", cost)
 	}
 }
 
@@ -1263,7 +1297,7 @@ func TestResolveSSOUser_ExistingUserRoleSync(t *testing.T) {
 	ctx := context.Background()
 	// Provision a user first as a regular user.
 	first, err := h.DB.CreateExternalUser(ctx, "syncer", "sync@example.com", "", "", "user",
-		"https://idp.example.com", "sub-sync")
+		"https://idp.example.com", "sub-sync", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("first provision: %v", err)
 	}
@@ -1352,7 +1386,7 @@ func TestResolveSSOUser_ExistingOperatorNotDemoted(t *testing.T) {
 	ctx := context.Background()
 	// Provision a user first with the operator role.
 	first, err := h.DB.CreateExternalUser(ctx, "opuser", "op@example.com", "", "", "operator",
-		"https://idp.example.com", "sub-op")
+		"https://idp.example.com", "sub-op", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("first provision: %v", err)
 	}
@@ -1552,7 +1586,7 @@ func TestLogout_RPInitiatedForSSOSession(t *testing.T) {
 		endSession: "https://idp.example.com/logout",
 	}
 	ctx := context.Background()
-	user, err := h.DB.CreateExternalUser(ctx, "rpuser", "rp@example.com", "", "", "user", "iss", "sub")
+	user, err := h.DB.CreateExternalUser(ctx, "rpuser", "rp@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
@@ -1683,7 +1717,7 @@ func TestLogout_NoEndSessionEndpoint_StillDeletesHint(t *testing.T) {
 		providers: []*oidc.ProviderInstance{{Name: "gitea", DisplayName: "Gitea", Icon: "gitea"}},
 	}
 	ctx := context.Background()
-	user, err := h.DB.CreateExternalUser(ctx, "noenduser", "noend@example.com", "", "", "user", "iss", "sub")
+	user, err := h.DB.CreateExternalUser(ctx, "noenduser", "noend@example.com", "", "", "user", "iss", "sub", bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
