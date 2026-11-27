@@ -556,6 +556,14 @@ func TestJSONIDEqual(t *testing.T) {
 		{"string vs number", `"1"`, `1`, false},
 		{"different numbers", `1`, `2`, false},
 		{"different strings", `"a"`, `"b"`, false},
+		{"identical booleans", `true`, `true`, true},
+		{"different booleans", `true`, `false`, false},
+		{"boolean vs number", `true`, `1`, false},
+		{"both null", `null`, `null`, true},
+		{"null vs number", `null`, `1`, false},
+		{"object vs object is not equal, not a panic", `{"x":1}`, `{"x":1}`, false},
+		{"array vs array is not equal, not a panic", `[1]`, `[1]`, false},
+		{"object vs number", `{"x":1}`, `1`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -357,7 +357,9 @@ func messageAnswersID(msg string, id *json.RawMessage) bool {
 // decodes and re-encodes ids on both sides, so equivalent-but-different
 // encodings are realistic on the wire. Numbers compare exactly through
 // big.Rat — float64 coercion would lose precision on 64-bit ids. Values that
-// do not parse as JSON never compare equal.
+// do not parse as JSON never compare equal. Ids that decode to objects or
+// arrays (non-conformant upstreams) never compare equal either — the
+// comparison never panics on uncomparable types.
 func jsonIDEqual(a, b json.RawMessage) bool {
 	av, aok := decodeJSONID(a)
 	bv, bok := decodeJSONID(b)
@@ -377,6 +379,12 @@ func decodeJSONID(raw json.RawMessage) (any, bool) {
 	return v, true
 }
 
+// jsonValueEqual compares two decoded JSON values for semantic equality.
+// Only the scalar JSON-RPC id types are comparable: numbers (exact, via
+// big.Rat), strings, booleans and null. Objects and arrays are not valid
+// JSON-RPC ids; they never compare equal — and must never be compared with
+// == on the interface values, which would panic on uncomparable types
+// (map/slice).
 func jsonValueEqual(a, b any) bool {
 	switch av := a.(type) {
 	case json.Number:
@@ -390,8 +398,13 @@ func jsonValueEqual(a, b any) bool {
 	case string:
 		bs, ok := b.(string)
 		return ok && av == bs
+	case bool:
+		bb, ok := b.(bool)
+		return ok && av == bb
+	case nil:
+		return b == nil
 	default:
-		return a == b
+		return false
 	}
 }
 
