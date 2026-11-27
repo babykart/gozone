@@ -156,6 +156,13 @@ func (s *Service) insertRecoveredProvider(inst *ProviderInstance) {
 // for every provider queued after it — past a hard deadline.
 const discoveryTimeout = 15 * time.Second
 
+// exchangeTimeout bounds the authorization-code token exchange in
+// HandleCallback: an IdP that accepts the redirect but black-holes the token
+// endpoint must not leave the callback goroutine hanging until TCP gives up.
+// It is a variable so tests can shorten it; production value matches the
+// discovery bound.
+var exchangeTimeout = 15 * time.Second
+
 // providerRetryInterval is the production cadence of the background
 // discovery-retry loop that re-attempts providers skipped at startup. Tests
 // inject a shorter interval via newServiceWithRetryInterval.
@@ -563,7 +570,9 @@ func (s *Service) HandleCallback(ctx context.Context, provider, code, state, cal
 
 	// Clone the oauth2.Config per request (see AuthCodeURL for why).
 	cfg := inst.cloneOAuth2Config(callbackURL)
-	token, err := cfg.Exchange(ctx, code,
+	exchangeCtx, cancel := context.WithTimeout(ctx, exchangeTimeout)
+	defer cancel()
+	token, err := cfg.Exchange(exchangeCtx, code,
 		oauth2.SetAuthURLParam("code_verifier", payload.Verifier),
 	)
 	if err != nil {
