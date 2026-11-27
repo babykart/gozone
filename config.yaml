@@ -99,6 +99,8 @@ auth:
 # max_age_days is the password lifetime in days (0 = no expiry, the default);
 # when a password expires the user is forced to change it on next login, and
 # expiry_warn_days shows a dashboard warning that many days before expiry.
+# Accounts without a local password (auto-provisioned by SSO) are exempt from
+# password ageing; setting a real password re-enables it.
 # Note: any admin/operator password reset AND user creation set
 # must_change_password, forcing the user to pick their own on next login.
 password:
