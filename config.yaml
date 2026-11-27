@@ -135,6 +135,9 @@ password:
 #     without disabling the feature, use the admin Unlock action or
 #     `gozone user unlock <id|username>`.
 login_lock:
+  # Failed attempts are counted per account across BOTH login and the
+  # change-password page (a wrong current password there journals and counts
+  # toward the same lockout; a successful change resets the counter).
   max_failed_attempts: 10
   lockout_duration_minutes: 15
   username_rate_limit_per_minute: 5

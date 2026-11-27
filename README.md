@@ -194,7 +194,7 @@ An admin/operator password reset (`UpdateUser`, `gozone user reset-password`) fl
 
 | YAML Path | Environment Variable | Default | Description |
 |-----------|---------------------|---------|-------------|
-| `login_lock.max_failed_attempts` | `GOZONE_LOGIN_MAX_FAILED_ATTEMPTS` | `10` | Consecutive failed attempts per account before lock. `0` disables persistent lockout (the IP/username rate limiters still protect the endpoint). |
+| `login_lock.max_failed_attempts` | `GOZONE_LOGIN_MAX_FAILED_ATTEMPTS` | `10` | Consecutive failed attempts per account before lock. `0` disables persistent lockout (the IP/username rate limiters still protect the endpoint). Failed attempts are counted across both login and the change-password page: a wrong current password there is journaled in `login_attempts` and counts toward the same lockout (with the same last-enabled-admin exemption), and a successful password change resets the counter. |
 | `login_lock.lockout_duration_minutes` | `GOZONE_LOGIN_LOCKOUT_MINUTES` | `15` | How long the account stays locked. Every further failure extends the window so a sliding-window attack cannot recover. |
 | `login_lock.username_rate_limit_per_minute` | `GOZONE_LOGIN_USERNAME_RATE_PER_MINUTE` | `5` | Per attempted username and source-IP pair limiter, compounded with the per-IP limit at the route level. `0` disables. |
 | `login_lock.username_global_rate_limit_per_minute` | `GOZONE_LOGIN_USERNAME_GLOBAL_RATE_PER_MINUTE` | `60` | Cluster-wide ceiling on login attempts per minute per attempted username across **all** source IPs — the distributed-brute-force cap, shared across instances. Complements the per-pair limit; `0` disables. |
