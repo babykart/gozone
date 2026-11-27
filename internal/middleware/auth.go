@@ -576,7 +576,11 @@ func apiKeyFromRequest(r *http.Request) string {
 // flagged must_change_password (a forced change is pending, e.g. after an
 // admin reset or password expiry), or the owner's password aged past
 // passwordMaxAgeDays — in both cases the account's password credential is
-// stale and every API key is refused until the password is rotated. The two
+// stale and every API key is refused until the password is rotated. The age
+// check applies only to owners holding a local password: SSO-provisioned
+// (passwordless) accounts store a non-bcrypt placeholder hash that cannot
+// expire, so their keys are exempt from password ageing while every other
+// validity control still applies unchanged. The two
 // branches stay distinct internally because they identify different stale
 // states (a pending forced change vs. an aged password), but they deliberately
 // answer one stable public code so clients do not learn which internal
@@ -662,14 +666,20 @@ func apiKeyAuth(db *database.DB, tracker *apiKeyLastUsedTracker, surface models.
 			// states sharing one public code (see the APIKeyAuth doc comment):
 			//  - MustChangePassword: a forced change is pending (admin reset or
 			//    password expiry flagged the account); the key must not be a
-			//    bypass around it.
+			//    bypass around it. Applies regardless of HasLocalPassword.
 			//  - PasswordExpired: the password aged past password.max_age_days.
-			//    A zero PasswordChangedAt (never recorded, e.g. a legacy row) is
+			//    Only accounts holding a local password (HasLocalPassword) are
+			//    subject to password ageing: an SSO-provisioned account's
+			//    placeholder hash is not a credential and cannot expire, so its
+			//    API keys must not be refused by password.max_age_days. A zero
+			//    PasswordChangedAt (never recorded, e.g. a legacy row) is
 			//    explicitly NOT expired so old accounts are not locked out
 			//    en masse when an expiry policy is introduced.
 			// Both answer before the scope parse so an invalidated key never
-			// leaks a surface-mismatch answer.
-			if user.MustChangePassword || PasswordExpired(passwordMaxAgeDays, user.PasswordChangedAt) {
+			// leaks a surface-mismatch answer. Every other validity control
+			// above (enabled, manual lock, credential_version,
+			// tokens_valid_after) is unchanged and stays fail-closed.
+			if user.MustChangePassword || (user.HasLocalPassword && PasswordExpired(passwordMaxAgeDays, user.PasswordChangedAt)) {
 				writeAPIErrorEnvelope(w, http.StatusUnauthorized, "API_KEY_INVALIDATED", "api_key_invalidated")
 				return
 			}
@@ -830,18 +840,20 @@ func loadUser(ctx context.Context, db *database.DB, userID int64) (*models.User,
 	user := &models.User{}
 	var enabled int
 	var mustChange int
+	var hasLocalPassword int
 	var manualLockUntil sql.NullTime
 	err := db.QueryRowContext(ctx,
-		`SELECT id, username, email, first_name, last_name, role, enabled, created_at, updated_at, password_changed_at, must_change_password, tokens_valid_after, credential_version, manual_lock_until
+		`SELECT id, username, email, first_name, last_name, role, enabled, created_at, updated_at, password_changed_at, must_change_password, has_local_password, tokens_valid_after, credential_version, manual_lock_until
 		 FROM users WHERE id = ?`, userID,
 	).Scan(
 		&user.ID, &user.Username, &user.Email,
 		&user.FirstName, &user.LastName, &user.Role, &enabled,
 		&user.CreatedAt, &user.UpdatedAt, &user.PasswordChangedAt, &mustChange,
-		&user.TokensValidAfter, &user.CredentialVersion, &manualLockUntil,
+		&hasLocalPassword, &user.TokensValidAfter, &user.CredentialVersion, &manualLockUntil,
 	)
 	user.Enabled = enabled == 1
 	user.MustChangePassword = mustChange == 1
+	user.HasLocalPassword = hasLocalPassword == 1
 	if manualLockUntil.Valid {
 		user.ManualLockUntil = manualLockUntil.Time
 	}

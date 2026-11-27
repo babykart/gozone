@@ -2353,6 +2353,70 @@ func TestAPIKeyAuth_PasswordExpiryDisabledPasses(t *testing.T) {
 	}
 }
 
+// TestAPIKeyAuth_PasswordlessOwnerSkipsExpiry locks the SSO-provisioned
+// account fix: a user with has_local_password = 0 (no local password — the
+// stored hash is the non-bcrypt provisioning placeholder) must NOT have API
+// keys refused by the password.max_age_days expiry check, because there is no
+// local password whose age could expire. The row is shaped exactly like an
+// SSO-provisioned one: password_changed_at anchored at provisioning time, 400
+// days ago here, far past the 1-day policy applied below. The marker-1
+// counterpart (an aged LOCAL password is refused) stays locked by
+// TestAPIKeyAuth_PasswordExpiredRefused via the column DEFAULT 1.
+func TestAPIKeyAuth_PasswordlessOwnerSkipsExpiry(t *testing.T) {
+	db := newTestAuthDB(t)
+	userID := seedTestUser(t, db, "ssopasswordless", "user", true)
+	seedTestAPIKey(t, db, userID, "sso-passwordless-key", nil)
+
+	// Simulate an SSO-provisioned account: no local password (marker 0) and
+	// an age anchor far past the 1-day policy used below.
+	if _, err := db.Exec("UPDATE users SET has_local_password = 0, password_changed_at = ? WHERE id = ?",
+		time.Now().Add(-400*24*time.Hour).UTC(), userID); err != nil {
+		t.Fatalf("mark user passwordless + backdate password_changed_at: %v", err)
+	}
+
+	mw := APIKeyAuth(db, models.SurfaceAPI, 1)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := GetUser(r)
+		if user == nil {
+			t.Error("expected user in context for a passwordless owner's key")
+		} else if user.ID != userID {
+			t.Errorf("expected user ID %d, got %d", userID, user.ID)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+	r.Header.Set("X-API-Key", "sso-passwordless-key")
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("passwordless owner must not be refused by password expiry: code=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+// TestAPIKeyAuth_PasswordlessMustChangeStillRefused locks the unchanged half
+// of the owner-side refusal: must_change_password applies regardless of the
+// has_local_password marker — a forced change (e.g. after an admin reset)
+// must still refuse every API key with 401 API_KEY_INVALIDATED, even for an
+// account that has no local password. maxAgeDays=0 takes the expiry branch
+// out of play, so the refusal under test is the must-change branch alone.
+func TestAPIKeyAuth_PasswordlessMustChangeStillRefused(t *testing.T) {
+	db := newTestAuthDB(t)
+	userID := seedTestUser(t, db, "ssomustchange", "user", true)
+	seedTestAPIKey(t, db, userID, "sso-mustchange-key", nil)
+
+	if _, err := db.Exec("UPDATE users SET has_local_password = 0, must_change_password = 1 WHERE id = ?", userID); err != nil {
+		t.Fatalf("mark user passwordless + flag must_change_password: %v", err)
+	}
+
+	w, reached := serveAPIKeyAuth(db, models.SurfaceAPI, 0, "sso-mustchange-key")
+	if reached || w.Code != http.StatusUnauthorized {
+		t.Fatalf("passwordless owner pending a forced change must still be refused: code=%d reached=%v", w.Code, reached)
+	}
+	assertJSONError(t, w, "api_key_invalidated")
+}
+
 // TestAPIKeyAuth_MustChangeBeatsScope locks the control order: the owner-side
 // must_change_password refusal answers API_KEY_INVALIDATED even when the
 // key's scope would also mismatch the surface — the wrong-surface answer
