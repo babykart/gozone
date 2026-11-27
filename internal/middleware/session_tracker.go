@@ -67,11 +67,20 @@ type cacheEntry struct {
 // authoritative state lives in the sessions table (shared by every GoZone
 // instance); an in-memory cache serves the hot path and coarsens writes. The
 // zero value (nil db) is a usable no-op tracker.
+//
+// Concurrency: `mu` guards ONLY the cache and gates maps (short critical
+// sections); per-session work — including all database I/O — runs inside that
+// session's gate (`sessionGate`), so one session's slow DB call never blocks
+// another session (and never blocks the instance behind the global mutex).
+// Gates are non-reentrant: applySessionPolicy calls Touch, FirstSeen and
+// remember sequentially, never nested.
 type SessionTracker struct {
 	db       *database.DB
 	policy   SessionPolicy
+	store    sessionStore
 	mu       sync.Mutex
 	cache    map[string]*cacheEntry
+	gates    map[string]*sessionGate
 	stopCh   chan struct{}
 	done     chan struct{}
 	stopOnce sync.Once
@@ -80,6 +89,27 @@ type SessionTracker struct {
 	// the process drain behind it) wait on a slow database.
 	ctx    context.Context
 	cancel context.CancelFunc
+}
+
+// sessionStore is the database surface the tracker needs. It exists so tests
+// can substitute a deterministic store (blocking/failing operations) without
+// touching the production database type.
+type sessionStore interface {
+	SessionGet(ctx context.Context, sessionID string) (database.SessionLifetime, bool, error)
+	SessionInsert(ctx context.Context, sessionID string, firstSeen, lastSeen, expiresAt time.Time) error
+	SessionTouch(ctx context.Context, sessionID string, lastSeen, expiresAt time.Time) (bool, error)
+	SessionDelete(ctx context.Context, sessionID string) error
+	SessionPurgeExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+// sessionGate serializes all tracker work for ONE session (cache access and
+// database I/O), so a slow write for session A never blocks session B. refs
+// counts holders+waiters so the cleanup pass never evicts a gate someone is
+// using or waiting on. Lock order: gate.mu may be held while briefly taking
+// mu; mu is NEVER held while acquiring gate.mu.
+type sessionGate struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // NewSessionTracker returns a tracker enforcing the given policy against db. It
@@ -95,15 +125,59 @@ func NewSessionTracker(db *database.DB, policy SessionPolicy) *SessionTracker {
 		db:     db,
 		policy: policy,
 		cache:  make(map[string]*cacheEntry),
+		gates:  make(map[string]*sessionGate),
 		stopCh: make(chan struct{}),
 		done:   make(chan struct{}),
 		ctx:    ctx,
 		cancel: cancel,
 	}
 	if db != nil {
+		// Only assign when db is non-nil: storing a nil *database.DB in the
+		// interface would make `store == nil` false while every call panics.
+		t.store = db
 		go t.cleanup()
 	}
 	return t
+}
+
+// gateFor returns the session's gate with refs incremented (one critical
+// section under mu). The caller locks gate.mu itself and must release via
+// releaseGate (which unlocks BEFORE decrementing refs).
+func (t *SessionTracker) gateFor(sessionID string) *sessionGate {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	g := t.gates[sessionID]
+	if g == nil {
+		g = &sessionGate{}
+		t.gates[sessionID] = g
+	}
+	g.refs++
+	return g
+}
+
+// releaseGate unlocks the session gate and drops the reference. The Unlock
+// must happen before the refs decrement so cleanup never sees a refs==0 gate
+// whose mutex is still held.
+func (t *SessionTracker) releaseGate(sessionID string, g *sessionGate) {
+	g.mu.Unlock()
+	t.mu.Lock()
+	g.refs--
+	t.mu.Unlock()
+}
+
+// evictIdleGates collects gates with no holders/waiters (refs==0) whose cache
+// entry is gone. Called from the cleanup pass under mu; a live gate (refs>0)
+// always survives, and a collected gate is only recreated on demand.
+func (t *SessionTracker) evictIdleGates() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for sid, g := range t.gates {
+		if g.refs == 0 {
+			if _, cached := t.cache[sid]; !cached {
+				delete(t.gates, sid)
+			}
+		}
+	}
 }
 
 // Touch records activity for sessionID and reports whether the session is still
@@ -119,7 +193,7 @@ func NewSessionTracker(db *database.DB, policy SessionPolicy) *SessionTracker {
 // the revocation list already bound the session, and a transient DB outage must
 // not lock every user out. The error is logged.
 func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now time.Time) bool {
-	if t == nil || t.db == nil || sessionID == "" {
+	if t == nil || t.store == nil || sessionID == "" {
 		return true
 	}
 	// Nothing enforced (idle and absolute both disabled): allow without
@@ -129,13 +203,18 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 	if t.policy.Idle <= 0 && t.policy.Absolute <= 0 {
 		return true
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	// Serialize this session's whole operation (cache access AND database
+	// I/O) behind its gate: same-session requests never interleave, so the
+	// denial/coarsening/ordering semantics are identical to the original
+	// single-mutex version, while OTHER sessions proceed concurrently.
+	gate := t.gateFor(sessionID)
+	gate.mu.Lock()
+	defer t.releaseGate(sessionID, gate)
 
 	e, ok := t.cache[sessionID]
 	if !ok {
 		allowed := true
-		e, allowed = t.loadOrSeedLocked(ctx, sessionID, iat, now)
+		e, allowed = t.loadOrSeed(ctx, sessionID, iat, now)
 		if !allowed {
 			// The row is gone cluster-wide and the token is older than the
 			// idle window: this is a replay of an already-denied session,
@@ -153,16 +232,20 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 		// The caller (applySessionPolicy) additionally revokes the denied
 		// token's jti, so replaying the same still-unexpired JWT cannot
 		// come back here and hit the re-seed path below.
+		t.mu.Lock()
 		delete(t.cache, sessionID)
-		if err := t.db.SessionDelete(ctx, sessionID); err != nil {
+		t.mu.Unlock()
+		if err := t.store.SessionDelete(ctx, sessionID); err != nil {
 			logger.Error("session tracker: delete on idle denial failed", "sid", sessionID, "error", err)
 		}
 		return false
 	}
 
+	t.mu.Lock()
 	e.lastSeen = now
+	t.mu.Unlock()
 	if now.Sub(e.lastWritten) >= sessionWriteInterval {
-		updated, err := t.db.SessionTouch(ctx, sessionID, now, t.expiresAt(now))
+		updated, err := t.store.SessionTouch(ctx, sessionID, now, t.expiresAt(now))
 		if err != nil {
 			logger.Error("session tracker: touch write failed", "sid", sessionID, "error", err)
 		} else if !updated {
@@ -170,16 +253,20 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 			// idle denial or an explicit logout). Honour that decision: drop
 			// the cache entry and deny so this instance does not keep an
 			// idle-expired session alive.
+			t.mu.Lock()
 			delete(t.cache, sessionID)
+			t.mu.Unlock()
 			return false
 		} else {
+			t.mu.Lock()
 			e.lastWritten = now
+			t.mu.Unlock()
 		}
 	}
 	return true
 }
 
-// loadOrSeedLocked handles a cache miss: it loads the row from the DB (so
+// loadOrSeed handles a cache miss: it loads the row from the DB (so
 // another instance's activity is visible) and caches it, or seeds+inserts a new
 // row on first sighting. When the row is absent but the token predates the
 // idle window, it refuses to re-seed (second entry false): the session was
@@ -187,13 +274,16 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 // re-seeding from a refreshed token's iat would restart both the idle window
 // and the absolute budget. On DB error it seeds the cache from iat and returns
 // a nil entry with allowed=true (signal to the caller to fail open). The
-// caller MUST hold t.mu.
-func (t *SessionTracker) loadOrSeedLocked(ctx context.Context, sessionID string, iat, now time.Time) (e *cacheEntry, allowed bool) {
-	sl, found, err := t.db.SessionGet(ctx, sessionID)
+// caller holds the session's gate (NOT mu): database I/O runs outside the
+// global mutex, and cache writes take mu briefly.
+func (t *SessionTracker) loadOrSeed(ctx context.Context, sessionID string, iat, now time.Time) (e *cacheEntry, allowed bool) {
+	sl, found, err := t.store.SessionGet(ctx, sessionID)
 	if err != nil {
 		logger.Error("session tracker: get failed; failing open", "sid", sessionID, "error", err)
 		first := seedTime(iat, now)
+		t.mu.Lock()
 		t.cache[sessionID] = &cacheEntry{firstSeen: first, lastSeen: now, lastWritten: now}
+		t.mu.Unlock()
 		return nil, true
 	}
 	if !found {
@@ -205,17 +295,21 @@ func (t *SessionTracker) loadOrSeedLocked(ctx context.Context, sessionID string,
 			// window). Deny; do not insert, do not cache.
 			return nil, false
 		}
-		if err := t.db.SessionInsert(ctx, sessionID, first, now, t.expiresAt(now)); err != nil {
+		if err := t.store.SessionInsert(ctx, sessionID, first, now, t.expiresAt(now)); err != nil {
 			logger.Error("session tracker: insert failed", "sid", sessionID, "error", err)
 		}
 		e := &cacheEntry{firstSeen: first, lastSeen: now, lastWritten: now}
+		t.mu.Lock()
 		t.cache[sessionID] = e
+		t.mu.Unlock()
 		return e, true
 	}
 	// Existing row (possibly written by another instance). Seed lastWritten
 	// from the DB last_seen so a stale remote value triggers a prompt write-back.
 	e = &cacheEntry{firstSeen: sl.FirstSeen, lastSeen: sl.LastSeen, lastWritten: sl.LastSeen}
+	t.mu.Lock()
 	t.cache[sessionID] = e
+	t.mu.Unlock()
 	return e, true
 }
 
@@ -223,17 +317,21 @@ func (t *SessionTracker) loadOrSeedLocked(ctx context.Context, sessionID string,
 // absolute cap), reading the in-memory cache and falling back to the DB, then
 // iat. It never returns an error: a DB miss is seeded from iat.
 func (t *SessionTracker) FirstSeen(ctx context.Context, sessionID string, iat, now time.Time) time.Time {
-	if t == nil || t.db == nil {
+	if t == nil || t.store == nil {
 		return seedTime(iat, now)
 	}
+	gate := t.gateFor(sessionID)
+	gate.mu.Lock()
+	defer t.releaseGate(sessionID, gate)
+
 	t.mu.Lock()
-	if e, ok := t.cache[sessionID]; ok {
-		t.mu.Unlock()
+	e, ok := t.cache[sessionID]
+	t.mu.Unlock()
+	if ok {
 		return e.firstSeen
 	}
-	t.mu.Unlock()
 
-	sl, found, err := t.db.SessionGet(ctx, sessionID)
+	sl, found, err := t.store.SessionGet(ctx, sessionID)
 	if err != nil || !found {
 		return seedTime(iat, now)
 	}
@@ -249,10 +347,14 @@ func (t *SessionTracker) FirstSeen(ctx context.Context, sessionID string, iat, n
 // UPDATE (SessionTouch) rather than INSERT, so a row deleted by another
 // instance's idle denial is not resurrected here.
 func (t *SessionTracker) remember(ctx context.Context, sessionID string, firstSeen, lastSeen time.Time) {
-	if t == nil || t.db == nil || sessionID == "" {
+	if t == nil || t.store == nil || sessionID == "" {
 		return
 	}
-	updated, err := t.db.SessionTouch(ctx, sessionID, lastSeen, t.expiresAt(lastSeen))
+	gate := t.gateFor(sessionID)
+	gate.mu.Lock()
+	defer t.releaseGate(sessionID, gate)
+
+	updated, err := t.store.SessionTouch(ctx, sessionID, lastSeen, t.expiresAt(lastSeen))
 	if err != nil {
 		logger.Error("session tracker: remember touch failed", "sid", sessionID, "error", err)
 	}
@@ -318,13 +420,14 @@ func (t *SessionTracker) cleanup() {
 					delete(t.cache, sid)
 				}
 			}
+			t.evictIdleGates()
 			t.mu.Unlock()
 			// UTC cutoff feeds DELETE ... WHERE expires_at <= ?, matching how
 			// expires_at is written by SessionTouch/SessionInsert. The
 			// maintenance context is cancelled by Close, so a purge aborted
 			// mid-flight surfaces as an error instead of blocking the drain;
 			// the ticker path just logs and retries next tick.
-			if n, err := t.db.SessionPurgeExpired(t.ctx, time.Now().UTC()); err != nil {
+			if n, err := t.store.SessionPurgeExpired(t.ctx, time.Now().UTC()); err != nil {
 				logger.Error("session tracker: purge expired failed", "error", err)
 			} else if n > 0 {
 				logger.Info("session tracker: purged expired sessions", "deleted", n)

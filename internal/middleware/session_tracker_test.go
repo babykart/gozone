@@ -2,9 +2,204 @@ package middleware
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/babykart/gozone/internal/database"
 )
+
+// ---------------------------------------------------------------------------
+// F2: per-session gate lock scope
+//
+// These tests pin the F2 contract: the tracker must not hold one global mutex
+// across DB I/O. Each session's Touch/remember/FirstSeen runs under a
+// per-session gate, so a slow database for one session never serializes
+// unrelated sessions. The seam is the unexported sessionStore field (the five
+// *database.DB session methods); tests substitute a fake store that blocks,
+// counts or fails individual ops. Seam-dependent tests are compile-RED until
+// the field and the gate helpers exist (M7 precedent).
+// ---------------------------------------------------------------------------
+
+// fakeSessionStore is a sessionStore test double over a real *database.DB.
+// Each op records its invocation and delegates to an optional hook (default:
+// the real DB op). Hooks let a test block an op on a channel, inject an
+// error, or count calls.
+type fakeSessionStore struct {
+	real *database.DB
+
+	mu       sync.Mutex
+	calls    map[string]int
+	getFn    func(ctx context.Context, sid string) (database.SessionLifetime, bool, error)
+	insertFn func(ctx context.Context, sid string, first, last, exp time.Time) error
+	touchFn  func(ctx context.Context, sid string, last, exp time.Time) (bool, error)
+	deleteFn func(ctx context.Context, sid string) error
+	purgeFn  func(ctx context.Context, now time.Time) (int64, error)
+}
+
+func newFakeSessionStore(db *database.DB) *fakeSessionStore {
+	return &fakeSessionStore{real: db, calls: make(map[string]int)}
+}
+
+func (f *fakeSessionStore) record(op string) {
+	f.mu.Lock()
+	f.calls[op]++
+	f.mu.Unlock()
+}
+
+func (f *fakeSessionStore) callCount(op string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[op]
+}
+
+func (f *fakeSessionStore) SessionGet(ctx context.Context, sid string) (database.SessionLifetime, bool, error) {
+	f.record("get")
+	if f.getFn != nil {
+		return f.getFn(ctx, sid)
+	}
+	return f.real.SessionGet(ctx, sid)
+}
+
+func (f *fakeSessionStore) SessionInsert(ctx context.Context, sid string, first, last, exp time.Time) error {
+	f.record("insert")
+	if f.insertFn != nil {
+		return f.insertFn(ctx, sid, first, last, exp)
+	}
+	return f.real.SessionInsert(ctx, sid, first, last, exp)
+}
+
+func (f *fakeSessionStore) SessionTouch(ctx context.Context, sid string, last, exp time.Time) (bool, error) {
+	f.record("touch")
+	if f.touchFn != nil {
+		return f.touchFn(ctx, sid, last, exp)
+	}
+	return f.real.SessionTouch(ctx, sid, last, exp)
+}
+
+func (f *fakeSessionStore) SessionDelete(ctx context.Context, sid string) error {
+	f.record("delete")
+	if f.deleteFn != nil {
+		return f.deleteFn(ctx, sid)
+	}
+	return f.real.SessionDelete(ctx, sid)
+}
+
+func (f *fakeSessionStore) SessionPurgeExpired(ctx context.Context, now time.Time) (int64, error) {
+	f.record("purge")
+	if f.purgeFn != nil {
+		return f.purgeFn(ctx, now)
+	}
+	return f.real.SessionPurgeExpired(ctx, now)
+}
+
+// signalEntered non-blockingly reports that a hooked op was entered.
+func signalEntered(entered chan<- struct{}) {
+	select {
+	case entered <- struct{}{}:
+	default:
+	}
+}
+
+// holdSessionDB begins a transaction that occupies the test DB's single
+// SQLite connection, so every subsequent tracker DB op blocks on the pool
+// until the returned release runs. This is the deterministic stand-in for a
+// slow database on the behaviour-only tests (no store seam needed).
+func holdSessionDB(t *testing.T, db *database.DB) (release func()) {
+	t.Helper()
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin hold tx: %v", err)
+	}
+	var once sync.Once
+	release = func() { once.Do(func() { _ = tx.Rollback() }) }
+	t.Cleanup(release)
+	return release
+}
+
+// releaseHook returns a once-only close of the release channel and registers
+// it with t.Cleanup, so a goroutine blocked on the channel can never leak past
+// the test (even when an assertion fails before the explicit release).
+func releaseHook(t *testing.T, release chan struct{}) func() {
+	t.Helper()
+	once := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(once)
+	return once
+}
+
+// waitClosed bounded-waits (~2s) for a signal/close on ch, failing instead of
+// blocking forever on an <‑entered or a goroutine join.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// waitBool bounded-waits (~2s) for a Touch result, failing instead of blocking
+// forever on a goroutine join.
+func waitBool(t *testing.T, ch <-chan bool, what string) bool {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return false
+	}
+}
+
+// waitGateRefs bounded-waits until the session's gate refcount reaches want,
+// proving a Touch has arrived at the gate and been counted (a deterministic
+// replacement for a scheduling sleep). Seam-dependent (tr.gates).
+func waitGateRefs(t *testing.T, tr *SessionTracker, sid string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tr.mu.Lock()
+		g := tr.gates[sid]
+		refs := 0
+		if g != nil {
+			refs = g.refs
+		}
+		tr.mu.Unlock()
+		if refs == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("gate refs for %q did not reach %d within 2s", sid, want)
+}
+
+// seedWarmSession pre-warms the "warm" session's cache entry; a later Touch on
+// it (write not due) is pure in-memory work.
+func seedWarmSession(t *testing.T, tr *SessionTracker, iat, t0 time.Time) {
+	t.Helper()
+	if !tr.Touch(context.Background(), "warm", iat, t0) {
+		t.Fatal("seed warm session: must allow")
+	}
+}
+
+// warmProbe asserts a Touch on the pre-warmed "warm" session completes within
+// ~2s while another session's DB op is blocked. It fails (probe timeout) when
+// one global lock is held across DB I/O.
+func warmProbe(t *testing.T, tr *SessionTracker, iat, t0 time.Time) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tr.Touch(context.Background(), "warm", iat, t0.Add(30*time.Second))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("warm session Touch blocked behind another session's blocked DB op (global lock held across DB I/O)")
+	}
+}
 
 func TestSessionPolicy_RefreshThreshold(t *testing.T) {
 	tests := []struct {
@@ -373,5 +568,595 @@ func TestSessionTracker_TouchRefusesReseedBeyondIdle(t *testing.T) {
 	defer trNoIdle.Close()
 	if !trNoIdle.Touch(ctx, "noidle", iat, now) {
 		t.Fatal("Idle=0 policy must keep failing open on an absent row")
+	}
+}
+
+// TestSessionTracker_LockScope_SlowDBDoesNotSerializeOtherSessions is the
+// core F2 regression: while one session's DB op is blocked (a slow database),
+// a Touch on a DIFFERENT, cache-warm session (pure in-memory work) must still
+// complete. With one global mutex held across the blocked DB op it cannot —
+// the probe times out (RED). Each subtest blocks a different DB op via the
+// store seam. Compile-RED today (no sessionStore field); behaviour-RED post-fix
+// if the global lock is held across I/O.
+func TestSessionTracker_LockScope_SlowDBDoesNotSerializeOtherSessions(t *testing.T) {
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+	policy := SessionPolicy{Idle: 10 * time.Minute}
+
+	t.Run("SessionGet (cold miss)", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, policy)
+		tr.store = store
+		defer tr.Close()
+		seedWarmSession(t, tr, iat, t0)
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.getFn = func(ctx context.Context, sid string) (database.SessionLifetime, bool, error) {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionGet(ctx, sid)
+		}
+
+		coldDone := make(chan struct{})
+		go func() {
+			defer close(coldDone)
+			tr.Touch(context.Background(), "cold", iat, t0) // cache miss → SessionGet blocks
+		}()
+		waitClosed(t, entered, "cold SessionGet entry")
+		warmProbe(t, tr, iat, t0)
+		releaseOnce()
+		waitClosed(t, coldDone, "cold Touch completion")
+	})
+
+	t.Run("SessionInsert (first sighting)", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, policy)
+		tr.store = store
+		defer tr.Close()
+		seedWarmSession(t, tr, iat, t0)
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.insertFn = func(ctx context.Context, sid string, first, last, exp time.Time) error {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionInsert(ctx, sid, first, last, exp)
+		}
+
+		coldDone := make(chan struct{})
+		go func() {
+			defer close(coldDone)
+			tr.Touch(context.Background(), "cold", iat, t0) // SessionGet (real, not-found) → SessionInsert blocks
+		}()
+		waitClosed(t, entered, "cold SessionInsert entry")
+		warmProbe(t, tr, iat, t0)
+		releaseOnce()
+		waitClosed(t, coldDone, "cold Touch completion")
+	})
+
+	t.Run("SessionTouch (write-through)", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, policy)
+		tr.store = store
+		defer tr.Close()
+		seedWarmSession(t, tr, iat, t0)
+		// Pre-seed the target so its Touch hits the write-through path.
+		if !tr.Touch(context.Background(), "cold", iat, t0) {
+			t.Fatal("seed cold session: must allow")
+		}
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.touchFn = func(ctx context.Context, sid string, last, exp time.Time) (bool, error) {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionTouch(ctx, sid, last, exp)
+		}
+
+		coldDone := make(chan struct{})
+		go func() {
+			defer close(coldDone)
+			tr.Touch(context.Background(), "cold", iat, t0.Add(2*time.Minute)) // write due → SessionTouch blocks
+		}()
+		waitClosed(t, entered, "cold SessionTouch entry")
+		warmProbe(t, tr, iat, t0)
+		releaseOnce()
+		waitClosed(t, coldDone, "cold Touch completion")
+	})
+
+	t.Run("SessionDelete (idle denial)", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, policy)
+		tr.store = store
+		defer tr.Close()
+		seedWarmSession(t, tr, iat, t0)
+		// Pre-seed the target; the denial Touch finds lastSeen 11min ago.
+		if !tr.Touch(context.Background(), "cold", iat, t0) {
+			t.Fatal("seed cold session: must allow")
+		}
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.deleteFn = func(ctx context.Context, sid string) error {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionDelete(ctx, sid)
+		}
+
+		coldDone := make(chan struct{})
+		go func() {
+			defer close(coldDone)
+			tr.Touch(context.Background(), "cold", iat, t0.Add(11*time.Minute)) // idle denial → SessionDelete blocks
+		}()
+		waitClosed(t, entered, "cold SessionDelete entry")
+		warmProbe(t, tr, iat, t0)
+		releaseOnce()
+		waitClosed(t, coldDone, "cold Touch completion")
+	})
+}
+
+// TestSessionTracker_SameSessionSerializesAndCoalesces pins the same-session
+// half of the gate contract: a second Touch on the SAME session must wait for
+// the first's in-flight DB write (never run concurrent DB work for one
+// session), and once the first write lands the second sees the fresh
+// lastWritten and coalesces — exactly one SessionTouch, the persisted
+// last_seen is the first write's timestamp, and the cache lastSeen advances to
+// the second activity. Compile-RED today (no sessionStore field); the
+// assertions also hold under the old global lock, so the test's post-fix value
+// is per-session gate coverage.
+func TestSessionTracker_SameSessionSerializesAndCoalesces(t *testing.T) {
+	db := newTestAuthDB(t)
+	store := newFakeSessionStore(db)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+	tr.store = store
+	defer tr.Close()
+	ctx := context.Background()
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+
+	// Seed the session (cache + row); the write-through is not yet due.
+	if !tr.Touch(ctx, "s", iat, t0) {
+		t.Fatal("seed: must allow")
+	}
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	store.touchFn = func(ctx context.Context, sid string, last, exp time.Time) (bool, error) {
+		signalEntered(entered)
+		<-release
+		return store.real.SessionTouch(ctx, sid, last, exp)
+	}
+
+	// g1's write-through blocks in SessionTouch.
+	g1Done := make(chan struct{})
+	go func() {
+		defer close(g1Done)
+		tr.Touch(ctx, "s", iat, t0.Add(2*time.Minute)) // write due
+	}()
+	<-entered
+
+	// g2 (same session) starts while g1 is blocked: it must arrive at the
+	// gate (refs==2, deterministic) and must not have issued a second write.
+	g2Done := make(chan struct{})
+	go func() {
+		defer close(g2Done)
+		tr.Touch(ctx, "s", iat, t0.Add(2*time.Minute+30*time.Second))
+	}()
+	waitGateRefs(t, tr, "s", 2)
+	if n := store.callCount("touch"); n != 1 {
+		t.Errorf("SessionTouch calls while g1 blocked = %d, want 1 (g2 must not run concurrent DB work)", n)
+	}
+	select {
+	case <-g2Done:
+		t.Error("g2 completed while g1's DB write was still blocked")
+	default:
+	}
+
+	close(release)
+	<-g1Done
+	<-g2Done
+
+	// Coalescing: exactly one write total; persisted last_seen is g1's
+	// timestamp; the cache lastSeen advanced to g2's activity.
+	if n := store.callCount("touch"); n != 1 {
+		t.Errorf("total SessionTouch calls = %d, want 1 (g2 coalesces onto g1's fresh lastWritten)", n)
+	}
+	sl, found, err := db.SessionGet(ctx, "s")
+	if err != nil || !found {
+		t.Fatalf("persisted row: found=%v err=%v", found, err)
+	}
+	if want := t0.Add(2 * time.Minute); !sl.LastSeen.Equal(want) {
+		t.Errorf("persisted last_seen = %v, want %v (the first write's timestamp)", sl.LastSeen, want)
+	}
+	tr.mu.Lock()
+	e := tr.cache["s"]
+	tr.mu.Unlock()
+	if e == nil {
+		t.Fatal("cache entry missing after coalesced Touch")
+	}
+	if want := t0.Add(2*time.Minute + 30*time.Second); !e.lastSeen.Equal(want) {
+		t.Errorf("cache lastSeen = %v, want %v (the second activity)", e.lastSeen, want)
+	}
+}
+
+// TestSessionTracker_WriteOrderingNeverPersistsOlderTimestamp pins the
+// write-ordering guarantee: two same-session Touches at least
+// sessionWriteInterval apart both write (each is genuinely due), serialized so
+// the NEWER timestamp is what persists — never the older write finishing last.
+// Forward-pin: the old global lock already orders these correctly (green
+// today); the gate must preserve it. Behaviour-only (held-tx + real DB).
+func TestSessionTracker_WriteOrderingNeverPersistsOlderTimestamp(t *testing.T) {
+	db := newTestAuthDB(t)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+	defer tr.Close()
+	ctx := context.Background()
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+
+	if !tr.Touch(ctx, "s", iat, t0) {
+		t.Fatal("seed: must allow")
+	}
+
+	release := holdSessionDB(t, db)
+
+	t1 := t0.Add(2 * time.Minute)
+	t2 := t1.Add(2 * time.Minute)
+	g1Done := make(chan struct{})
+	go func() {
+		defer close(g1Done)
+		tr.Touch(ctx, "s", iat, t1) // write due → SessionTouch blocks on held conn
+	}()
+	// g2 starts while g1's write is blocked; it must serialize after g1.
+	g2Done := make(chan struct{})
+	go func() {
+		defer close(g2Done)
+		tr.Touch(ctx, "s", iat, t2) // also write due once g1 lands
+	}()
+	waitGateRefs(t, tr, "s", 2) // g2 arrived at the gate (deterministic; not a timing assertion)
+
+	release()
+	<-g1Done
+	<-g2Done
+
+	sl, found, err := db.SessionGet(ctx, "s")
+	if err != nil || !found {
+		t.Fatalf("persisted row: found=%v err=%v", found, err)
+	}
+	if !sl.LastSeen.Equal(t2) {
+		t.Errorf("persisted last_seen = %v, want %v (the newer timestamp; the older write must not finish last)", sl.LastSeen, t2)
+	}
+}
+
+// TestSessionTracker_DenialInterleavings pins the denial-path serialization:
+// while one Touch is blocked inside a denial DB op, a second Touch on the same
+// session must wait at the gate (no DB work), then observe the post-denial
+// state (missing row + stale token) and deny without resurrecting the row.
+// Both Touch RESULTS are asserted false: an implementation that returned true
+// while leaving the row absent would otherwise pass.
+func TestSessionTracker_DenialInterleavings(t *testing.T) {
+	// (i) Idle denial blocked in fakeSessionStore.deleteFn (NOT heldSessionDB:
+	// a held SQLite transaction would also block an ungated Touch at
+	// SessionGet, so "g2 not complete" would not prove gate waiting — the
+	// fake's get-count does). Gate-coverage guard: green under the old global
+	// lock, kept to pin the gate.
+	t.Run("idle denial (SessionDelete) serializes second Touch", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: 10 * time.Minute})
+		tr.store = store
+		defer tr.Close()
+		ctx := context.Background()
+		iat := time.Now().UTC().Add(-time.Minute)
+		t0 := iat.Add(time.Minute)
+		if !tr.Touch(ctx, "s", iat, t0) {
+			t.Fatal("seed: must allow")
+		}
+		seedGets := store.callCount("get")
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.deleteFn = func(ctx context.Context, sid string) error {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionDelete(ctx, sid)
+		}
+
+		g1Done := make(chan bool)
+		go func() {
+			g1Done <- tr.Touch(ctx, "s", iat, t0.Add(11*time.Minute)) // idle denial → SessionDelete blocks
+		}()
+		waitClosed(t, entered, "g1 SessionDelete entry")
+
+		// g2 starts while g1 is blocked: it must arrive at the gate (refs==2)
+		// and perform NO DB work (SessionGet count unchanged) while waiting.
+		g2Done := make(chan bool)
+		go func() {
+			g2Done <- tr.Touch(ctx, "s", iat, t0.Add(11*time.Minute+time.Second))
+		}()
+		waitGateRefs(t, tr, "s", 2)
+		if n := store.callCount("get"); n != seedGets {
+			t.Errorf("SessionGet calls while g1 blocked = %d, want %d (g2 must gate-wait, not hit the DB)", n, seedGets)
+		}
+		select {
+		case <-g2Done:
+			t.Error("g2 completed while g1's denial DB op was still blocked")
+		default:
+		}
+
+		releaseOnce()
+		g1 := waitBool(t, g1Done, "g1 denial Touch completion")
+		g2 := waitBool(t, g2Done, "g2 post-denial Touch completion")
+
+		// BOTH must deny (missing row + stale token) and must not have
+		// resurrected the row.
+		if g1 {
+			t.Error("g1 idle denial returned true, want false")
+		}
+		if g2 {
+			t.Error("g2 (missing row + stale token) returned true, want false")
+		}
+		if _, found, _ := db.SessionGet(ctx, "s"); found {
+			t.Error("second Touch must not resurrect the denied session row")
+		}
+		assertGateReleased(t, tr, "s")
+	})
+
+	// (ii) Write-through denial (SessionTouch → updated=false) blocked in the
+	// store. Compile-RED today (no sessionStore field).
+	t.Run("touch denial (updated=false) serializes second Touch", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+		tr.store = store
+		defer tr.Close()
+		ctx := context.Background()
+		// Row seeded by another instance: recent last_seen (idle passes), old
+		// token iat (re-seed guard trips once the cache entry is dropped).
+		iat := time.Now().UTC().Add(-2 * time.Hour)
+		t0 := time.Now().UTC().Add(-30 * time.Second)
+		if err := db.SessionInsert(ctx, "s", iat, t0, t0.Add(time.Hour)); err != nil {
+			t.Fatalf("seed row: %v", err)
+		}
+		// Cache the row (SessionGet finds it; write not yet due).
+		if !tr.Touch(ctx, "s", iat, t0) {
+			t.Fatal("cache the row: must allow")
+		}
+		// Another instance denies the session: the row disappears.
+		if err := db.SessionDelete(ctx, "s"); err != nil {
+			t.Fatalf("delete row: %v", err)
+		}
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := releaseHook(t, release)
+		store.touchFn = func(ctx context.Context, sid string, last, exp time.Time) (bool, error) {
+			signalEntered(entered)
+			<-release
+			return store.real.SessionTouch(ctx, sid, last, exp) // → updated=false
+		}
+
+		g1Done := make(chan bool)
+		go func() {
+			g1Done <- tr.Touch(ctx, "s", iat, t0.Add(2*time.Minute)) // write due → SessionTouch blocks
+		}()
+		waitClosed(t, entered, "g1 SessionTouch entry")
+
+		g2Done := make(chan bool)
+		go func() {
+			g2Done <- tr.Touch(ctx, "s", iat, t0.Add(2*time.Minute+time.Second))
+		}()
+		waitGateRefs(t, tr, "s", 2)
+		if n := store.callCount("touch"); n != 1 {
+			t.Errorf("SessionTouch calls while g1 blocked = %d, want 1 (g2 must not run concurrent DB work)", n)
+		}
+		select {
+		case <-g2Done:
+			t.Error("g2 completed while g1's denial DB op was still blocked")
+		default:
+		}
+
+		releaseOnce()
+		g1 := waitBool(t, g1Done, "g1 denial Touch completion")
+		g2 := waitBool(t, g2Done, "g2 post-denial Touch completion")
+
+		// g1 denied on updated=false; g2 denied on missing row + stale token;
+		// neither resurrects the row.
+		if g1 {
+			t.Error("g1 (updated=false) returned true, want false")
+		}
+		if g2 {
+			t.Error("g2 (missing row + stale token) returned true, want false")
+		}
+		if _, found, _ := db.SessionGet(ctx, "s"); found {
+			t.Error("denied session row must not be resurrected")
+		}
+		assertGateReleased(t, tr, "s")
+	})
+}
+
+// TestSessionTracker_GateLifecycle pins the gate eviction rule: a gate held by
+// an in-flight operation (refs>0) survives the eviction pass even with no
+// cache entry; an unused gate (refs back to 0) with no cache entry is
+// collected; a refs==0 gate whose cache entry is still warm is kept.
+// Compile-RED today (no gate helpers).
+func TestSessionTracker_GateLifecycle(t *testing.T) {
+	db := newTestAuthDB(t)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Minute})
+	defer tr.Close()
+
+	// Held gate (refs>0, models a Touch blocked in a DB op), no cache entry.
+	held := tr.gateFor("held")
+	held.mu.Lock()
+
+	// Stale gate: acquired and released → refs==0, no cache entry.
+	stale := tr.gateFor("stale")
+	stale.mu.Lock()
+	tr.releaseGate("stale", stale)
+
+	// Warm gate: refs==0 but its cache entry is still present.
+	warm := tr.gateFor("warm")
+	warm.mu.Lock()
+	tr.releaseGate("warm", warm)
+	now := time.Now().UTC()
+	tr.mu.Lock()
+	tr.cache["warm"] = &cacheEntry{firstSeen: now, lastSeen: now, lastWritten: now}
+	tr.mu.Unlock()
+
+	tr.evictIdleGates()
+
+	tr.mu.Lock()
+	_, heldOK := tr.gates["held"]
+	_, staleOK := tr.gates["stale"]
+	_, warmOK := tr.gates["warm"]
+	tr.mu.Unlock()
+	if !heldOK {
+		t.Error("held gate (refs>0) must survive eviction")
+	}
+	if staleOK {
+		t.Error("unused cache-less gate (refs==0) must be collected")
+	}
+	if !warmOK {
+		t.Error("refs==0 gate with a warm cache entry must be kept")
+	}
+
+	tr.releaseGate("held", held)
+}
+
+// TestSessionTracker_ErrorPathsFailOpen pins the per-op fail-open behaviour
+// inside the gate: a DB error on SessionGet, SessionInsert or SessionTouch
+// allows the request (the JWT expiry and revocation list already bound the
+// session), and the gate is released afterwards (refs back to 0, not leaked).
+// Compile-RED today (no sessionStore field / gate refs).
+func TestSessionTracker_ErrorPathsFailOpen(t *testing.T) {
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+
+	t.Run("SessionGet error allows", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+		tr.store = store
+		defer tr.Close()
+		store.getFn = func(ctx context.Context, sid string) (database.SessionLifetime, bool, error) {
+			return database.SessionLifetime{}, false, errors.New("db down")
+		}
+		if !tr.Touch(context.Background(), "s", iat, t0) {
+			t.Error("SessionGet error must fail open (allow)")
+		}
+		assertGateReleased(t, tr, "s")
+	})
+
+	t.Run("SessionInsert error allows", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+		tr.store = store
+		defer tr.Close()
+		store.insertFn = func(ctx context.Context, sid string, first, last, exp time.Time) error {
+			return errors.New("db down")
+		}
+		if !tr.Touch(context.Background(), "s", iat, t0) {
+			t.Error("SessionInsert error must fail open (allow)")
+		}
+		assertGateReleased(t, tr, "s")
+	})
+
+	t.Run("SessionTouch error allows", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+		tr.store = store
+		defer tr.Close()
+		// Seed the session so the target Touch hits the write-through path.
+		if !tr.Touch(context.Background(), "s", iat, t0) {
+			t.Fatal("seed: must allow")
+		}
+		store.touchFn = func(ctx context.Context, sid string, last, exp time.Time) (bool, error) {
+			return false, errors.New("db down")
+		}
+		if !tr.Touch(context.Background(), "s", iat, t0.Add(2*time.Minute)) {
+			t.Error("SessionTouch error must fail open (allow)")
+		}
+		assertGateReleased(t, tr, "s")
+	})
+}
+
+// assertGateReleased verifies the session's gate is no longer held after a
+// Touch returns: refs back to 0 AND gate.mu unlocked (a releaseGate that
+// forgets the Unlock must fail). An error path must not leak the gate.
+func assertGateReleased(t *testing.T, tr *SessionTracker, sid string) {
+	t.Helper()
+	tr.mu.Lock()
+	g := tr.gates[sid]
+	refs := -1
+	if g != nil {
+		refs = g.refs
+	}
+	tr.mu.Unlock()
+	if refs != 0 {
+		t.Errorf("gate for %q refs = %d after Touch, want 0 (released, not leaked)", sid, refs)
+	}
+	if g != nil {
+		if !g.mu.TryLock() {
+			t.Errorf("gate for %q still locked after Touch (releaseGate must Unlock gate.mu)", sid)
+		} else {
+			g.mu.Unlock()
+		}
+	}
+}
+
+// TestSessionTracker_ConcurrentTouchesRaceFree is the -race stress guard:
+// many goroutines Touching a mix of shared fresh sessions and an expired
+// session must not panic, and the denial outcomes must be consistent (fresh
+// always allowed, expired always denied). Behaviour-only (real DB); green
+// today under the global lock, kept as the race guard for the gate.
+func TestSessionTracker_ConcurrentTouchesRaceFree(t *testing.T) {
+	db := newTestAuthDB(t)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+	defer tr.Close()
+	ctx := context.Background()
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+
+	// One session already past idle: every Touch must deny (first deletes the
+	// row, the rest deny on the stale-token guard).
+	old := time.Now().UTC().Add(-2 * time.Hour)
+	if err := db.SessionInsert(ctx, "expired", old, old, old.Add(time.Hour)); err != nil {
+		t.Fatalf("seed expired: %v", err)
+	}
+
+	const goroutines = 8
+	const touches = 50
+	var wg sync.WaitGroup
+	errCh := make(chan string, goroutines*touches*2)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < touches; i++ {
+				sid := fmt.Sprintf("fresh-%d", (g+i)%4)
+				if !tr.Touch(ctx, sid, iat, t0.Add(time.Duration(i)*time.Second)) {
+					errCh <- fmt.Sprintf("fresh session %s denied", sid)
+				}
+				if tr.Touch(ctx, "expired", old, t0) {
+					errCh <- "expired session allowed"
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Error(e)
 	}
 }
