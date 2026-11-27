@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
@@ -466,5 +467,81 @@ func TestDashboard_ZoneFilterErrorSurfaces500(t *testing.T) {
 
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 for a failed zone-access lookup, got %d (body: %s)", w.Code, w.Body.String())
+	}
+}
+
+// TestDashboard_PasswordExpiryWarn pins the dashboard's password-expiry
+// banner to accounts that actually have a local password. An SSO-provisioned
+// account has no password to expire, so even when its (provisioning-time)
+// PasswordChangedAt falls inside the configured warn window, no banner may
+// render. A user WITH a local password inside the window must still see the
+// banner — the gate must not over-suppress.
+//
+// Both cases place PasswordChangedAt 26 days into a 30-day max age with a
+// 7-day warn window (4 days remaining): passwordExpiryWarnDays returns 4 for
+// that timestamp, so before the HasLocalPassword gate the passwordless case
+// renders the banner and the test fails on the rendered marker. The stub
+// dashboard template renders "PASSWORD-EXPIRY-WARN=<n>" exactly when the
+// handler passes a non-zero PasswordExpiryWarn (mirroring the real
+// web/templates/dashboard.html {{if .PasswordExpiryWarn}} guard).
+func TestDashboard_PasswordExpiryWarn(t *testing.T) {
+	t.Parallel()
+
+	const (
+		maxAgeDays     = 30
+		expiryWarnDays = 7
+		marker         = "PASSWORD-EXPIRY-WARN"
+	)
+	// Inside the warn window: age 26d, remaining 4d <= 7d warn window.
+	insideWindow := time.Now().Add(-26 * 24 * time.Hour)
+
+	tests := []struct {
+		name             string
+		hasLocalPassword bool
+		wantWarn         bool
+	}{
+		{
+			// The bug: a passwordless SSO account inside the warn window
+			// is shown "your password expires soon" for a password it
+			// does not have. The banner must be suppressed.
+			name:             "passwordless SSO account inside warn window sees no banner",
+			hasLocalPassword: false,
+			wantWarn:         false,
+		},
+		{
+			// Guard against over-suppression: a local-password user in
+			// the same window keeps the banner.
+			name:             "local password holder inside warn window sees banner",
+			hasLocalPassword: true,
+			wantWarn:         true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHandler(t)
+			h.Cfg.Password.MaxAgeDays = maxAgeDays
+			h.Cfg.Password.ExpiryWarnDays = expiryWarnDays
+
+			user := &models.User{
+				ID:                1,
+				Username:          "sso-user",
+				Role:              "user",
+				PasswordChangedAt: insideWindow,
+				HasLocalPassword:  tt.hasLocalPassword,
+			}
+
+			w := httptest.NewRecorder()
+			r := withUserContext(httptest.NewRequest(http.MethodGet, "/dashboard", nil), user)
+			h.Dashboard(w, r)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			if got := strings.Contains(w.Body.String(), marker); got != tt.wantWarn {
+				t.Errorf("password-expiry banner rendered = %v, want %v (body: %s)", got, tt.wantWarn, w.Body.String())
+			}
+		})
 	}
 }

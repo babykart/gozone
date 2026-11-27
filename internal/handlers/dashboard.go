@@ -18,8 +18,11 @@ func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) {
 
 	// Password-expiry warning: days remaining when the password is inside the
 	// configured warning window (0 otherwise — disabled or not yet imminent).
+	// Accounts without a local password (SSO-provisioned, placeholder hash)
+	// have no password age to warn about; the flag is hydrated by the auth
+	// middleware's loadUser.
 	passwordWarnDays := 0
-	if user != nil {
+	if user != nil && user.HasLocalPassword {
 		passwordWarnDays = passwordExpiryWarnDays(h.Cfg.Password.MaxAgeDays, h.Cfg.Password.ExpiryWarnDays, user.PasswordChangedAt)
 	}
 
