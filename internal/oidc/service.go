@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -61,8 +63,12 @@ type ProviderInstance struct {
 	// not advertise one. Used by the Logout handler to redirect the browser back
 	// to the IdP so its SSO cookie is also cleared.
 	EndSessionURL string
-	oauth2        *oauth2.Config
-	verifier      *oidc.IDTokenVerifier
+	// configIndex is the provider's position in the configuration list. The
+	// background discovery-retry loop uses it to publish a recovered provider
+	// at its configuration position instead of appending it in recovery order.
+	configIndex int
+	oauth2      *oauth2.Config
+	verifier    *oidc.IDTokenVerifier
 }
 
 // cloneOAuth2Config returns a copy of the provider's oauth2.Config with
@@ -80,12 +86,16 @@ func (inst *ProviderInstance) cloneOAuth2Config(callbackURL string) oauth2.Confi
 // stateless, PKCE-backed authorization flow. The zero value is a disabled
 // service (Enabled() == false, every provider lookup misses).
 type Service struct {
+	// mu guards providers, order and keySets: the background discovery-retry
+	// loop publishes recovered providers concurrently with request-time
+	// readers (Enabled/Provider/Providers) and with Close.
+	mu        sync.Mutex
 	providers map[string]*ProviderInstance
 	// order preserves the configuration order of the discovered providers;
 	// Providers() iterates it so the login page renders the sign-in buttons
 	// in a stable, operator-defined sequence. Go map iteration is
 	// deliberately randomized, so the map alone cannot honour that contract.
-	// Kept in sync with providers by addProvider.
+	// Kept in sync with providers by addProvider/insertRecoveredProvider.
 	order    []*ProviderInstance
 	stateKey []byte
 	keySets  []*cachedKeySet // started background refresh goroutines; Close stops them
@@ -93,6 +103,11 @@ type Service struct {
 	// (oidc_consumed_states). A nil db is only possible on a disabled service
 	// or a hand-built test Service; HandleCallback fails closed in that case.
 	db *database.DB
+	// retryCancel stops the background provider-discovery retry loop (nil
+	// when no provider was pending at startup). retryWG tracks the loop
+	// goroutine so Close can join it before stopping the key sets.
+	retryCancel context.CancelFunc
+	retryWG     sync.WaitGroup
 }
 
 // ErrDisabled is returned by NewService/Service methods when OIDC is not
@@ -106,10 +121,34 @@ var ErrUnknownProvider = errors.New("oidc: unknown provider")
 // addProvider records a discovered provider in both lookup structures: the
 // name-keyed map used by Provider(), and the configuration-order slice iterated
 // by Providers(). Callers must never populate svc.providers directly or the two
-// structures drift apart.
+// structures drift apart. Startup discovery iterates the configuration in
+// order, so a plain append here IS the configuration position; the retry loop
+// publishes through insertRecoveredProvider instead.
+//
+// The caller must hold s.mu once the service is shared. Startup construction
+// and single-threaded test fixtures run before publication and need no lock.
 func (s *Service) addProvider(inst *ProviderInstance) {
 	s.providers[inst.Name] = inst
 	s.order = append(s.order, inst)
+}
+
+// insertRecoveredProvider records a provider the background retry loop
+// discovered after startup: the name-keyed map entry plus a position-aware
+// insert into the order slice. The position is the count of published
+// providers with a LOWER configuration index, so a late-recovered provider
+// slots into its configured place rather than appending in recovery order.
+// Configuration indexes are unique per provider (one pending entry per
+// configuration slot), so the strict comparison is unambiguous. The caller
+// must hold s.mu.
+func (s *Service) insertRecoveredProvider(inst *ProviderInstance) {
+	s.providers[inst.Name] = inst
+	pos := 0
+	for _, p := range s.order {
+		if p.configIndex < inst.configIndex {
+			pos++
+		}
+	}
+	s.order = slices.Insert(s.order, pos, inst)
 }
 
 // discoveryTimeout bounds each provider's discovery: an IdP that
@@ -117,14 +156,43 @@ func (s *Service) addProvider(inst *ProviderInstance) {
 // for every provider queued after it — past a hard deadline.
 const discoveryTimeout = 15 * time.Second
 
+// providerRetryInterval is the production cadence of the background
+// discovery-retry loop that re-attempts providers skipped at startup. Tests
+// inject a shorter interval via newServiceWithRetryInterval.
+const providerRetryInterval = time.Minute
+
+// retryableProvider is a value copy of a provider configuration whose startup
+// discovery failed, together with its configuration index. The retry loop owns
+// its pending slice; copying (with the Scopes slice cloned) isolates the loop
+// from later mutations of the caller's configuration.
+type retryableProvider struct {
+	pc          config.OIDCProviderConfig
+	configIndex int
+}
+
+// copyProviderConfig returns a value copy of pc with its Scopes slice cloned.
+func copyProviderConfig(pc *config.OIDCProviderConfig) config.OIDCProviderConfig {
+	cp := *pc
+	cp.Scopes = slices.Clone(pc.Scopes)
+	return cp
+}
+
 // NewService discovers and wires every provider declared in the configuration.
 //
-// Discovery is best-effort per provider: if an IdP is unreachable at startup,
-// that provider is skipped (logged at warn level) rather than aborting server
-// boot — the remaining providers and local login still work. Operators are
-// expected to fix the unreachable IdP; the provider can be made available by
-// restarting once it is back. Each attempt is bounded by discoveryTimeout.
+// Discovery is best-effort per provider: a provider whose IdP is unreachable
+// at startup is skipped (logged at warn level) rather than aborting server
+// boot — the remaining providers and local login still work. A skipped
+// provider is not skipped forever: a background loop re-attempts its discovery
+// on providerRetryInterval until the IdP answers, then publishes it in
+// configuration order — no restart needed. Each attempt is bounded by
+// discoveryTimeout, and Close cancels the loop and any in-flight attempt.
 func NewService(ctx context.Context, cfg *config.Config, stateKey []byte, db *database.DB) (*Service, error) {
+	return newServiceWithRetryInterval(ctx, cfg, stateKey, db, providerRetryInterval)
+}
+
+// newServiceWithRetryInterval is NewService with an explicit retry cadence, so
+// tests can drive the background loop on a millisecond scale.
+func newServiceWithRetryInterval(ctx context.Context, cfg *config.Config, stateKey []byte, db *database.DB, retryInterval time.Duration) (*Service, error) {
 	svc := &Service{stateKey: stateKey, db: db}
 	if cfg == nil || !cfg.OIDC.Enabled || len(cfg.OIDC.Providers) == 0 {
 		return svc, nil
@@ -137,6 +205,7 @@ func NewService(ctx context.Context, cfg *config.Config, stateKey []byte, db *da
 	}
 	jwksTTL := time.Duration(cfg.OIDC.JWKSCacheTTLMinutes) * time.Minute
 	svc.providers = make(map[string]*ProviderInstance)
+	var pending []retryableProvider
 	for i := range cfg.OIDC.Providers {
 		pc := &cfg.OIDC.Providers[i]
 		// Bound every attempt individually: a caller-supplied context (or
@@ -146,10 +215,12 @@ func NewService(ctx context.Context, cfg *config.Config, stateKey []byte, db *da
 		inst, keySet, err := discover(discCtx, pc, cfg.OIDC.Scopes, jwksTTL)
 		cancel()
 		if err != nil {
-			logger.Warn("oidc provider discovery failed; skipping",
+			logger.Warn("oidc provider discovery failed at startup; retrying in the background",
 				"provider", pc.Name, "issuer", pc.IssuerURL, "error", err)
+			pending = append(pending, retryableProvider{pc: copyProviderConfig(pc), configIndex: i})
 			continue
 		}
+		inst.configIndex = i
 		svc.addProvider(inst)
 		if keySet != nil {
 			svc.keySets = append(svc.keySets, keySet)
@@ -158,29 +229,102 @@ func NewService(ctx context.Context, cfg *config.Config, stateKey []byte, db *da
 			"provider", pc.Name, "issuer", pc.IssuerURL,
 			"jwks_ttl_minutes", cfg.OIDC.JWKSCacheTTLMinutes)
 	}
+	if len(pending) > 0 {
+		retryCtx, cancel := context.WithCancel(context.Background())
+		svc.retryCancel = cancel
+		svc.retryWG.Add(1)
+		go svc.retryLoop(retryCtx, pending, retryInterval, jwksTTL, slices.Clone(cfg.OIDC.Scopes))
+	}
 	return svc, nil
 }
 
-// Close stops every provider's JWKS background refresh goroutine. It is safe to
-// call on a disabled/zero service (no-op) and to call multiple times.
+// retryLoop re-attempts discovery for every provider skipped at startup, once
+// per interval, until each one answers or the retry context is cancelled by
+// Close. It owns the pending slice and prunes providers as they are published;
+// it exits when nothing is pending or the context is cancelled.
+func (s *Service) retryLoop(retryCtx context.Context, pending []retryableProvider, interval, jwksTTL time.Duration, globalScopes []string) {
+	defer s.retryWG.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		next := make([]retryableProvider, 0, len(pending))
+		for _, p := range pending {
+			// The attempt context derives from retryCtx (bounded by
+			// discoveryTimeout): Close must be able to abort an in-flight
+			// discovery against a black-holing IdP instead of waiting out
+			// the full timeout. Discovery NEVER holds mu, so a slow IdP
+			// cannot block request-time readers or Close either.
+			discCtx, cancel := context.WithTimeout(retryCtx, discoveryTimeout)
+			inst, keySet, err := discover(discCtx, &p.pc, globalScopes, jwksTTL)
+			cancel()
+			if err != nil {
+				logger.Warn("oidc provider discovery retry failed",
+					"provider", p.pc.Name, "issuer", p.pc.IssuerURL, "error", err)
+				next = append(next, p)
+				continue
+			}
+			inst.configIndex = p.configIndex
+			s.mu.Lock()
+			s.insertRecoveredProvider(inst)
+			if keySet != nil {
+				s.keySets = append(s.keySets, keySet)
+			}
+			s.mu.Unlock()
+			logger.Info("oidc provider recovered by background discovery retry",
+				"provider", p.pc.Name, "issuer", p.pc.IssuerURL)
+		}
+		pending = next
+		if len(pending) == 0 {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-retryCtx.Done():
+			return
+		}
+	}
+}
+
+// Close stops the background provider-discovery retry loop (when one is
+// running) and every provider's JWKS background refresh goroutine. It is safe
+// to call on a disabled/zero service (no-op) and to call multiple times.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	for _, k := range s.keySets {
+	// Stop the retry loop first and join it WITHOUT holding mu: a recovery in
+	// flight needs mu to publish, and the loop must be gone before the keySet
+	// snapshot below so a late-published keySet cannot leak past Close.
+	if s.retryCancel != nil {
+		s.retryCancel()
+	}
+	s.retryWG.Wait()
+	s.mu.Lock()
+	keySets := s.keySets
+	s.keySets = nil
+	s.mu.Unlock()
+	for _, k := range keySets {
 		k.Close()
 	}
-	s.keySets = nil
 }
 
 // Enabled reports whether at least one provider was successfully discovered.
-func (s *Service) Enabled() bool { return s != nil && len(s.providers) > 0 }
+func (s *Service) Enabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.providers) > 0
+}
 
 // Provider returns the named provider instance.
 func (s *Service) Provider(name string) (*ProviderInstance, bool) {
 	if s == nil {
 		return nil, false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	p, ok := s.providers[name]
 	return p, ok
 }
@@ -199,9 +343,15 @@ func (s *Service) EndSessionURL(provider string) string {
 
 // Providers returns the configured providers in a stable order (configuration
 // order) so the login page can render consistent buttons. The returned slice
-// is a copy: callers cannot reorder the service's internal state.
+// is a copy built under the lock: callers cannot reorder the service's
+// internal state.
 func (s *Service) Providers() []*ProviderInstance {
-	if s == nil || len(s.order) == 0 {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.order) == 0 {
 		return nil
 	}
 	out := make([]*ProviderInstance, len(s.order))

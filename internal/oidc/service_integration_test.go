@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,11 +48,41 @@ type fakeIdP struct {
 	// non-boolean spellings some real IdPs produce ("true" as a string, 1 as
 	// a number).
 	emailVerifiedOverride interface{}
+	// discoveryDown, when true, makes the discovery endpoint answer 500,
+	// simulating an IdP that is down while keeping the httptest server (and
+	// its URL) alive — the provider-retry tests flip it back up mid-test.
+	discoveryDown bool
+	// discoveryBlock, when non-nil, makes the discovery handler wait on the
+	// channel (or the request context's cancellation) before answering: a
+	// black-holing IdP for the Close-during-blocked-discovery test.
+	// discoveryEntered, when non-nil, is signalled (non-blocking send) each
+	// time a discovery request enters the blocking handler.
+	discoveryBlock   chan struct{}
+	discoveryEntered chan struct{}
 }
 
 func (idp *fakeIdP) setAdvertisedAlgs(algs []string) {
 	idp.mu.Lock()
 	idp.advertisedAlgs = algs
+	idp.mu.Unlock()
+}
+
+// setDiscoveryDown toggles the discovery endpoint between answering the
+// document (false) and failing with 500 (true), simulating an IdP going down
+// or coming back without re-binding the server's port.
+func (idp *fakeIdP) setDiscoveryDown(b bool) {
+	idp.mu.Lock()
+	idp.discoveryDown = b
+	idp.mu.Unlock()
+}
+
+// setDiscoveryBlock installs (or clears, with nil) a black-hole mode for the
+// discovery endpoint: requests signal entered (non-blocking) and then wait on
+// block or on the request context's cancellation.
+func (idp *fakeIdP) setDiscoveryBlock(block, entered chan struct{}) {
+	idp.mu.Lock()
+	idp.discoveryBlock = block
+	idp.discoveryEntered = entered
 	idp.mu.Unlock()
 }
 
@@ -89,7 +120,7 @@ func newFakeIdP(t *testing.T, clientID string) *fakeIdP {
 func (idp *fakeIdP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/.well-known/openid-configuration":
-		idp.handleDiscovery(w)
+		idp.handleDiscovery(w, r)
 	case "/jwks":
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(idp.jwksBody)
@@ -100,8 +131,33 @@ func (idp *fakeIdP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (idp *fakeIdP) handleDiscovery(w http.ResponseWriter) {
+func (idp *fakeIdP) handleDiscovery(w http.ResponseWriter, r *http.Request) {
+	idp.mu.Lock()
+	down := idp.discoveryDown
+	block := idp.discoveryBlock
+	entered := idp.discoveryEntered
 	algs := idp.advertisedAlgs
+	idp.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		// Black-holing IdP: hang until the test releases the channel or the
+		// client (the discovery context) goes away.
+		select {
+		case <-block:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	if down {
+		http.Error(w, "idp down", http.StatusInternalServerError)
+		return
+	}
 	if algs == nil {
 		algs = []string{"RS256"}
 	}
@@ -337,10 +393,16 @@ func TestNewService_PresetDefaults(t *testing.T) {
 }
 
 // TestNewService_UnreachableProviderSkipped confirms a provider whose discovery
-// fails is skipped (logged) rather than aborting construction, and the resulting
-// service is disabled because no provider came up.
+// fails is skipped at boot (logged) rather than aborting construction, and the
+// resulting service is disabled because no provider came up. The skip is no
+// longer final: the background retry loop must keep re-attempting discovery on
+// its interval while the provider stays unregistered, and Close must cancel
+// and join that loop cleanly. The service is built through the retry-interval
+// seam with a short interval so the ticks happen inside the test.
 func TestNewService_UnreachableProviderSkipped(t *testing.T) {
+	var hits atomic.Int64
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		http.Error(w, "broken", http.StatusInternalServerError)
 	}))
 	t.Cleanup(bad.Close)
@@ -348,7 +410,7 @@ func TestNewService_UnreachableProviderSkipped(t *testing.T) {
 	cfg := &config.Config{OIDC: config.OIDCConfig{Enabled: true, JWKSCacheTTLMinutes: 0, Providers: []config.OIDCProviderConfig{
 		{Name: "dead", IssuerURL: bad.URL, ClientID: "c", ClientSecret: "s"},
 	}}}
-	svc := mustNewService(t, cfg)
+	svc := mustNewServiceWithRetry(t, cfg, 10*time.Millisecond)
 
 	if svc.Enabled() {
 		t.Error("service must be disabled when the only provider is unreachable")
@@ -356,6 +418,20 @@ func TestNewService_UnreachableProviderSkipped(t *testing.T) {
 	if _, ok := svc.Provider("dead"); ok {
 		t.Error("unreachable provider must not be registered")
 	}
+
+	// Cross several retry ticks: discovery must be re-attempted (the hit
+	// counter grows past the initial boot attempt) while the provider stays
+	// unregistered and the service stays disabled. Poll instead of sleeping a
+	// fixed span so the assertion is robust under load.
+	waitForDiscoveryHits(t, &hits, 3, 2*time.Second)
+	if svc.Enabled() {
+		t.Error("service must stay disabled while the IdP keeps failing")
+	}
+	if _, ok := svc.Provider("dead"); ok {
+		t.Error("provider must stay unregistered while the IdP keeps failing")
+	}
+	// Close (registered by the constructor helper) runs while the retry loop
+	// is still ticking — it must cancel and join the goroutine cleanly.
 }
 
 // TestHandleCallback_HappyPath is the end-to-end SSO flow against the fake IdP:
