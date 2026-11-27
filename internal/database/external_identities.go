@@ -144,11 +144,13 @@ func (db *DB) CreateExternalUser(ctx context.Context, username, email, firstName
 	// password_changed_at is set explicitly (UTC, per the project
 	// convention): the placeholder hash is not a real password, but the age
 	// anchor must still be the provisioning time — and the SQLite schema
-	// default is a constant epoch filler, not now.
+	// default is a constant epoch filler, not now. has_local_password is 0:
+	// the placeholder is not a local credential, so password-age policies
+	// (password.max_age_days) must not apply to this account — see APIKeyAuth.
 	now := time.Now().UTC()
 	userID, err := tx.ExecReturnID(ctx,
-		`INSERT INTO users (username, email, password_hash, first_name, last_name, role, enabled, password_changed_at)
-		 VALUES (?, ?, ?, ?, ?, ?, 1, ?)`,
+		`INSERT INTO users (username, email, password_hash, first_name, last_name, role, enabled, password_changed_at, has_local_password)
+		 VALUES (?, ?, ?, ?, ?, ?, 1, ?, 0)`,
 		username, email, placeholder, firstName, lastName, role, now,
 	)
 	if err != nil {

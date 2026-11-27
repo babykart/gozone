@@ -55,11 +55,18 @@ func TestCreateExternalUserPlaceholderPasswordNotLoginable(t *testing.T) {
 		t.Fatalf("CreateExternalUser: %v", err)
 	}
 	var hash string
-	if err := db.QueryRowContext(ctx, "SELECT password_hash FROM users WHERE id = ?", user.ID).Scan(&hash); err != nil {
+	var marker int
+	if err := db.QueryRowContext(ctx, "SELECT password_hash, has_local_password FROM users WHERE id = ?", user.ID).Scan(&hash, &marker); err != nil {
 		t.Fatalf("read hash: %v", err)
 	}
 	if len(hash) != 64 { // 32 bytes hex
 		t.Errorf("placeholder hash length = %d, want 64", len(hash))
+	}
+	// The placeholder is not a local password: the row must carry
+	// has_local_password = 0 so password-expiry policies (password.max_age_days)
+	// do not age out credentials that do not exist.
+	if marker != 0 {
+		t.Errorf("has_local_password = %d for an SSO-provisioned user, want 0 (the placeholder hash is not a local password)", marker)
 	}
 }
 

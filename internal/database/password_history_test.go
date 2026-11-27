@@ -175,8 +175,8 @@ func TestPasswordHistoryHashes(t *testing.T) {
 // verify-and-replace atomic without holding a transaction open across the
 // expensive comparisons. The helper writes exactly the columns the handlers
 // write today — password_hash, password_changed_at, must_change_password,
-// tokens_valid_after, credential_version — and nothing else (history rows
-// remain the caller's job via RecordPassword).
+// has_local_password, tokens_valid_after, credential_version — and nothing
+// else (history rows remain the caller's job via RecordPassword).
 func TestSetUserPasswordIfMatch(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
@@ -340,6 +340,39 @@ func TestSetUserPasswordIfMatch(t *testing.T) {
 		}
 		if err := tx.Commit(); err != nil {
 			t.Fatalf("commit: %v", err)
+		}
+	})
+
+	t.Run("successful swap sets has_local_password", func(t *testing.T) {
+		// An SSO-provisioned (passwordless, marker 0) account that sets a real
+		// password through the CAS must flip has_local_password to 1: a local
+		// credential now exists and becomes subject to password.max_age_days.
+		uid, oldHash := seedCASUser(t, "cas-localpw")
+		if _, err := db.ExecContext(ctx, "UPDATE users SET has_local_password = 0 WHERE id = ?", uid); err != nil {
+			t.Fatalf("clear has_local_password: %v", err)
+		}
+
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		ok, err := tx.SetUserPasswordIfMatch(ctx, uid, oldHash, mustHash(t, "newpw-localpw"), 1, time.Now().UTC().Truncate(time.Second))
+		if err != nil || !ok {
+			tx.Rollback() // #nosec G104 -- test cleanup on failure path
+			t.Fatalf("expected ok=true with nil error, got ok=%v err=%v", ok, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+
+		var marker int
+		if err := db.QueryRowContext(ctx,
+			"SELECT has_local_password FROM users WHERE id = ?", uid,
+		).Scan(&marker); err != nil {
+			t.Fatalf("read has_local_password: %v", err)
+		}
+		if marker != 1 {
+			t.Errorf("has_local_password = %d after a successful password set, want 1 (a real local password now exists)", marker)
 		}
 	})
 }

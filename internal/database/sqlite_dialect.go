@@ -501,5 +501,18 @@ func (s *sqliteDialect) Migrations() []string {
 			expires_at DATETIME NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_oidc_consumed_states_expires_at ON oidc_consumed_states(expires_at)`,
+		// Whether the account holds a real local password. SSO-provisioned
+		// accounts store a random 64-hex placeholder hash (not bcrypt) so local
+		// login is impossible; password.max_age_days must not age out the API
+		// keys of an account that has no local password to expire. App-set
+		// passwords are always bcrypt ("$2..." prefix), so the DEFAULT 1
+		// preserves behaviour for every existing real-password account, and
+		// the backfill flips only the legacy SSO-provisioned rows to 0 in the
+		// same migration (multi-statement entry, same convention as the
+		// password_changed_at backfill above). Any later real password set
+		// (self-service, admin, CLI) writes 1 again — see
+		// Tx.SetUserPasswordIfMatch and the CLI reset-password UPDATE.
+		`ALTER TABLE users ADD COLUMN has_local_password INTEGER NOT NULL DEFAULT 1;
+		UPDATE users SET has_local_password = 0 WHERE password_hash NOT LIKE '$2%'`,
 	}
 }

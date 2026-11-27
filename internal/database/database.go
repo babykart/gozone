@@ -683,17 +683,19 @@ func (db *DB) AdminUnlockUser(ctx context.Context, userID int64) error {
 //
 // The write touches exactly the columns the password-rotation flows set:
 // password_hash, password_changed_at (refreshed to CURRENT_TIMESTAMP),
-// must_change_password, tokens_valid_after and credential_version
-// (incremented — every password set invalidates outstanding sessions and API
-// keys). tva must already be UTC-truncated to the second by the caller: the
-// Auth middleware compares it against second-granularity JWT iat claims.
-// History rows remain the caller's job via RecordPassword.
+// must_change_password, has_local_password (set to 1 — a real local password
+// now exists, so password-age policy applies to the account again),
+// tokens_valid_after and credential_version (incremented — every password set
+// invalidates outstanding sessions and API keys). tva must already be
+// UTC-truncated to the second by the caller: the Auth middleware compares it
+// against second-granularity JWT iat claims. History rows remain the caller's
+// job via RecordPassword.
 //
 // A mismatch (including an unknown user id) is NOT an error: it returns
 // (false, nil) and the caller treats it as a lost race and rolls back.
 func (tx *Tx) SetUserPasswordIfMatch(ctx context.Context, userID int64, expectedHash, newHash string, mustChange int, tva time.Time) (bool, error) {
 	res, err := tx.ExecContext(ctx,
-		`UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, must_change_password = ?, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?`,
+		`UPDATE users SET password_hash = ?, password_changed_at = CURRENT_TIMESTAMP, must_change_password = ?, has_local_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?`,
 		newHash, mustChange, tva, userID, expectedHash,
 	)
 	if err != nil {

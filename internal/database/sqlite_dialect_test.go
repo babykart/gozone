@@ -383,6 +383,114 @@ func TestMigrate_SQLitePopulatedUsersUpgrade(t *testing.T) {
 	}
 }
 
+// TestMigrate_SQLiteHasLocalPasswordBackfill verifies the upgrade path that
+// introduces users.has_local_password: existing rows are backfilled by hash
+// shape — a bcrypt hash ("$2" prefix) keeps the DEFAULT 1 (a real local
+// password exists), while the non-bcrypt placeholder hash written by SSO
+// provisioning flips to 0. The seeded schema stops right before
+// that migration (located by matching the statement text, following the
+// populated-users upgrade test above), then migrate() replays the full
+// remaining sequence over the populated table.
+func TestMigrate_SQLiteHasLocalPasswordBackfill(t *testing.T) {
+	dialect := &sqliteDialect{}
+	dsn := filepath.Join(t.TempDir(), "gozone.db")
+	conn, err := sql.Open("sqlite3", dialect.DSN(dsn))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer conn.Close()
+	db := &DB{Conn: conn, dialect: dialect}
+
+	// Bootstrap the tracking table, mirroring migrate()'s own first step.
+	if _, err := conn.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		version VARCHAR(255) PRIMARY KEY,
+		applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	// Recreate a pre-marker database: apply every migration preceding the
+	// has_local_password one. The cutoff must exist — a renamed or dropped
+	// migration must fail loudly here, not silently pass on an empty diff.
+	applied := 0
+	foundCutoff := false
+	for _, m := range dialect.Migrations() {
+		if strings.Contains(m, "has_local_password") {
+			foundCutoff = true
+			break
+		}
+		if err := db.applyMigration(m, migrationVersion(m)); err != nil {
+			t.Fatalf("seed pre-marker migration %d: %v", applied, err)
+		}
+		applied++
+	}
+	if !foundCutoff {
+		t.Fatal("test baseline: no has_local_password migration found in the dialect list")
+	}
+	if applied == 0 {
+		t.Fatal("test baseline: no migration applied before has_local_password")
+	}
+
+	// One positive case (bcrypt, the only hash shape the app writes) and one
+	// negative case (the 64-hex placeholder SSO provisioning writes). The
+	// backfill keys on the "$2" prefix only.
+	seeds := []struct {
+		username string
+		hash     string
+		want     int
+	}{
+		{"bcrypta", "$2a$10$" + strings.Repeat("Zz9", 17) + "ab", 1},
+		{"ssoplaceholder", strings.Repeat("ab", 32), 0},
+	}
+	for _, s := range seeds {
+		if _, err := conn.Exec(
+			`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, ?, 'user', 1)`,
+			s.username, s.username+"@example.com", s.hash,
+		); err != nil {
+			t.Fatalf("seed user %s: %v", s.username, err)
+		}
+	}
+
+	// migrate() must add the column and backfill over the populated table.
+	if err := db.migrate(); err != nil {
+		t.Fatalf("migrate over populated users table: %v", err)
+	}
+
+	for _, s := range seeds {
+		var got int
+		if err := conn.QueryRow(
+			"SELECT has_local_password FROM users WHERE username = ?", s.username,
+		).Scan(&got); err != nil {
+			t.Fatalf("select marker for %s: %v", s.username, err)
+		}
+		if got != s.want {
+			t.Errorf("%s (hash prefix %.7s): has_local_password = %d, want %d", s.username, s.hash, got, s.want)
+		}
+	}
+
+	// Rows inserted after the migration default to 1: a fresh local user has a
+	// real password unless explicitly provisioned otherwise.
+	if _, err := conn.Exec(
+		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES ('later', 'later@example.com', 'x', 'user', 1)`,
+	); err != nil {
+		t.Fatalf("insert after migration: %v", err)
+	}
+	var dflt int
+	if err := conn.QueryRow(
+		"SELECT has_local_password FROM users WHERE username = 'later'",
+	).Scan(&dflt); err != nil {
+		t.Fatalf("select default marker: %v", err)
+	}
+	if dflt != 1 {
+		t.Errorf("omitted has_local_password = %d, want the DEFAULT 1", dflt)
+	}
+
+	// Steady state: a second run is a no-op.
+	if err := db.migrate(); err != nil {
+		t.Fatalf("second migrate should be a no-op: %v", err)
+	}
+}
+
 // TestSQLiteDialect_DSN_PreservesPathVerbatim pins the no-re-encoding
 // contract: the file path stays byte-identical to the caller's input. The
 // former url.Parse().String() rewrite percent-encoded spaces (and the driver

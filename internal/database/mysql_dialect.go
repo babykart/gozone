@@ -628,5 +628,15 @@ func (m *mysqlDialect) Migrations() []string {
 			expires_at DATETIME NOT NULL,
 			KEY idx_oidc_consumed_states_expires_at (expires_at)
 		) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+		// Whether the account holds a real local password: SSO-provisioned
+		// accounts store a random non-bcrypt placeholder hash and must be
+		// exempt from password ageing (password.max_age_days). DEFAULT 1
+		// preserves behaviour for every existing real-password account; the
+		// follow-up UPDATE backfills the legacy SSO-provisioned rows to 0
+		// (app-set passwords are always bcrypt "$2..."). Separate entries
+		// follow the password_changed_at/must_change_password precedent above;
+		// see sqlite_dialect.go for the full rationale.
+		`ALTER TABLE users ADD COLUMN has_local_password TINYINT NOT NULL DEFAULT 1`,
+		`UPDATE users SET has_local_password = 0 WHERE password_hash NOT LIKE '$2%'`,
 	}
 }
