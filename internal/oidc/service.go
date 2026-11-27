@@ -659,9 +659,7 @@ func (s *Service) consumeState(ctx context.Context, state string) (fresh bool, e
 		}
 		return false, fmt.Errorf("insert consumed state: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx,
-		`DELETE FROM oidc_consumed_states WHERE expires_at < ?`, now,
-	); err != nil {
+	if _, err := s.db.PurgeExpiredOIDCConsumedStates(ctx, now); err != nil {
 		logger.Warn("oidc consumed-state sweep failed", "error", err)
 	}
 	return true, nil

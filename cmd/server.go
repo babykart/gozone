@@ -162,6 +162,19 @@ func runServer(cfg *config.Config) error {
 	})
 	defer stopSSOTokensPurge()
 
+	// Periodically purge consumed SSO state rows (oidc_consumed_states) so the
+	// table does not grow without bound. The opportunistic sweep in the OIDC
+	// service only runs after a fresh consumption, so an idle IdP would leave
+	// expired rows behind. Runs once at startup, then hourly until shutdown,
+	// whatever `oidc.enabled` says: rows stored while SSO was active must keep
+	// being cleaned after it is disabled.
+	// Stop deferred right here — see the activity-purge note above.
+	stopOIDCStatesPurge := startPeriodicJob(context.Background(), "purge expired oidc consumed states", time.Hour, 30*time.Second, func(ctx context.Context) error {
+		_, err := db.PurgeExpiredOIDCConsumedStates(ctx, time.Now().UTC())
+		return err
+	})
+	defer stopOIDCStatesPurge()
+
 	// Seed admin user if no users exist
 	if err := database.SeedAdminUser(context.Background(), db, cfg); err != nil {
 		return fmt.Errorf("seed admin user: %w", err)

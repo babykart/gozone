@@ -73,6 +73,7 @@ Background goroutines (started by startPeriodicJob):
   • CleanupRevokedTokens  (every 1h)
   • PurgeActivityLogs     (every 24h, 90-day retention)
   • PurgeLoginAttempts    (every 1h, 24h retention)
+  • PurgeExpiredOIDCConsumedStates (every 1h)
 ```
 
 ## Package Overview
@@ -153,6 +154,7 @@ and never on a concrete cache implementation.
    - `CleanupRevokedTokens` every 1h (30s timeout)
    - `PurgeActivityLogs` every 24h (5min timeout) — skipped when `activity.retention_days = 0`
    - `PurgeLoginAttempts` every 1h (30s timeout) — skipped when `login_lock.attempts_retention_hours = 0`
+   - `PurgeExpiredOIDCConsumedStates` every 1h (30s timeout)
    - Each job receives a context derived from the parent; the returned `stop` function cancels it on shutdown
 8. **`parseTemplates()`** — load `web/templates/*.html` via `template.ParseFS` from embedded filesystem (`web/embed.go`)
 9. **`handlers.New(db, pdnsClient, cfg, tmpl)`** — wire handler with all dependencies

@@ -61,9 +61,80 @@ func TestOIDCConsumedStates_MigrationCreatesTable(t *testing.T) {
 	}
 }
 
+// TestPurgeExpiredOIDCConsumedStates pins the retention purge: rows whose
+// expires_at has passed are deleted, live rows survive, and the deleted-row
+// count is reported. A row expiring exactly at the cutoff is deleted too
+// (expires_at <= now), matching the shared purge contract of the other
+// cutoff-based purges.
+func TestPurgeExpiredOIDCConsumedStates(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	cutoff := time.Now().UTC()
+
+	// One expired row (consumed 20 minutes ago, the state TTL is 10 minutes),
+	// one boundary row expiring exactly at the cutoff, and one live row
+	// expiring 10 minutes from now.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO oidc_consumed_states (state_hash, consumed_at, expires_at) VALUES (?, ?, ?)`,
+		stateHashA, cutoff.Add(-20*time.Minute), cutoff.Add(-10*time.Minute),
+	); err != nil {
+		t.Fatalf("insert expired state: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO oidc_consumed_states (state_hash, consumed_at, expires_at) VALUES (?, ?, ?)`,
+		stateHashB, cutoff, cutoff,
+	); err != nil {
+		t.Fatalf("insert boundary state: %v", err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO oidc_consumed_states (state_hash, consumed_at, expires_at) VALUES (?, ?, ?)`,
+		stateHashC, cutoff, cutoff.Add(10*time.Minute),
+	); err != nil {
+		t.Fatalf("insert live state: %v", err)
+	}
+
+	n, err := db.PurgeExpiredOIDCConsumedStates(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("purge deleted %d rows, want 2", n)
+	}
+
+	var expiredCount int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oidc_consumed_states WHERE state_hash = ?`, stateHashA,
+	).Scan(&expiredCount); err != nil {
+		t.Fatalf("count expired row: %v", err)
+	}
+	if expiredCount != 0 {
+		t.Error("expired row must have been purged")
+	}
+
+	var boundaryCount int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oidc_consumed_states WHERE state_hash = ?`, stateHashB,
+	).Scan(&boundaryCount); err != nil {
+		t.Fatalf("count boundary row: %v", err)
+	}
+	if boundaryCount != 0 {
+		t.Error("row expiring exactly at the cutoff must have been purged (expires_at <= now)")
+	}
+
+	var liveCount int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oidc_consumed_states WHERE state_hash = ?`, stateHashC,
+	).Scan(&liveCount); err != nil {
+		t.Fatalf("count live row: %v", err)
+	}
+	if liveCount != 1 {
+		t.Error("live row expiring after the cutoff must survive the purge")
+	}
+}
+
 // TestOIDCConsumedStates_NotNullColumns pins the NOT NULL contract on
 // consumed_at and expires_at: the sweep and retention logic rely on both
-// being populated (expires_at drives DELETE WHERE expires_at < now).
+// being populated (expires_at drives DELETE WHERE expires_at <= now).
 func TestOIDCConsumedStates_NotNullColumns(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()

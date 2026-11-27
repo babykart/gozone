@@ -79,10 +79,11 @@ func TestHitRateLimit_ErrorPaths(t *testing.T) {
 }
 
 // TestPurgeCutoffFunctions_PropagateQueryErrors characterizes the error
-// contract shared by SessionPurgeExpired and PurgeExpiredSSOIDTokens: a
-// database fault on the DELETE must propagate as (0, non-nil error). The
-// happy paths and UTC cutoff normalization are covered by
-// purge_cutoff_test.go; this table only pins the failure branch.
+// contract shared by SessionPurgeExpired, PurgeExpiredSSOIDTokens and
+// PurgeExpiredOIDCConsumedStates: a database fault on the DELETE must
+// propagate as (0, non-nil error). The happy paths and UTC cutoff
+// normalization are covered by purge_cutoff_test.go; this table only pins
+// the failure branch.
 func TestPurgeCutoffFunctions_PropagateQueryErrors(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -93,6 +94,7 @@ func TestPurgeCutoffFunctions_PropagateQueryErrors(t *testing.T) {
 	}{
 		{"SessionPurgeExpired", (*DB).SessionPurgeExpired},
 		{"PurgeExpiredSSOIDTokens", (*DB).PurgeExpiredSSOIDTokens},
+		{"PurgeExpiredOIDCConsumedStates", (*DB).PurgeExpiredOIDCConsumedStates},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

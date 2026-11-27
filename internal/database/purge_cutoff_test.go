@@ -84,3 +84,57 @@ func TestPurgeExpiredSSOIDTokens_NormalizesCutoffToUTC(t *testing.T) {
 		t.Error("live hint expiring after the cutoff instant must survive a non-UTC cutoff")
 	}
 }
+
+// TestPurgeExpiredOIDCConsumedStates_NormalizesCutoffToUTC is the
+// oidc_consumed_states counterpart of
+// TestPurgeExpiredSSOIDTokens_NormalizesCutoffToUTC: the purge cutoff is an
+// instant and must be normalized to UTC before it is compared against the
+// stored (UTC) expires_at walls.
+func TestPurgeExpiredOIDCConsumedStates_NormalizesCutoffToUTC(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO oidc_consumed_states (state_hash, consumed_at, expires_at) VALUES (?, ?, ?)`,
+		stateHashA, base.Add(-2*time.Hour), base.Add(-time.Hour),
+	); err != nil {
+		t.Fatalf("insert expired state: %v", err)
+	}
+	// Live row expiring 30 minutes after the cutoff instant — inside the
+	// 2-hour offset window that discriminates a naive wall-clock comparison.
+	if _, err := db.ExecContext(ctx,
+		`INSERT INTO oidc_consumed_states (state_hash, consumed_at, expires_at) VALUES (?, ?, ?)`,
+		stateHashB, base.Add(-time.Hour), base.Add(30*time.Minute),
+	); err != nil {
+		t.Fatalf("insert live state: %v", err)
+	}
+
+	n, err := db.PurgeExpiredOIDCConsumedStates(ctx, base.In(purgeCutoffZone))
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("purge deleted %d rows, want 1", n)
+	}
+
+	var expiredCount int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oidc_consumed_states WHERE state_hash = ?`, stateHashA,
+	).Scan(&expiredCount); err != nil {
+		t.Fatalf("count expired row: %v", err)
+	}
+	if expiredCount != 0 {
+		t.Error("expired row must have been purged")
+	}
+
+	var liveCount int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM oidc_consumed_states WHERE state_hash = ?`, stateHashB,
+	).Scan(&liveCount); err != nil {
+		t.Fatalf("count live row: %v", err)
+	}
+	if liveCount != 1 {
+		t.Error("live row expiring after the cutoff instant must survive a non-UTC cutoff")
+	}
+}
