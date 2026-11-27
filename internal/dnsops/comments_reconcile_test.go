@@ -114,7 +114,7 @@ func TestReconcileCommentMetadata(t *testing.T) {
 				if err := ValidateRecordSet(&rrset, "example.com."); err != nil {
 					return err
 				}
-				return s.CreateRecord(context.Background(), nil, "example.com.", rrset, SourceAPI)
+				return s.CreateRecord(context.Background(), testAdmin(), "example.com.", rrset, SourceAPI)
 			},
 		},
 		{
@@ -124,7 +124,7 @@ func TestReconcileCommentMetadata(t *testing.T) {
 				if err := PrepareValidatedRecordSet(&rrset, "example.com."); err != nil {
 					return err
 				}
-				return s.UpdateRecord(context.Background(), nil, "example.com.", rrset, SourceAPI)
+				return s.UpdateRecord(context.Background(), testAdmin(), "example.com.", rrset, SourceAPI)
 			},
 		},
 	}

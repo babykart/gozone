@@ -114,7 +114,7 @@ func TestAPIGetZone(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIGetZone(w, r)
+	h.APIGetZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -148,7 +148,7 @@ func TestAPICreateZone(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
-	h.APICreateZone(w, r)
+	h.APICreateZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Errorf("expected 201, got %d", w.Code)
@@ -174,7 +174,7 @@ func TestAPICreateZone_NormalizesNameAndNameservers(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
-	h.APICreateZone(w, r)
+	h.APICreateZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -201,7 +201,7 @@ func TestAPICreateZone_InvalidJSON(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones", jsonBody(`not json`))
 	r.Header.Set("Content-Type", "application/json")
-	h.APICreateZone(w, r)
+	h.APICreateZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -226,7 +226,7 @@ func TestAPIDeleteZone(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
 	r = r.WithContext(ctx)
-	h.APIDeleteZone(w, r)
+	h.APIDeleteZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -272,6 +272,30 @@ func apiAuditRow(t *testing.T, h *Handler, action string) (userID sql.NullInt64,
 	return userID, details, oldValue, newValue
 }
 
+// withTestAdmin returns r with an authenticated DNS-admin user in its
+// context, mirroring what middleware.APIKeyAuth injects in production: the
+// REST API handlers pass middleware.GetUser(r) straight into the dnsops
+// service, which fails closed on a nil user, so tests invoking handlers
+// directly (no middleware) must inject the user themselves. An
+// already-authenticated request is returned unchanged. The admin is seeded
+// once per test database (looked up by name on subsequent calls) so audit
+// rows satisfy the activity_logs user_id foreign key and attribute to a real
+// user; an admin behaves identically to the pre-fail-closed nil caller on
+// every path these tests exercise.
+func withTestAdmin(t *testing.T, h *Handler, r *http.Request) *http.Request {
+	t.Helper()
+	if middleware.GetUser(r) != nil {
+		return r
+	}
+	var id int64
+	if err := h.DB.QueryRow(`SELECT id FROM users WHERE username = 'admin'`).Scan(&id); err != nil {
+		id = testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+	}
+	ctx := context.WithValue(r.Context(), middleware.UserContextKey,
+		&models.User{ID: id, Username: "admin", Role: "admin"})
+	return r.WithContext(ctx)
+}
+
 // TestAPICreateZone_LogsActivity pins the audit trail for API-driven zone
 // creation: an API key holder must not be able to create zones without a
 // trace, mirroring the web CreateZone handler.
@@ -294,7 +318,7 @@ func TestAPICreateZone_LogsActivity(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones", jsonBody(`{"name":"newzone.com","kind":"Native"}`))
 	r.Header.Set("Content-Type", "application/json")
 	r = r.WithContext(ctx)
-	h.APICreateZone(w, r)
+	h.APICreateZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -334,7 +358,7 @@ func TestAPICreateRecord_LogsActivity(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
 	r = r.WithContext(ctx)
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -378,7 +402,7 @@ func TestAPIUpdateRecord_LogsActivity(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
 	r = r.WithContext(ctx)
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -422,7 +446,7 @@ func TestAPIDeleteRecord_LogsActivity(t *testing.T) {
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
 	r = r.WithContext(ctx)
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -456,7 +480,7 @@ func TestAPIListRecords(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -489,7 +513,7 @@ func TestAPIListRecords_FilteredByName(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records?name=www.example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -528,7 +552,7 @@ func TestAPIListRecords_FilteredByNameAndType(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records?name=www.example.com&type=A", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -555,7 +579,7 @@ func TestAPIListRecords_TypeWithoutName_Returns400(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records?type=A", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -580,7 +604,7 @@ func TestAPIListRecords_Filtered_EmptyResult(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records?name=missing.example.com&type=A", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -618,7 +642,7 @@ func TestAPICreateRecord(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Errorf("expected 201, got %d", w.Code)
@@ -641,7 +665,7 @@ func TestAPICreateRecord_EmptyRecordsRejected(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d (%s)", w.Code, w.Body.String())
@@ -666,7 +690,7 @@ func TestAPIUpdateRecord_EmptyRecordsRejected(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d (%s)", w.Code, w.Body.String())
@@ -699,7 +723,7 @@ func TestAPICreateRecord_MergesWithExisting(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -738,7 +762,7 @@ func TestAPICreateRecord_DuplicateContentDeduped(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -770,7 +794,7 @@ func TestAPICreateRecord_MissingZoneIs404(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing zone, got %d", w.Code)
@@ -808,7 +832,7 @@ func TestAPICreateRecord_LowercaseTypeCanonicalized(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -838,7 +862,7 @@ func TestAPICreateRecord_LowercaseMXAndTXTWireFormat(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.SetPathValue("zone_id", "example.com.")
-		h.APICreateRecord(w, r)
+		h.APICreateRecord(w, withTestAdmin(t, h, r))
 		if w.Code != http.StatusCreated {
 			t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
 		}
@@ -884,7 +908,7 @@ func TestAPICreateRecord_TTLResolution(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.SetPathValue("zone_id", "example.com.")
-		h.APICreateRecord(w, req)
+		h.APICreateRecord(w, withTestAdmin(t, h, req))
 		return w, sent
 	}
 
@@ -926,7 +950,7 @@ func TestAPICreateRecord_TTLDefaultsOnNewRRSet(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -957,7 +981,7 @@ func TestAPIUpdateRecord_TTLResolution(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.SetPathValue("zone_id", "example.com.")
-		h.APIUpdateRecord(w, req)
+		h.APIUpdateRecord(w, withTestAdmin(t, h, req))
 		return w, sent
 	}
 
@@ -1018,7 +1042,7 @@ func TestAPICreateRecord_QuotedFieldTypes(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(c.body))
 			r.Header.Set("Content-Type", "application/json")
 			r.SetPathValue("zone_id", "example.com.")
-			h.APICreateRecord(w, r)
+			h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 			if w.Code != http.StatusCreated {
 				t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1054,7 +1078,7 @@ func TestAPIUpdateRecord(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -1205,7 +1229,7 @@ func TestAPICreateRecord_MXEmbedsPriority(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1229,7 +1253,7 @@ func TestAPICreateRecord_PriorityZero(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1252,7 +1276,7 @@ func TestAPICreateRecord_PriorityOutOfRange(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for out-of-range priority, got %d (%s)", w.Code, w.Body.String())
@@ -1277,7 +1301,7 @@ func TestAPICreateRecord_CNAMEEnsuresTrailingDot(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1302,7 +1326,7 @@ func TestAPICreateRecord_CNAMEPreservesExistingDot(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1324,7 +1348,7 @@ func TestAPICreateRecord_AFSDBEnsuresTrailingDot(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1346,7 +1370,7 @@ func TestAPICreateRecord_NAPTREnsuresTrailingDot(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1368,7 +1392,7 @@ func TestAPICreateRecord_DNAMEEnsuresTrailingDot(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1391,7 +1415,7 @@ func TestAPICreateRecord_SOANormalizesMnameRname(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1414,7 +1438,7 @@ func TestAPICreateRecord_RPNormalizesBothFields(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1437,7 +1461,7 @@ func TestAPICreateRecord_NSECNormalizesNextDomain(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1460,7 +1484,7 @@ func TestAPICreateRecord_MINFONormalizesBothFields(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1482,7 +1506,7 @@ func TestAPICreateRecord_NormalizesName(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -1502,7 +1526,7 @@ func TestAPIUpdateRecord_SRVEmbedsPriority(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -1527,7 +1551,7 @@ func TestAPIListRecords_FilteredByName_PreservesFQDN(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com./records?name=www.example.com.&type=A", nil)
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -1555,7 +1579,7 @@ func TestAPIListRecords_FilteredByRelativeName(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com./records?name=www&type=A", nil)
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -1580,7 +1604,7 @@ func TestAPIListRecords_FilteredByApex(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com./records?name=%40", nil)
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -1605,7 +1629,7 @@ func TestAPIListRecords_FilteredByName_CaseInsensitive(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com./records?name=WWW.Example.COM", nil)
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -1630,7 +1654,7 @@ func TestAPIListRecords_NoName_NoNormalization(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
@@ -1661,7 +1685,7 @@ func TestAPIDeleteRecord(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -1682,7 +1706,7 @@ func TestAPIDeleteRecord_NormalizesName(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
@@ -1709,7 +1733,7 @@ func TestAPIDeleteRecord_RejectsEmptyName(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for empty name, got %d", w.Code)
@@ -1725,7 +1749,7 @@ func TestAPIDeleteRecord_InvalidJSON(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com/records", jsonBody(`bad`))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -1857,7 +1881,7 @@ func TestAPIGetZone_NotFound(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/nonexistent", nil)
 	r.SetPathValue("zone_id", "nonexistent")
-	h.APIGetZone(w, r)
+	h.APIGetZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", w.Code)
@@ -1952,7 +1976,7 @@ func TestAPIGetZone_PDNSError(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIGetZone(w, r)
+	h.APIGetZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -1980,7 +2004,7 @@ func TestAPIGetZone_PDNSUnauthorizedIs502(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIGetZone(w, r)
+	h.APIGetZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadGateway {
 		t.Errorf("expected 502 for PowerDNS auth failure, got %d", w.Code)
@@ -2001,7 +2025,7 @@ func TestAPICreateZone_PDNSError(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
-	h.APICreateZone(w, r)
+	h.APICreateZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2016,7 +2040,7 @@ func TestAPIDeleteZone_PDNSError(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteZone(w, r)
+	h.APIDeleteZone(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2031,7 +2055,7 @@ func TestAPIListRecords_PDNSError(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2049,7 +2073,7 @@ func TestAPIListRecords_NotFound(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/nonexistent/records", nil)
 	r.SetPathValue("zone_id", "nonexistent")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", w.Code)
@@ -2072,7 +2096,7 @@ func TestAPIListRecords_NullResponse(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones/example.com/records", nil)
 	r.SetPathValue("zone_id", "example.com")
-	h.APIListRecords(w, r)
+	h.APIListRecords(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -2094,7 +2118,7 @@ func TestAPICreateRecord_PDNSError(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2110,7 +2134,7 @@ func TestAPICreateRecord_InvalidJSON(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com/records", jsonBody(`bad`))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -2127,7 +2151,7 @@ func TestAPIUpdateRecord_PDNSError(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2143,7 +2167,7 @@ func TestAPIUpdateRecord_InvalidJSON(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com/records", jsonBody(`bad`))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -2160,7 +2184,7 @@ func TestAPIDeleteRecord_PDNSError(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com/records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -2189,7 +2213,7 @@ func TestAPIUpdateRecord_CommentsContentRoundTrip(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2260,7 +2284,7 @@ func TestAPIUpdateRecord_CommentMetadataServerOwned(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2304,7 +2328,7 @@ func TestAPICreateRecord_CommentMetadataServerOwned(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -2348,7 +2372,7 @@ func TestAPIUpdateRecord_CommentsAbsentInBody(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2387,7 +2411,7 @@ func TestAPIUpdateRecord_ClearCommentsTrue(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2423,7 +2447,7 @@ func TestAPIUpdateRecord_ClearCommentsTrue_OverridesItems(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2458,7 +2482,7 @@ func TestAPIUpdateRecord_ClearCommentsFalse(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2490,7 +2514,7 @@ func TestAPIUpdateRecord_ClearCommentsAbsentRejectsEmptyComments(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
@@ -2666,7 +2690,7 @@ func TestAPICreateRecord_SRVPriorityConflict(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d (%s)", w.Code, w.Body.String())
@@ -2704,7 +2728,7 @@ func TestAPIUpdateRecord_SRVPriorityConflict(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d (%s)", w.Code, w.Body.String())
@@ -2738,7 +2762,7 @@ func TestAPICreateRecord_SRVPriorityConsistent(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -2783,7 +2807,7 @@ func TestAPICreateRecord_PatchStage404IsRecordNotFound(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d (%s)", w.Code, w.Body.String())
@@ -2810,7 +2834,7 @@ func TestAPIUpdateRecord_PatchStage404IsRecordNotFound(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPut, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIUpdateRecord(w, r)
+	h.APIUpdateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d (%s)", w.Code, w.Body.String())
@@ -2837,7 +2861,7 @@ func TestAPIDeleteRecord_PatchStage404IsRecordNotFound(t *testing.T) {
 	r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.SetPathValue("zone_id", "example.com.")
-	h.APIDeleteRecord(w, r)
+	h.APIDeleteRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d (%s)", w.Code, w.Body.String())
@@ -2865,7 +2889,7 @@ func TestAPICreateRecord_LUA(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (%s)", w.Code, w.Body.String())
@@ -2896,7 +2920,7 @@ func TestAPICreateRecord_LUAInvalid(t *testing.T) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/zones/example.com./records", jsonBody(body))
 	r.SetPathValue("zone_id", "example.com.")
-	h.APICreateRecord(w, r)
+	h.APICreateRecord(w, withTestAdmin(t, h, r))
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for mixed quoted/bare LUA script, got %d (%s)", w.Code, w.Body.String())

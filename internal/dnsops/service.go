@@ -48,8 +48,10 @@ func (s Source) Label() string {
 }
 
 // Service exposes the DNS business operations. All methods take the acting
-// user explicitly (nil designates an in-process caller — see authorizeZone)
-// and a Source for the audit label.
+// user explicitly and a Source for the audit label. The user must be
+// non-nil: every transport authenticates before calling, so a nil user
+// fails closed (ErrForbidden / filtered views) as a wiring bug, matching
+// FilterZonesForUser and CanAccessZone.
 type Service struct {
 	DB   *database.DB
 	PDNS pdns.ZoneService
@@ -77,8 +79,10 @@ func (s *Service) Locks() *ZoneLocks {
 }
 
 // userIDOf returns the acting user's id for the activity log, or 0 for a
-// nil (in-process) caller — mirroring the historical API behaviour where an
-// unauthenticated handler invocation wrote user_id 0.
+// nil user. The nil case is purely defensive: after a successful
+// authorization the user is always non-nil (nil fails closed at the gates),
+// so 0 is unreachable on a supported call path and is not a caller
+// convention.
 func userIDOf(user *models.User) int64 {
 	if user != nil {
 		return user.ID
@@ -93,12 +97,11 @@ func userIDOf(user *models.User) int64 {
 // The REST routes additionally sit behind middleware.RequireDNSAdmin; this
 // check is the defence-in-depth that a future MCP caller cannot skip.
 //
-// A nil user designates an in-process caller that bypassed the transport
-// middlewares (tests): it preserves the historical handler behaviour (no
-// in-handler admin check) rather than inventing a new failure mode. Every
-// real transport authenticates before the handler runs.
+// A nil user fails closed with ErrForbidden: every transport authenticates
+// before the service runs, so a nil reaching this gate is a wiring bug, not
+// an in-process caller (matching CanAccessZone/FilterZonesForUser).
 func requireAdmin(user *models.User) error {
-	if user == nil || user.CanManageDNS() {
+	if user != nil && user.CanManageDNS() {
 		return nil
 	}
 	return ErrForbidden
@@ -113,14 +116,16 @@ func requireAdmin(user *models.User) error {
 // methods (defence-in-depth for REST/MCP) and the web handlers that bypass
 // the service — so the invariant holds regardless of transport.
 //
-// A nil user designates an in-process caller (tests), matching the
-// requireAdmin/authorizeZone semantics: it passes the gate. Any other
-// record type passes for every user.
+// A nil user fails closed with ErrForbidden on LUA writes, matching
+// requireAdmin/authorizeZone: every transport authenticates before calling,
+// so a nil reaching this gate is a wiring bug. Any other record type passes
+// for every caller — the restriction is LUA-specific (a nil caller writing a
+// non-LUA type is refused upstream by the zone-authorization gate).
 func RequireLuaRecordWriter(user *models.User, rrsetType string) error {
 	if strings.ToUpper(rrsetType) != "LUA" {
 		return nil
 	}
-	if user == nil || user.CanManageDNS() {
+	if user != nil && user.CanManageDNS() {
 		return nil
 	}
 	return ErrForbidden
@@ -129,15 +134,16 @@ func RequireLuaRecordWriter(user *models.User, rrsetType string) error {
 // authorizeZone enforces zone-scoped authorization for a service call on
 // zoneID. DNS admins (admins and operators) pass; any other authenticated
 // user must hold a group grant on the zone (CanAccessZone — fail-closed).
-// A nil user designates an in-process caller (see requireAdmin); the REST
-// middleware stack and the MCP transport both authenticate and authorize
-// before handlers run.
+// A nil user fails closed: it flows into CanAccessZone's own nil rejection
+// and is refused with a plain ErrForbidden — every transport authenticates
+// and authorizes before handlers run, so a nil reaching the service is a
+// wiring bug, not an in-process caller.
 //
 // A failed lookup returns a StageError(StageZoneAccess) so callers can
 // distinguish a database fault (HTTP 500) from a genuine denial
 // (ErrForbidden → HTTP 403).
 func (s *Service) authorizeZone(ctx context.Context, user *models.User, zoneID string) error {
-	if user == nil || user.CanManageDNS() {
+	if user != nil && user.CanManageDNS() {
 		return nil
 	}
 	ok, err := CanAccessZone(ctx, s.DB, user, zoneID)

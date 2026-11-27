@@ -160,7 +160,10 @@ func TestResource_ExportBodyMatchesService(t *testing.T) {
 	refSrv, refClient := testutil.NewTestPDNSServer(t, fixture)
 	defer refSrv.Close()
 	reference := dnsops.New(testutil.NewTestDB(t), refClient)
-	want, _, err := reference.ExportZone(context.Background(), nil, "example.com.", "bind")
+	// The reference call uses an explicit admin: the dnsops service fails
+	// closed on a nil user (every transport authenticates first), and an
+	// admin passes the zone-authorization fast path without a DB lookup.
+	want, _, err := reference.ExportZone(context.Background(), &models.User{ID: 1, Username: "admin", Role: "admin"}, "example.com.", "bind")
 	if err != nil {
 		t.Fatalf("reference ExportZone: %v", err)
 	}

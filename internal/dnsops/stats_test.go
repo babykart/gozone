@@ -59,11 +59,12 @@ func hasStat(stats []models.StatisticItem, name string) bool {
 }
 
 // TestStats_StripsRingAndMapForNonAdmin pins the info-leak fix: ring and map
-// statistic items are only returned to DNS admins (admin/operator) or an
-// in-process (nil) caller; plain users get the scalar statistics only. The
-// keep-cases are service-level pass-through of whatever the ZoneService
-// supplies — through the real client, rings are already excluded upstream
-// by ?includerings=false.
+// statistic items are only returned to DNS admins (admin/operator); plain
+// users get the scalar statistics only, and a nil caller gets the same
+// filtered view (fail-closed — a nil reaching the service is a wiring bug,
+// not an in-process caller). The keep-cases are service-level pass-through of
+// whatever the ZoneService supplies — through the real client, rings are
+// already excluded upstream by ?includerings=false.
 func TestStats_StripsRingAndMapForNonAdmin(t *testing.T) {
 	s := newStatsTestService(t)
 	ctx := context.Background()
@@ -78,7 +79,7 @@ func TestStats_StripsRingAndMapForNonAdmin(t *testing.T) {
 		{"user strips ring/map", &models.User{ID: userID, Role: "user"}, false},
 		{"admin keeps everything", &models.User{ID: 9001, Role: "admin"}, true},
 		{"operator keeps everything", &models.User{ID: 9002, Role: "operator"}, true},
-		{"nil in-process caller keeps everything", nil, true},
+		{"nil caller gets the filtered view", nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,7 +97,7 @@ func TestStats_StripsRingAndMapForNonAdmin(t *testing.T) {
 				return
 			}
 			if hasStat(stats, "queries") || hasStat(stats, "remotes") {
-				t.Errorf("ring/map items leaked to a plain user; got %v", statNames(stats))
+				t.Errorf("ring/map items leaked to a non-admin caller (%v); got %v", tc.user, statNames(stats))
 			}
 		})
 	}

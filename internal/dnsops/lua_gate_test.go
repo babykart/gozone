@@ -17,8 +17,9 @@ import (
 // models.User.CanManageDNS) may write LUA records; plain users with a zone
 // grant must be refused. The gate lives in the service layer so every
 // transport (REST, web, MCP) enforces the one invariant, with the same
-// nil-user semantics as requireAdmin/authorizeZone: a nil user is an
-// in-process caller (tests) and passes.
+// nil-user semantics as requireAdmin/authorizeZone: a nil caller is refused
+// (fail-closed) — every transport authenticates before calling, so a nil
+// reaching the service is a wiring bug, not an in-process caller.
 
 func TestRequireLuaRecordWriter(t *testing.T) {
 	admin := &models.User{ID: 1, Username: "admin", Role: "admin"}
@@ -30,13 +31,16 @@ func TestRequireLuaRecordWriter(t *testing.T) {
 		rrsetType string
 		wantErr   error
 	}{
-		{"nil user control (in-process caller)", nil, "LUA", nil},
+		{"nil caller denied LUA (fail-closed)", nil, "LUA", ErrForbidden},
 		{"admin writes LUA", admin, "LUA", nil},
 		{"operator writes LUA", op, "LUA", nil},
 		{"plain user denied LUA", plain, "LUA", ErrForbidden},
 		{"plain user denied lowercase lua", plain, "lua", ErrForbidden},
 		{"plain user denied mixed-case Lua", plain, "Lua", ErrForbidden},
 		{"plain user writes A (control)", plain, "A", nil},
+		// The restriction is LUA-specific: a nil caller writing a non-LUA
+		// type passes the LUA gate (the zone-authz gate refuses nil
+		// separately, upstream of this helper).
 		{"nil user writes A (control)", nil, "A", nil},
 	}
 	for _, tc := range cases {
@@ -62,8 +66,9 @@ func luaGateTestRRSet() models.RRSet {
 
 // TestLuaGateServiceMethods pins the LUA write gate on every service write
 // method: a plain user holding a zone grant (authorizeZone passes) must be
-// refused with ErrForbidden before any PowerDNS write, while DNS admins,
-// in-process (nil) callers and non-LUA writes pass through to PowerDNS.
+// refused with ErrForbidden before any PowerDNS write, while DNS admins and
+// non-LUA writes pass through to PowerDNS. A nil caller is refused like any
+// unauthenticated caller (fail-closed).
 func TestLuaGateServiceMethods(t *testing.T) {
 	patchCalls := 0
 	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -145,9 +150,9 @@ func TestLuaGateServiceMethods(t *testing.T) {
 		}
 	})
 
-	t.Run("CreateRecord allows nil-user LUA", func(t *testing.T) {
-		if err := s.CreateRecord(ctx, nil, "example.com.", luaGateTestRRSet(), SourceAPI); err != nil {
-			t.Errorf("nil-user CreateRecord(LUA) = %v, want nil (in-process caller passes)", err)
+	t.Run("CreateRecord denies nil-user LUA", func(t *testing.T) {
+		if err := s.CreateRecord(ctx, nil, "example.com.", luaGateTestRRSet(), SourceAPI); !errors.Is(err, ErrForbidden) {
+			t.Errorf("nil-user CreateRecord(LUA) = %v, want ErrForbidden (fail-closed: a nil caller is a wiring bug, not an in-process caller)", err)
 		}
 	})
 }

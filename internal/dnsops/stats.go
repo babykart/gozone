@@ -49,11 +49,13 @@ func (s *Service) Stats(ctx context.Context, user *models.User) ([]models.Statis
 
 // filterStatsForUser strips RingStatisticItem and MapStatisticItem entries for
 // users who cannot manage DNS. Those items expose the most-queried names and
-// client resolver IPs and are reserved for DNS admins. The filter always
-// builds a new slice — the input can be the shared cached backing array from
-// the PDNS cache, which must never be written into.
+// client resolver IPs and are reserved for DNS admins. A nil user receives
+// the non-admin filtered view (fail-closed: a nil reaching the service is a
+// wiring bug, not an in-process caller). The filter always builds a new
+// slice — the input can be the shared cached backing array from the PDNS
+// cache, which must never be written into.
 func filterStatsForUser(stats []models.StatisticItem, user *models.User) []models.StatisticItem {
-	if user == nil || user.CanManageDNS() {
+	if user != nil && user.CanManageDNS() {
 		return stats
 	}
 	filtered := make([]models.StatisticItem, 0, len(stats))

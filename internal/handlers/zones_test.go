@@ -570,7 +570,7 @@ func TestDeleteZone_PurgesGroupGrants(t *testing.T) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodDelete, "/api/v1/zones/api.example.com", nil)
 		r.SetPathValue("zone_id", "api.example.com")
-		h.APIDeleteZone(w, r)
+		h.APIDeleteZone(w, withTestAdmin(t, h, r))
 
 		if w.Code != http.StatusOK {
 			t.Fatalf("expected 200, got %d", w.Code)

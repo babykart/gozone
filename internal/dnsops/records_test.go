@@ -60,7 +60,7 @@ func TestCreateRecord_MergesCaseVariantName(t *testing.T) {
 	if err := ValidateRecordSet(&rrset, "example.com."); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	if err := s.CreateRecord(ctx, nil, "example.com.", rrset, SourceAPI); err != nil {
+	if err := s.CreateRecord(ctx, testAdmin(), "example.com.", rrset, SourceAPI); err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 

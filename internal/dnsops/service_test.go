@@ -36,6 +36,17 @@ func seedGroupGrant(t *testing.T, db *database.DB, userID int64, zoneID string) 
 	}
 }
 
+// testAdmin returns an explicit DNS-admin caller for service-method tests.
+// The service layer fails closed on a nil user (every transport authenticates
+// before calling, so a nil reaching the service is a wiring bug, not an
+// "in-process caller"), so tests exercise the business paths with a concrete
+// admin. Unseeded: use it only on paths that do not assert audit rows — the
+// activity_logs user_id foreign key needs a seeded user, so audit-asserting
+// tests seed their admin via testutil.SeedTestUser instead.
+func testAdmin() *models.User {
+	return &models.User{ID: 1, Username: "admin", Role: "admin"}
+}
+
 func TestSourceLabel(t *testing.T) {
 	cases := map[Source]string{
 		SourceAPI:  "API",
@@ -177,6 +188,33 @@ func TestCreateZone_AdminGateAndAudit(t *testing.T) {
 	if _, err := s.CreateZone(ctx, &models.User{ID: userID2, Username: "plain", Role: "user"},
 		models.ZoneCreateRequest{Name: "other.example.", Kind: "Native"}, SourceMCP); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("non-admin CreateZone: got %v, want ErrForbidden", err)
+	}
+}
+
+// TestCreateZone_NilUserDeniedBeforeSideEffects pins the fail-closed contract
+// on the public surface: a nil user reaching the service is a wiring bug
+// (every transport authenticates first), so the admin gate refuses it with
+// ErrForbidden BEFORE any PowerDNS write and BEFORE any audit row — the
+// refusal is indistinguishable in side effects from a plain-user denial.
+func TestCreateZone_NilUserDeniedBeforeSideEffects(t *testing.T) {
+	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no PDNS call expected for a nil-user create, got %s %s", r.Method, r.URL.Path)
+	})
+	defer srv.Close()
+	db := testutil.NewTestDB(t)
+	s := New(db, client)
+	ctx := context.Background()
+
+	_, err := s.CreateZone(ctx, nil, models.ZoneCreateRequest{Name: "nilzone.example.", Kind: "Native"}, SourceAPI)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("nil-user CreateZone: got %v, want ErrForbidden", err)
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM activity_logs`).Scan(&n); err != nil {
+		t.Fatalf("count audit rows: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("nil-user refusal must not be audited, got %d rows", n)
 	}
 }
 
@@ -352,7 +390,7 @@ func TestCreateRecord_ZoneFetchErrorStages(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	s := New(db, client)
 
-	admin := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	admin := testAdmin()
 	err := s.CreateRecord(context.Background(), admin, "missing.example.", models.RRSet{
 		Name: "www.missing.example.", Type: "A", TTL: 300,
 		Records: []models.RecordInfo{{Content: "192.0.2.1"}},
@@ -380,7 +418,7 @@ func TestStats_StageErrors(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	s := New(db, client)
 
-	_, _, err := s.Stats(context.Background(), &models.User{ID: 1, Role: "admin"})
+	_, _, err := s.Stats(context.Background(), testAdmin())
 	var se *StageError
 	if !errors.As(err, &se) || se.Stage != StageZoneList {
 		t.Fatalf("zone-list failure: got %v, want StageError(StageZoneList)", err)
@@ -507,7 +545,7 @@ func TestRecordWrites_SerializedPerZone(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	s := New(db, client)
 	ctx := context.Background()
-	admin := &models.User{ID: 1, Role: "admin"}
+	admin := testAdmin()
 
 	var wg sync.WaitGroup
 	wg.Add(3)

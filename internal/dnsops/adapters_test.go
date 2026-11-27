@@ -333,24 +333,6 @@ func TestStats_ZoneListFailureBeatsStatisticsFailure(t *testing.T) {
 	}
 }
 
-func TestZoneAdminGate_NilUserInProcess(t *testing.T) {
-	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
-	defer srv.Close()
-	db := testutil.NewTestDB(t)
-	s := New(db, client)
-	ctx := context.Background()
-
-	// A nil user designates an in-process caller (tests, background jobs)
-	// and preserves the historical handler behaviour: no transport-level
-	// gate is invented inside the service. Authenticated transports always
-	// supply a user.
-	if err := s.DeleteZone(ctx, nil, "inprocess.example.", SourceAPI); err != nil {
-		t.Fatalf("nil-user DeleteZone: %v", err)
-	}
-}
-
 func TestNormalizeRecordName(t *testing.T) {
 	cases := []struct{ name, zone, want string }{
 		{"@", "example.com.", "example.com."},
@@ -427,26 +409,32 @@ func TestPurgeZoneGroupGrants_Canonicalizes(t *testing.T) {
 	}
 }
 
-func TestCreateRecord_NilUserInProcess(t *testing.T) {
+func TestCreateRecord_AdminUserAudit(t *testing.T) {
 	var sent []models.RRSet
 	srv, client := testutil.NewTestPDNSServer(t, captureRRSets(t, &sent, nil))
 	defer srv.Close()
 	db := testutil.NewTestDB(t)
 	s := New(db, client)
+	ctx := context.Background()
+
+	adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+	admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
 
 	rrset := models.RRSet{Name: "www.example.", Type: "A", TTL: 300, Records: []models.RecordInfo{{Content: "192.0.2.1"}}}
-	if err := s.CreateRecord(context.Background(), nil, "example.", rrset, SourceAPI); err != nil {
-		t.Fatalf("nil-user CreateRecord: %v", err)
+	if err := s.CreateRecord(ctx, admin, "example.", rrset, SourceAPI); err != nil {
+		t.Fatalf("admin CreateRecord: %v", err)
 	}
 	if len(sent) != 1 || len(sent[0].Records) != 1 {
 		t.Fatalf("unexpected patch: %+v", sent)
 	}
-	// The audit row carries user_id 0 (in-process caller).
+	// The audit row carries the acting admin's id.
 	var userID int64
-	db.QueryRowContext(context.Background(),
-		`SELECT user_id FROM activity_logs WHERE action='create_record'`).Scan(&userID)
-	if userID != 0 {
-		t.Fatalf("audit user_id = %d, want 0", userID)
+	if err := db.QueryRowContext(ctx,
+		`SELECT user_id FROM activity_logs WHERE action='create_record'`).Scan(&userID); err != nil {
+		t.Fatalf("audit row: %v", err)
+	}
+	if userID != adminID {
+		t.Fatalf("audit user_id = %d, want %d (the acting admin)", userID, adminID)
 	}
 }
 

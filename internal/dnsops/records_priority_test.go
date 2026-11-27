@@ -153,7 +153,7 @@ func TestCreateRecord_PriorityConflict(t *testing.T) {
 	if err := ValidateRecordSet(&rrset, "example.com."); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	err := s.CreateRecord(ctx, nil, "example.com.", rrset, SourceAPI)
+	err := s.CreateRecord(ctx, testAdmin(), "example.com.", rrset, SourceAPI)
 	var pce *PriorityConflictError
 	if !errors.As(err, &pce) {
 		t.Fatalf("CreateRecord: %v, want *PriorityConflictError", err)

@@ -76,19 +76,23 @@ func TestPrepareRecordContent_LUA(t *testing.T) {
 	}
 }
 
-// TestCreateZone_NilUserAndPDNSErrors covers the in-process caller path and
-// the PowerDNS failure path (audit must NOT be written when the create
-// fails).
-func TestCreateZone_NilUserAndPDNSErrors(t *testing.T) {
+// TestCreateZone_AdminAndPDNSErrors covers the admin caller path and the
+// PowerDNS failure path (audit must NOT be written when the create fails).
+// The explicit admin passes the service gate so the PowerDNS failure path is
+// exercised — a nil caller would be refused with ErrForbidden before any
+// PowerDNS call (fail-closed).
+func TestCreateZone_AdminAndPDNSErrors(t *testing.T) {
 	db := testutil.NewTestDB(t)
 	ctx := context.Background()
+	adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+	admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
 
 	// PDNS failure: nil handler = 500 on every request.
 	srv, client := testutil.NewTestPDNSServer(t, nil)
 	defer srv.Close()
 	s := New(db, client)
 
-	if _, err := s.CreateZone(ctx, nil, models.ZoneCreateRequest{Name: "fail.example.", Kind: "Native"}, SourceAPI); err == nil {
+	if _, err := s.CreateZone(ctx, admin, models.ZoneCreateRequest{Name: "fail.example.", Kind: "Native"}, SourceAPI); err == nil {
 		t.Fatal("PDNS failure must surface")
 	}
 	var n int
@@ -97,14 +101,14 @@ func TestCreateZone_NilUserAndPDNSErrors(t *testing.T) {
 		t.Fatalf("failed create must not write an audit row, got %d", n)
 	}
 
-	// Success path with a nil (in-process) user: audit user_id 0.
+	// Success path: the audit row carries the acting admin's id.
 	srv2, client2 := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(models.Zone{ID: "ok.example.", Name: "ok.example.", Kind: "Native"})
 	})
 	defer srv2.Close()
 	s2 := New(db, client2)
-	zone, err := s2.CreateZone(ctx, nil, models.ZoneCreateRequest{Name: "OK.Example.Com", Kind: "Native"}, SourceAPI)
+	zone, err := s2.CreateZone(ctx, admin, models.ZoneCreateRequest{Name: "OK.Example.Com", Kind: "Native"}, SourceAPI)
 	if err != nil {
 		t.Fatalf("CreateZone: %v", err)
 	}
@@ -113,9 +117,11 @@ func TestCreateZone_NilUserAndPDNSErrors(t *testing.T) {
 		t.Fatalf("unexpected zone: %+v", zone)
 	}
 	var userID int64
-	db.QueryRowContext(ctx, `SELECT user_id FROM activity_logs WHERE action='create_zone'`).Scan(&userID)
-	if userID != 0 {
-		t.Fatalf("nil-user audit user_id = %d, want 0", userID)
+	if err := db.QueryRowContext(ctx, `SELECT user_id FROM activity_logs WHERE action='create_zone'`).Scan(&userID); err != nil {
+		t.Fatalf("audit row: %v", err)
+	}
+	if userID != adminID {
+		t.Fatalf("audit user_id = %d, want %d (the acting admin)", userID, adminID)
 	}
 }
 

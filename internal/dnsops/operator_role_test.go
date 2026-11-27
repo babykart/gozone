@@ -24,7 +24,7 @@ func TestOperatorRequireAdmin(t *testing.T) {
 	}{
 		{"operator is DNS-admin", &models.User{ID: 2, Username: "op", Role: "operator"}, nil},
 		{"admin control", &models.User{ID: 1, Username: "admin", Role: "admin"}, nil},
-		{"nil user control (in-process caller)", nil, nil},
+		{"nil caller denied (fail-closed)", nil, ErrForbidden},
 		{"plain user still denied", &models.User{ID: 3, Username: "plain", Role: "user"}, ErrForbidden},
 	}
 	for _, tc := range cases {
@@ -61,6 +61,15 @@ func TestOperatorAuthorizeZone(t *testing.T) {
 	plain := &models.User{ID: plainID, Username: "plainzone", Role: "user"}
 	if err := s.authorizeZone(ctx, plain, "ungranted.example."); !errors.Is(err, ErrForbidden) {
 		t.Errorf("plain user without grant: authorizeZone() = %v, want ErrForbidden", err)
+	}
+
+	// Guard rail: a nil caller is refused with a plain ErrForbidden (not a
+	// StageError) — CanAccessZone already rejects nil, and a nil reaching the
+	// service is a wiring bug, not an in-process caller. Direct equality, not
+	// errors.Is: a wrapped StageError{Err: ErrForbidden} must NOT satisfy
+	// this assertion.
+	if err := s.authorizeZone(ctx, nil, "ungranted.example."); err != ErrForbidden {
+		t.Errorf("nil caller: authorizeZone() = %v, want plain ErrForbidden", err)
 	}
 }
 

@@ -307,7 +307,7 @@ func TestCreateRecord_InheritsZeroTTL(t *testing.T) {
 	if err := ValidateRecordSet(&rrset, "example.com."); err != nil {
 		t.Fatalf("validate: %v", err)
 	}
-	if err := s.CreateRecord(context.Background(), nil, "example.com.", rrset, SourceAPI); err != nil {
+	if err := s.CreateRecord(context.Background(), testAdmin(), "example.com.", rrset, SourceAPI); err != nil {
 		t.Fatalf("CreateRecord: %v", err)
 	}
 	if len(sent) != 1 {
@@ -424,7 +424,9 @@ func TestEditRecord_FetchFailureStage(t *testing.T) {
 			Records: []models.RecordInfo{{Content: "192.0.2.9"}}},
 		OriginalContent: "192.0.2.1", OriginalPriority: 0,
 	}
-	_, _, err := s.EditRecord(context.Background(), nil, "example.com.", in, SourceWeb)
+	// An explicit admin passes the service gate so the fetch stage is reached
+	// (a nil caller would be refused before any PowerDNS call).
+	_, _, err := s.EditRecord(context.Background(), testAdmin(), "example.com.", in, SourceWeb)
 	var se *StageError
 	if !errors.As(err, &se) || se.Stage != StageFetch {
 		t.Fatalf("err = %v, want StageError(StageFetch)", err)

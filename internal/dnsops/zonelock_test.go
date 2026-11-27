@@ -123,7 +123,7 @@ func TestServiceLockFailureUsesLockStage(t *testing.T) {
 	s := New(nil, nil)
 	s.locks.shared = &fakeZoneLockBackend{err: lockErr}
 
-	err := s.CreateRecord(context.Background(), nil, "example.com.",
+	err := s.CreateRecord(context.Background(), testAdmin(), "example.com.",
 		models.RRSet{Name: "www.example.com.", Type: "A", TTL: 3600}, SourceAPI)
 	var se *StageError
 	if !errors.As(err, &se) || se.Stage != StageLock {
