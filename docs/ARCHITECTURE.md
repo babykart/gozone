@@ -238,7 +238,8 @@ Browser ──POST /login──► chi Router
                           │     ├── UserLockStatus? reject if locked (no bcrypt)
                           │     ├── bcrypt compare
                           │     ├── wrong → IncrementFailedLoginsInTx
-                          │     │           → if count >= max_failed_attempts:
+                          │     │           → if count >= max_failed_attempts
+                          │     │             AND no lock in progress:
                           │     │               → UPDATE users SET locked_until = now+lockout
                           │     ├── correct → Generate JWT, set cookie
                           │     │               → ResetFailedLogins
@@ -308,8 +309,9 @@ LoginHandler
   │   │   ├── INSERT login_attempts (success=0, user_id=user.ID)
   │   │   ├── IncrementFailedLoginsInTx:
   │   │   │   ├── UPDATE users SET failed_login_attempts = failed_login_attempts + 1
-  │   │   │   └── if count >= max_failed_attempts:
+  │   │   │   └── if count >= max_failed_attempts AND no lock in progress:
   │   │   │       └── UPDATE users SET locked_until = now+lockout_duration
+  │   │   │       (a lock already in progress is never extended — fixed window)
   │   │   └── redirect /login?error=invalid_credentials  ← SAME code as user-not-found
   │   │
   │   └── Correct password:
