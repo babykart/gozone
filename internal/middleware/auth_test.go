@@ -2354,12 +2354,13 @@ func TestAPIKeyAuth_PasswordExpiryDisabledPasses(t *testing.T) {
 }
 
 // TestAPIKeyAuth_PasswordlessOwnerSkipsExpiry locks the SSO-provisioned
-// account fix: a user with has_local_password = 0 (no local password — the
-// stored hash is the non-bcrypt provisioning placeholder) must NOT have API
-// keys refused by the password.max_age_days expiry check, because there is no
-// local password whose age could expire. The row is shaped exactly like an
-// SSO-provisioned one: password_changed_at anchored at provisioning time, 400
-// days ago here, far past the 1-day policy applied below. The marker-1
+// account fix: a user with has_local_password = 0 (no local password) must NOT
+// have API keys refused by the password.max_age_days expiry check, because
+// there is no local password whose age could expire. The marker is what the
+// middleware reads; the hash shape is not inspected here (new SSO rows store
+// bcrypt, legacy rows hex — both passwordless). The row is shaped exactly like
+// an SSO-provisioned one: password_changed_at anchored at provisioning time,
+// 400 days ago here, far past the 1-day policy applied below. The marker-1
 // counterpart (an aged LOCAL password is refused) stays locked by
 // TestAPIKeyAuth_PasswordExpiredRefused via the column DEFAULT 1.
 func TestAPIKeyAuth_PasswordlessOwnerSkipsExpiry(t *testing.T) {

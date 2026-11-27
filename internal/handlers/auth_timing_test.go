@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -383,5 +384,132 @@ func TestLogin_LegacyCostPaddingCount(t *testing.T) {
 				t.Errorf("compare calls = %d, want exactly %d (1 real compare + pads)", calls, tc.wantCalls)
 			}
 		})
+	}
+}
+
+// captureCompareTargets swaps the bcryptCompare seam for a wrapper that
+// records every compare target (hashedPassword) and passes through to the
+// real compare. The returned slice is read after the login attempt. SERIAL
+// tests only — the seam is package-level (same discipline as
+// TestLogin_LegacyCostPaddingCount).
+func captureCompareTargets(t *testing.T) *[][]byte {
+	t.Helper()
+	orig := bcryptCompare
+	t.Cleanup(func() { bcryptCompare = orig })
+	targets := &[][]byte{}
+	bcryptCompare = func(hashedPassword, password []byte) error {
+		*targets = append(*targets, append([]byte(nil), hashedPassword...))
+		return orig(hashedPassword, password)
+	}
+	return targets
+}
+
+// TestLogin_LegacyHexRowComparesAgainstDummy is the F1 regression: a legacy
+// SSO-provisioned row (the 64-hex non-bcrypt placeholder written before the
+// placeholder became a real bcrypt hash) must not be distinguishable by
+// compare time. A compare against the unparseable stored hash returns in
+// ~300ns versus ~200ms for a real wrong password, enumerating the account.
+// Login must therefore run its timing-parity compare against the package
+// dummyHash — NEVER against the stored hex hash — and fail exactly like a
+// wrong password (generic redirect, failed-attempt row, no session cookie).
+// Compare targets are pinned through the bcryptCompare seam; no wall-clock
+// assertion. SERIAL: swaps the package-level bcryptCompare seam.
+func TestLogin_LegacyHexRowComparesAgainstDummy(t *testing.T) {
+	h := newTimingTestHandler(t, 4)
+	legacyHash := strings.Repeat("ab", 32) // 64-hex, the pre-F1 placeholder shape
+	insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)`,
+		"legacysso", "legacysso@example.com", legacyHash, "user",
+	)
+	ensureDummyHash(h.Cfg.Auth.BcryptCost)
+	targets := captureCompareTargets(t)
+
+	w := loginSpyPost(t, h, "username=legacysso&password=wrong-password")
+	assertInvalidCredentialsRedirect(t, w)
+	if hasSessionCookie(w) {
+		t.Error("legacy hex row: no session cookie may be set on a failed login")
+	}
+	var attempts int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ? AND success = 0", "legacysso").Scan(&attempts); err != nil {
+		t.Fatalf("count login_attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("expected 1 failed login_attempts row, got %d", attempts)
+	}
+
+	if len(*targets) != 1 {
+		t.Fatalf("compare calls = %d, want exactly 1 (the timing-parity dummy compare)", len(*targets))
+	}
+	if !bytes.Equal((*targets)[0], dummyHash) {
+		t.Errorf("compare target must be the package dummyHash, not the stored legacy hash (a stored-hash compare returns in ~300ns and enumerates the account)")
+	}
+}
+
+// TestLogin_BcryptSSORowComparesAgainstStoredHash is the parity pin for the
+// F1 placeholder shape: a NEW SSO-provisioned row stores a valid bcrypt hash
+// of an unknown secret, so Login's compare runs against the STORED hash (not
+// the dummy) in the normal wrong-password band, and fails generically
+// (redirect, failed-attempt row, no session cookie). SERIAL: swaps the
+// bcryptCompare seam.
+func TestLogin_BcryptSSORowComparesAgainstStoredHash(t *testing.T) {
+	h := newTimingTestHandler(t, 4)
+	storedHash, err := bcrypt.GenerateFromPassword([]byte("unknown-secret-never-persisted"), 4)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)`,
+		"ssobcrypt", "ssobcrypt@example.com", string(storedHash), "user",
+	)
+	ensureDummyHash(h.Cfg.Auth.BcryptCost)
+	targets := captureCompareTargets(t)
+
+	w := loginSpyPost(t, h, "username=ssobcrypt&password=wrong-password")
+	assertInvalidCredentialsRedirect(t, w)
+	if hasSessionCookie(w) {
+		t.Error("bcrypt SSO row: no session cookie may be set on a failed login")
+	}
+	var attempts int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ? AND success = 0", "ssobcrypt").Scan(&attempts); err != nil {
+		t.Fatalf("count login_attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("expected 1 failed login_attempts row, got %d", attempts)
+	}
+
+	if len(*targets) != 1 {
+		t.Fatalf("compare calls = %d, want exactly 1 (stored cost == configured cost, no pads)", len(*targets))
+	}
+	if !bytes.Equal((*targets)[0], storedHash) {
+		t.Errorf("compare target must be the stored bcrypt hash (a real compare in the wrong-password band)")
+	}
+}
+
+// TestLogin_LegacyHexRowDummyPasswordCannotAuthenticate is the
+// unconditional-fail guard for the legacy shim: the dummy hash's plaintext is
+// the literal "constant-time-dummy", so a shim that merely substituted
+// dummyHash into the success-capable compare would let that password
+// authenticate every legacy SSO row. The shipped shim compares dummyHash in a
+// dedicated branch that ALWAYS fails — generic redirect, no session cookie —
+// even for the dummy plaintext; this test pins that guarantee against a
+// future simplification.
+func TestLogin_LegacyHexRowDummyPasswordCannotAuthenticate(t *testing.T) {
+	h := newTimingTestHandler(t, 4)
+	insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)`,
+		"legacydummy", "legacydummy@example.com", strings.Repeat("ab", 32), "user",
+	)
+
+	w := loginSpyPost(t, h, "username=legacydummy&password=constant-time-dummy")
+	assertInvalidCredentialsRedirect(t, w)
+	if hasSessionCookie(w) {
+		t.Error("the dummy hash's known plaintext must never authenticate a legacy SSO row")
+	}
+	var attempts int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ? AND success = 0", "legacydummy").Scan(&attempts); err != nil {
+		t.Fatalf("count login_attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Errorf("expected 1 failed login_attempts row, got %d", attempts)
 	}
 }

@@ -328,6 +328,22 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Legacy-data timing shim (not a hash-shape policy): rows provisioned
+	// before the SSO placeholder became a real bcrypt hash store a 64-hex
+	// NON-bcrypt placeholder. A compare against it returns in ~300ns —
+	// versus ~200ms for a real wrong password — enumerating the account by
+	// response time. Run the parity compare against the dummy hash instead
+	// and fail UNCONDITIONALLY, exactly like a wrong password: the dummy
+	// hash's plaintext is the literal "constant-time-dummy", so substituting
+	// it into the success-capable compare below would let that password
+	// authenticate every legacy row.
+	if !strings.HasPrefix(user.PasswordHash, "$2") {
+		bcryptCompare(dummyHash, []byte(password)) // #nosec G104 — intentional timing side-channel mitigation
+		h.recordFailedAttempt(ctx, username, user.ID, clientIP, maxAttempts, lockoutDuration)
+		http.Redirect(w, r, loginErrorRedirect(invalidCredentialsError), http.StatusSeeOther)
+		return
+	}
+
 	if err := bcryptCompare([]byte(user.PasswordHash), []byte(password)); err != nil {
 		for i := 0; i < legacyCostPads([]byte(user.PasswordHash), h.Cfg.Auth.BcryptCost); i++ {
 			bcryptCompare([]byte(user.PasswordHash), []byte(password)) // #nosec G104 — intentional timing side-channel mitigation

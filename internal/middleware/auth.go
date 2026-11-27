@@ -578,9 +578,10 @@ func apiKeyFromRequest(r *http.Request) string {
 // passwordMaxAgeDays — in both cases the account's password credential is
 // stale and every API key is refused until the password is rotated. The age
 // check applies only to owners holding a local password: SSO-provisioned
-// (passwordless) accounts store a non-bcrypt placeholder hash that cannot
-// expire, so their keys are exempt from password ageing while every other
-// validity control still applies unchanged. The two
+// (passwordless) accounts store a hash of an unpersisted random secret (a
+// valid bcrypt hash on new rows, a non-bcrypt placeholder on legacy rows) —
+// no known password exists to expire, so their keys are exempt from password
+// ageing while every other validity control still applies unchanged. The two
 // branches stay distinct internally because they identify different stale
 // states (a pending forced change vs. an aged password), but they deliberately
 // answer one stable public code so clients do not learn which internal
