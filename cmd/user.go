@@ -292,8 +292,10 @@ func resetUserPassword(cfg *config.Config, ident, password string, migrate bool)
 	// tx.SetUserPasswordIfMatch because it also bumps updated_at; the
 	// AND password_hash clause is the same compare-and-swap guard: a
 	// password changed since the phase-one read matches zero rows.
+	// has_local_password = 1 records that a real local password now exists
+	// (SSO-provisioned accounts start at 0), re-enabling password-age policy.
 	res, err := tx.ExecContext(ctx,
-		"UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?",
+		"UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP, password_changed_at = CURRENT_TIMESTAMP, must_change_password = 1, has_local_password = 1, tokens_valid_after = ?, credential_version = credential_version + 1 WHERE id = ? AND password_hash = ?",
 		string(hash), tva, userID, currentHash,
 	)
 	if err != nil {

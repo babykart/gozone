@@ -136,6 +136,41 @@ func TestResetPassword_Flag(t *testing.T) {
 	}
 }
 
+// TestResetPassword_MarksLocalPassword locks the CLI half of the
+// has_local_password contract: resetting the password of an SSO-provisioned
+// (passwordless, marker 0) account through `gozone user reset-password` must
+// flip the marker to 1 — a real bcrypt password now exists, so the account
+// becomes subject to password.max_age_days like any local account.
+func TestResetPassword_MarksLocalPassword(t *testing.T) {
+	cfgPath, _ := writeUnlockTestConfig(t)
+	db := openUnlockTestDB(t, cfgPath)
+
+	var adminID int64
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT id FROM users WHERE username='admin'").Scan(&adminID); err != nil {
+		t.Fatalf("find admin: %v", err)
+	}
+
+	// Simulate an SSO-provisioned account: no local password (marker 0).
+	if _, err := db.ExecContext(context.Background(),
+		"UPDATE users SET has_local_password = 0 WHERE id = ?", adminID); err != nil {
+		t.Fatalf("clear has_local_password: %v", err)
+	}
+
+	if err := executeResetPassword("--config", cfgPath, "--password", "newpass-secret", "admin"); err != nil {
+		t.Fatalf("reset-password: %v", err)
+	}
+
+	var marker int
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT has_local_password FROM users WHERE id = ?", adminID).Scan(&marker); err != nil {
+		t.Fatalf("read has_local_password: %v", err)
+	}
+	if marker != 1 {
+		t.Errorf("has_local_password = %d after CLI reset-password, want 1 (a real local password now exists)", marker)
+	}
+}
+
 func TestResetPassword_Stdin(t *testing.T) {
 	cfgPath, _ := writeUnlockTestConfig(t)
 	db := openUnlockTestDB(t, cfgPath)
