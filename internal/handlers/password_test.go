@@ -115,7 +115,7 @@ func TestChangePassword_Success(t *testing.T) {
 	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
 	h.DB.Exec("UPDATE users SET must_change_password = 1 WHERE id = ?", uid)
 
-	// M10: seed the failed-login counter just below the lockout threshold —
+	// Seed the failed-login counter just below the lockout threshold —
 	// the successful change below must reset it and leave no lockout behind,
 	// exactly like a successful login does.
 	h.Cfg.LoginLock.MaxFailedAttempts = 3
@@ -153,7 +153,7 @@ func TestChangePassword_Success(t *testing.T) {
 		t.Errorf("new hash should validate the new password: %v", err)
 	}
 
-	// M10: the successful change must reset the seeded failed-login counter
+	// The successful change must reset the seeded failed-login counter
 	// and leave no automatic lockout behind (ResetFailedLogins after commit).
 	var failedAttempts int
 	if err := h.DB.QueryRow("SELECT failed_login_attempts FROM users WHERE id = ?", uid).Scan(&failedAttempts); err != nil {
@@ -331,7 +331,7 @@ func TestChangePassword_WrongCurrentRejected(t *testing.T) {
 		t.Error("password hash should be unchanged after rejected change")
 	}
 
-	// M10: the wrong-current attempt must be journaled in login_attempts
+	// The wrong-current attempt must be journaled in login_attempts
 	// (success=false, keyed to this user) exactly like a failed login.
 	var attempts int
 	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ?", "target").Scan(&attempts); err != nil {
@@ -359,7 +359,7 @@ func TestChangePassword_WrongCurrentRejected(t *testing.T) {
 // self-service flow: with password.history_size > 0, a new password found in
 // the user's history is refused with the reuse error and the stored hash is
 // left untouched (the old password still verifies). It is a regression guard
-// for the bcrypt-out-of-transaction restructure (advisory M5): the reuse
+// for the bcrypt-out-of-transaction restructure: the reuse
 // decision must survive the move of the comparisons ahead of the short
 // compare-and-swap write transaction.
 func TestChangePassword_ReuseRejected(t *testing.T) {
@@ -638,10 +638,10 @@ func TestUpdateUser_SetsMustChangePassword(t *testing.T) {
 	}
 }
 
-// TestChangePassword_RevokesOtherSessions is the M1 regression for the
-// self-service flow: changing the password bumps tokens_valid_after (so every
-// other session is rejected by the Auth middleware) AND re-issues the current
-// session token so the user stays logged in on this device.
+// TestChangePassword_RevokesOtherSessions is the session-revocation regression
+// for the self-service flow: changing the password bumps tokens_valid_after (so
+// every other session is rejected by the Auth middleware) AND re-issues the
+// current session token so the user stays logged in on this device.
 func TestChangePassword_RevokesOtherSessions(t *testing.T) {
 	t.Parallel()
 	h := strictPolicyHandler(t)
@@ -757,9 +757,9 @@ func TestChangePassword_ReissuedCookiePassesAuthCutoff(t *testing.T) {
 	}
 }
 
-// TestUpdateUser_PasswordResetRevokesSessions is the M1 regression for the
-// admin reset path: setting a new password bumps tokens_valid_after so the
-// target must re-authenticate on every device.
+// TestUpdateUser_PasswordResetRevokesSessions is the session-revocation
+// regression for the admin reset path: setting a new password bumps
+// tokens_valid_after so the target must re-authenticate on every device.
 func TestUpdateUser_PasswordResetRevokesSessions(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
@@ -787,9 +787,9 @@ func TestUpdateUser_PasswordResetRevokesSessions(t *testing.T) {
 	}
 }
 
-// TestUpdateUser_DisableRevokesSessions is the M1 regression for the account
-// disable path: disabling a user bumps tokens_valid_after so active sessions
-// are cut immediately.
+// TestUpdateUser_DisableRevokesSessions is the session-revocation regression
+// for the account disable path: disabling a user bumps tokens_valid_after so
+// active sessions are cut immediately.
 func TestUpdateUser_DisableRevokesSessions(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
@@ -1110,15 +1110,15 @@ func countLoginAttempts(t *testing.T, h *Handler, username string) int {
 	return n
 }
 
-// TestChangePassword_FailedAttemptsLockAccount is the M10 flow regression:
-// wrong-current-password submissions on the self-service change form feed
+// TestChangePassword_FailedAttemptsLockAccount is the lockout flow regression
+// for the self-service change form: wrong-current-password submissions feed
 // the same automatic lockout as failed logins. After max_failed_attempts
-// wrong submissions the account locks; while locked even the CORRECT
-// current password is denied with a response byte-identical to an ordinary
+// wrong submissions the account locks; while locked even the CORRECT current
+// password is denied with a response byte-identical to an ordinary
 // wrong-current response (the pre-check fires before the password is
 // verified, so a correct guess must not rotate the hash); a failure on an
-// already-locked account re-arms the lockout window (sliding, M-SEC5
-// parity); once the lock expires the correct current password succeeds.
+// already-locked account leaves the window unchanged (fixed window); once
+// the lock expires the correct current password succeeds.
 func TestChangePassword_FailedAttemptsLockAccount(t *testing.T) {
 	t.Parallel()
 	h := strictPolicyHandler(t)
@@ -1171,21 +1171,22 @@ func TestChangePassword_FailedAttemptsLockAccount(t *testing.T) {
 		t.Error("password hash must be unchanged when the change is denied by the lockout pre-check")
 	}
 
-	// Sliding extension (M-SEC5 parity): a failure on an already-locked
-	// account re-arms the window from now. Seed a short remaining lock so
-	// the re-arm is observable at second granularity (dialect-safe), then
-	// submit one more wrong current password.
-	if _, err := h.DB.Exec("UPDATE users SET locked_until = ? WHERE id = ?", time.Now().UTC().Add(time.Minute), uid); err != nil {
+	// Fixed window: a failure on an already-locked account must leave the
+	// window unchanged — locked_until keeps its original expiry instead of
+	// being re-armed to the full lockout duration. Seed a short remaining
+	// lock so an extension would be observable (dialect-safe at second
+	// granularity), then submit one more wrong current password.
+	shortUntil := time.Now().UTC().Add(time.Minute)
+	if _, err := h.DB.Exec("UPDATE users SET locked_until = ? WHERE id = ?", shortUntil, uid); err != nil {
 		t.Fatalf("seed short lock: %v", err)
 	}
 	submitChangePassword(h, user, "wrong", "Newpass2!")
 	_, newUntil, err := h.DB.UserLockStatus(context.Background(), uid)
 	if err != nil {
-		t.Fatalf("UserLockStatus after extension: %v", err)
+		t.Fatalf("UserLockStatus after locked failure: %v", err)
 	}
-	lockoutDuration := time.Duration(h.Cfg.LoginLock.LockoutDurationMinutes) * time.Minute
-	if expectedMin := time.Now().Add(lockoutDuration - 2*time.Minute); !newUntil.After(expectedMin) {
-		t.Errorf("lockout not extended while locked: locked_until=%v, expected at least %v", newUntil, expectedMin)
+	if diff := newUntil.Sub(shortUntil); diff < -2*time.Second || diff > 2*time.Second {
+		t.Errorf("locked_until moved while a lock was in progress: seeded %v, got %v", shortUntil, newUntil)
 	}
 
 	// Once the lock expires, the correct current password succeeds again.

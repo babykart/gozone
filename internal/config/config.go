@@ -112,7 +112,9 @@ type LoginLockConfig struct {
 	// `gozone user unlock <id|username>`.
 	MaxFailedAttempts int `yaml:"max_failed_attempts"`
 	// LockoutDurationMinutes is how long the account stays locked after the
-	// threshold is reached. Subsequent failed attempts reset the window.
+	// threshold is reached. The window is fixed: further failures while
+	// locked are counted but do not extend the active window; after expiry,
+	// the next threshold-crossing failure starts a fresh window.
 	LockoutDurationMinutes int `yaml:"lockout_duration_minutes"`
 	// UsernameRateLimitPerMinute bounds login attempts per minute per
 	// attempted username AND source-IP pair. Compounded with the per-IP limit

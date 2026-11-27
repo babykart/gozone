@@ -547,20 +547,42 @@ func (db *DB) PurgeLoginAttempts(ctx context.Context, retentionHours int) (int64
 // concurrent failures could each observe a stale count and disagree on whether
 // the lockout threshold was reached.
 //
-// Returns the new failed_login_attempts count and whether a lockout was
-// applied (count reached threshold). A caller that needs to override the
+// The lock is applied only when no lock is currently in progress: a lock
+// already in progress (locked_until in the future) keeps its original expiry
+// while the counter keeps incrementing. The window is fixed — repeated
+// failures cannot pin an account in a permanent lockout, and a locked user
+// mistyping their own password does not prolong their own lockout. Once the
+// window expires, the next threshold-crossing failure starts a fresh full
+// lock; the counter persists across windows, so there is no free guessing
+// between them.
+//
+// Returns the new failed_login_attempts count and whether the account is
+// under lockout after this failure (count reached threshold) — the lock may
+// have been applied by an earlier call. A caller that needs to override the
 // lockout decision (e.g. the last-admin exemption in the login handler) does
 // so in the same transaction after this call returns locked=true.
 func (tx *Tx) IncrementFailedLoginsInTx(ctx context.Context, userID int64, threshold int, lockFor time.Duration) (count int, locked bool, err error) {
-	lockedUntil := time.Now().UTC().Add(lockFor)
-	// Atomic increment + conditional lock: the CASE references the pre-update
-	// failed_login_attempts, so "failed_login_attempts + 1" is the new count.
+	now := time.Now().UTC()
+	lockedUntil := now.Add(lockFor)
+	// Atomic increment + conditional lock. locked_until is assigned BEFORE
+	// failed_login_attempts so the CASE reads the pre-update counter on every
+	// dialect: MySQL evaluates single-table UPDATE assignments left to right
+	// (later assignments see values assigned earlier), so with the reverse
+	// order the CASE would test the already-incremented count and lock one
+	// attempt early. SQLite and PostgreSQL always use pre-update values for
+	// every assignment, so this order is a no-op for them.
+	// The first CASE branch is the fixed-window guard: a lock already in
+	// progress (locked_until in the future) is kept as-is, never re-armed.
 	if _, err = tx.ExecContext(ctx, `
 		UPDATE users
-		SET failed_login_attempts = failed_login_attempts + 1,
-		    locked_until = CASE WHEN failed_login_attempts + 1 >= ? THEN ? ELSE locked_until END
+		SET locked_until = CASE
+		        WHEN locked_until IS NOT NULL AND locked_until > ? THEN locked_until
+		        WHEN failed_login_attempts + 1 >= ? THEN ?
+		        ELSE locked_until
+		    END,
+		    failed_login_attempts = failed_login_attempts + 1
 		WHERE id = ?`,
-		threshold, lockedUntil, userID,
+		now, threshold, lockedUntil, userID,
 	); err != nil {
 		return 0, false, err
 	}

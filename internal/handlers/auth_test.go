@@ -794,10 +794,12 @@ func TestLogin_LockedAccountPerformsBcrypt(t *testing.T) {
 	}
 }
 
-// TestLogin_LockedAccountExtendsLockout guards the M-SEC5 fix: a login
-// attempt on an already-locked account must extend locked_until (sliding
-// expiration) so an attacker cannot get one free guess per lockout window.
-func TestLogin_LockedAccountExtendsLockout(t *testing.T) {
+// TestLogin_LockedAccountKeepsLockExpiry pins the fixed-window lockout: a
+// failure on an already-locked account must NOT push locked_until forward.
+// The attempt stays journaled and counted, but the window is fixed —
+// permanent-lockout DoS by repeated failures is impossible, and once the
+// window expires the next failure starts a fresh lock.
+func TestLogin_LockedAccountKeepsLockExpiry(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
 
@@ -807,9 +809,8 @@ func TestLogin_LockedAccountExtendsLockout(t *testing.T) {
 		"victim", "victim@example.com", string(hash), "user",
 	)
 
-	// Lock the account with a SHORT window (1 minute) so we can detect
-	// extension. failed_login_attempts is already at the threshold so
-	// recordFailedAttempt will push locked_until out by a full lockoutDuration.
+	// Lock the account with a SHORT window (1 minute) so an extension would
+	// be detectable. failed_login_attempts is already at the threshold.
 	shortUntil := time.Now().Add(1 * time.Minute).UTC()
 	if _, err := h.DB.Exec(
 		`UPDATE users SET locked_until = ?, failed_login_attempts = ? WHERE id = ?`,
@@ -827,18 +828,16 @@ func TestLogin_LockedAccountExtendsLockout(t *testing.T) {
 		t.Fatalf("locked account must redirect to generic error, got %q", w.Header().Get("Location"))
 	}
 
-	// The lockout must have been extended. Default lockout is 15 minutes, so
-	// locked_until should now be ~15 min in the future — well beyond the
-	// original 1-minute window. Use a 2-minute tolerance for execution time.
-	lockoutDuration := time.Duration(h.Cfg.LoginLock.LockoutDurationMinutes) * time.Minute
+	// The lockout must NOT have been extended: locked_until stays at the
+	// seeded short window (~1 minute out) instead of being re-armed to the
+	// full lockout duration. A 2-second tolerance absorbs storage
+	// round-tripping at second granularity.
 	_, newUntil, err := h.DB.UserLockStatus(context.Background(), uid)
 	if err != nil {
 		t.Fatalf("UserLockStatus: %v", err)
 	}
-	expectedMin := time.Now().Add(lockoutDuration - 2*time.Minute)
-	if !newUntil.After(expectedMin) {
-		t.Errorf("lockout not extended (M-SEC5): locked_until=%v, expected at least %v",
-			newUntil, expectedMin)
+	if diff := newUntil.Sub(shortUntil); diff < -2*time.Second || diff > 2*time.Second {
+		t.Errorf("locked_until moved while a lock was in progress: seeded %v, got %v", shortUntil, newUntil)
 	}
 }
 

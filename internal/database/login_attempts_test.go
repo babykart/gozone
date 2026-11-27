@@ -77,10 +77,10 @@ func abbreviate(s string) string {
 	return s[:max] + "..."
 }
 
-// TestRecordLoginAttempt_TruncatesUsername is the regression test for the H1
-// disk-fill vector: an unauthenticated client controls the login username, so
-// RecordLoginAttempt must bound it to 255 bytes (rune-safe) before INSERT.
-// Inputs within the bound are stored byte-for-byte.
+// TestRecordLoginAttempt_TruncatesUsername guards the login-attempts audit
+// table against the disk-fill vector: an unauthenticated client controls the
+// login username, so RecordLoginAttempt must bound it to 255 bytes (rune-safe)
+// before INSERT. Inputs within the bound are stored byte-for-byte.
 func TestRecordLoginAttempt_TruncatesUsername(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -289,6 +289,135 @@ func TestIncrementFailedLogins_DisabledWhenZeroThreshold(t *testing.T) {
 	}
 	if locked {
 		t.Error("expected no lockout below the threshold")
+	}
+}
+
+// TestIncrementFailedLogins_LocksExactlyAtThreshold pins the threshold
+// boundary: the lock must fire on the attempt that REACHES the threshold, not
+// one attempt earlier. The UPDATE assigns locked_until before incrementing
+// failed_login_attempts so the conditional CASE reads the pre-update count on
+// every dialect — MySQL
+// evaluates single-table UPDATE assignments left to right (later assignments
+// see values assigned earlier), and the reverse order would lock one failure
+// early there; SQLite and PostgreSQL always use pre-update values either way.
+func TestIncrementFailedLogins_LocksExactlyAtThreshold(t *testing.T) {
+	db := newLoginAttemptsTestDB(t)
+	ctx := context.Background()
+	uid := insertUserForLoginTests(t, db, "alice")
+
+	for i := 1; i < 3; i++ {
+		if _, err := bumpFailedLogins(ctx, db, uid, 3, 15*time.Minute); err != nil {
+			t.Fatalf("increment #%d: %v", i, err)
+		}
+		locked, _, err := db.UserLockStatus(ctx, uid)
+		if err != nil {
+			t.Fatalf("UserLockStatus #%d: %v", i, err)
+		}
+		if locked {
+			t.Fatalf("attempt #%d locked the account before the threshold was reached", i)
+		}
+	}
+
+	if _, err := bumpFailedLogins(ctx, db, uid, 3, 15*time.Minute); err != nil {
+		t.Fatalf("increment #3: %v", err)
+	}
+	locked, until, err := db.UserLockStatus(ctx, uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus #3: %v", err)
+	}
+	if !locked {
+		t.Fatal("expected the account to lock exactly at the threshold")
+	}
+	if !until.After(time.Now()) {
+		t.Errorf("expected locked_until in the future, got %v", until)
+	}
+}
+
+// TestIncrementFailedLogins_DoesNotExtendLockInProgress pins the fixed-window
+// lockout semantics: once an account is locked, further failures keep
+// incrementing the counter but must NOT push locked_until forward. Otherwise
+// an attacker holding a valid username could pin the account in a permanent
+// lockout with one request per window — and a locked user mistyping their own
+// password would prolong their own lockout.
+func TestIncrementFailedLogins_DoesNotExtendLockInProgress(t *testing.T) {
+	db := newLoginAttemptsTestDB(t)
+	ctx := context.Background()
+	uid := insertUserForLoginTests(t, db, "alice")
+
+	// Cross the threshold (2) to take the lock.
+	for i := 0; i < 2; i++ {
+		if _, err := bumpFailedLogins(ctx, db, uid, 2, 15*time.Minute); err != nil {
+			t.Fatalf("bumpFailedLogins #%d: %v", i+1, err)
+		}
+	}
+	locked, until, err := db.UserLockStatus(ctx, uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if !locked {
+		t.Fatal("precondition: account must be locked after crossing the threshold")
+	}
+
+	// Failures while locked keep incrementing the counter but must leave
+	// locked_until exactly where the initial lock put it.
+	for i := 0; i < 3; i++ {
+		count, err := bumpFailedLogins(ctx, db, uid, 2, 15*time.Minute)
+		if err != nil {
+			t.Fatalf("bumpFailedLogins while locked #%d: %v", i+1, err)
+		}
+		if count != 3+i {
+			t.Errorf("counter must keep incrementing while locked: got %d, want %d", count, 3+i)
+		}
+	}
+
+	stillLocked, untilAfter, err := db.UserLockStatus(ctx, uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus after locked failures: %v", err)
+	}
+	if !stillLocked {
+		t.Error("account must stay locked while locked_until is in the future")
+	}
+	if !untilAfter.Equal(until) {
+		t.Errorf("locked_until must not be extended while a lock is in progress: before=%v after=%v", until, untilAfter)
+	}
+}
+
+// TestIncrementFailedLogins_RelocksAfterExpiry pins the second half of the
+// fixed-window semantics: once the lock has expired, the next failure that
+// crosses the threshold applies a fresh full lock. The counter persists
+// across the window boundary, so there is no free guessing between windows.
+func TestIncrementFailedLogins_RelocksAfterExpiry(t *testing.T) {
+	db := newLoginAttemptsTestDB(t)
+	ctx := context.Background()
+	uid := insertUserForLoginTests(t, db, "alice")
+
+	// Lock the account (threshold 2), then backdate the lock into the past
+	// to simulate an expired window.
+	for i := 0; i < 2; i++ {
+		if _, err := bumpFailedLogins(ctx, db, uid, 2, 15*time.Minute); err != nil {
+			t.Fatalf("bumpFailedLogins #%d: %v", i+1, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx,
+		"UPDATE users SET locked_until = ? WHERE id = ?",
+		time.Now().UTC().Add(-time.Minute), uid); err != nil {
+		t.Fatalf("backdate locked_until: %v", err)
+	}
+
+	// The next failure crosses the threshold again (the counter persisted)
+	// and must apply a fresh full lock.
+	if _, err := bumpFailedLogins(ctx, db, uid, 2, 15*time.Minute); err != nil {
+		t.Fatalf("bumpFailedLogins after expiry: %v", err)
+	}
+	locked, until, err := db.UserLockStatus(ctx, uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if !locked {
+		t.Error("expected a fresh lock after the window expired and the threshold was crossed again")
+	}
+	if min := time.Now().Add(14 * time.Minute); !until.After(min) {
+		t.Errorf("expected a fresh full lockout window (locked_until after %v), got %v", min, until)
 	}
 }
 
@@ -647,9 +776,9 @@ func TestIsLastEnabledAdmin_ConcurrentLockOrder(t *testing.T) {
 	}
 }
 
-// TestAdminLockUser_RevokesSessions verifies the M2 fix: a manual admin lock
-// bumps tokens_valid_after so the Auth middleware rejects every outstanding
-// session for the locked user, not just future logins.
+// TestAdminLockUser_RevokesSessions verifies that a manual admin lock bumps
+// tokens_valid_after so the Auth middleware rejects every outstanding session
+// for the locked user, not just future logins.
 func TestAdminLockUser_RevokesSessions(t *testing.T) {
 	db := newLoginAttemptsTestDB(t)
 	ctx := context.Background()
@@ -669,7 +798,7 @@ func TestAdminLockUser_RevokesSessions(t *testing.T) {
 		t.Fatalf("select tokens_valid_after after lock: %v", err)
 	}
 	if !tvaAfter.After(tvaBefore) {
-		t.Error("expected tokens_valid_after to be bumped by a manual admin lock (M2)")
+		t.Error("expected tokens_valid_after to be bumped by a manual admin lock")
 	}
 }
 

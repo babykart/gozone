@@ -178,8 +178,10 @@ func legacyCostPads(storedHash []byte, configuredCost int) int {
 // limiters applied in cmd/server.go):
 //   - Persistent per-account lockout: failed_login_attempts and locked_until on
 //     users. After MaxFailedAttempts consecutive failures the account is locked
-//     for LoginLockConfig.LockoutDurationMinutes; every further failure extends
-//     the lockout so a sliding-window attack cannot recover.
+//     for LoginLockConfig.LockoutDurationMinutes. The window is fixed: further
+//     failures while locked are journaled and counted but cannot push the
+//     expiry forward; once the window expires the next failure starts a fresh
+//     lock.
 //   - Constant-time dummy bcrypt compare on missing users so an attacker cannot
 //     enumerate valid usernames via timing.
 //   - Every attempt (success or failure, valid or unknown username) is recorded
@@ -290,7 +292,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Automatic brute-force lockout. This whole block (status check +
-	// enforcement + sliding-window extension) is gated on MaxFailedAttempts >
+	// enforcement) is gated on MaxFailedAttempts >
 	// 0 by design: when an operator sets max_failed_attempts =
 	// 0 the automatic lockout feature is considered off, so a stale auto-lock
 	// (locked while the setting was > 0) is not honoured and the account can
@@ -300,9 +302,11 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	// the feature is available via the admin Unlock action or
 	// `gozone user unlock`. See config.LoginLockConfig.MaxFailedAttempts.
 	//
-	// M-SEC5: recordFailedAttempt is called even on an already-locked account
-	// so each further failure extends the lockout window (sliding expiration).
-	// Without this an attacker gets one free guess per lockout window.
+	// recordFailedAttempt is still called on already-locked accounts so every
+	// failure stays journaled and counted; the lockout itself does not slide:
+	// a lock in progress keeps its original expiry, so a failure storm cannot
+	// pin the account in a permanent lockout (the last enabled admin remains
+	// exempt entirely).
 	if maxAttempts > 0 {
 		locked, until, lerr := h.DB.UserLockStatus(ctx, user.ID)
 		if lerr != nil {

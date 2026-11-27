@@ -141,8 +141,10 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if locked {
-			// recordFailedAttempt on an already-locked account extends the
-			// lockout window (M-SEC5 sliding expiration parity with Login).
+			// recordFailedAttempt on an already-locked account journals and
+			// counts the failure, but the lockout window itself is fixed:
+			// a lock in progress keeps its original expiry (parity with
+			// Login — repeated failures cannot extend the lockout).
 			logger.Warn("password change attempt on locked account", "user_id", user.ID, "locked_until", until)
 			h.recordFailedAttempt(ctx, user.Username, user.ID, clientIP, maxAttempts, lockoutDuration)
 			h.renderError(w, r, "Current password is incorrect")
