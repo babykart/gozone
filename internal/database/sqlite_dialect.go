@@ -340,10 +340,22 @@ func (s *sqliteDialect) Migrations() []string {
 		// seed admin always exists). Add the column with a constant epoch
 		// default — same convention as tokens_valid_after below — then
 		// backfill existing rows with a follow-up UPDATE in the same
-		// migration. New rows are expected to set password_changed_at
-		// explicitly; the epoch default is only a NOT NULL filler.
+		// migration, bounded to rows still carrying the epoch sentinel —
+		// whether left by the ALTER or by a later INSERT that omitted the
+		// explicit timestamp — so the backfill is replay-safe (a re-run finds
+		// no sentinel rows and writes nothing). New rows are expected to set
+		// password_changed_at explicitly; the epoch default is only a NOT NULL
+		// filler.
+		// The UPDATE's WHERE clause makes the backfill replay-safe: the
+		// migration runner re-executes statements on a replay (edited
+		// content hash or wiped tracking) and tolerates the duplicate-column
+		// ALTER, so an unconditional UPDATE would reset every user's
+		// password_changed_at to now on each replay. Restricting to rows
+		// still carrying the epoch filler — present exactly on rows created
+		// by the ALTER itself — stamps them on the first run and makes every
+		// later replay a no-op for rows with a real password age.
 		`ALTER TABLE users ADD COLUMN password_changed_at DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00';
-		UPDATE users SET password_changed_at = CURRENT_TIMESTAMP`,
+		UPDATE users SET password_changed_at = CURRENT_TIMESTAMP WHERE password_changed_at = '1970-01-01 00:00:00'`,
 		`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`,
 		// Covering index for ListAPIKeys (WHERE user_id = ?
 		// ORDER BY created_at DESC). Without it the only index on api_keys is

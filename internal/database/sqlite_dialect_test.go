@@ -491,6 +491,90 @@ func TestMigrate_SQLiteHasLocalPasswordBackfill(t *testing.T) {
 	}
 }
 
+// TestMigrate_SQLitePasswordChangedAtBackfillReplaySafe pins the replay
+// safety of the password_changed_at backfill. The migration launcher treats
+// replays as safe (edited content hash, or a wiped schema_migrations table):
+// the runner re-executes every statement, tolerating the ALTER as
+// already-existing while the backfill UPDATE runs again. An unconditional
+// UPDATE would reset EVERY user's password_changed_at to now — restarting
+// every password age and resurrecting expired passwords. The backfill must
+// touch only rows still carrying the epoch filler (left by the ALTER or by a
+// later INSERT that omitted the explicit timestamp), so a replay leaves real
+// timestamps untouched and stamps only filler rows.
+func TestMigrate_SQLitePasswordChangedAtBackfillReplaySafe(t *testing.T) {
+	dialect := &sqliteDialect{}
+	dsn := filepath.Join(t.TempDir(), "gozone.db")
+	conn, err := sql.Open("sqlite3", dialect.DSN(dsn))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer conn.Close()
+	db := &DB{Conn: conn, dialect: dialect}
+
+	// Fully migrate a fresh database: schema_migrations records every entry.
+	if err := db.migrate(); err != nil {
+		t.Fatalf("initial migrate: %v", err)
+	}
+
+	// One user with a real, backdated password age (a password set in 2020);
+	// one user still carrying the epoch filler — the only state the backfill
+	// may touch (a no-data marker left by the ALTER's constant default).
+	const backdated = "2020-06-15 12:00:00"
+	if _, err := conn.Exec(
+		`INSERT INTO users (username, email, password_hash, role, enabled, password_changed_at) VALUES ('aged', 'aged@example.com', 'x', 'user', 1, ?)`,
+		backdated,
+	); err != nil {
+		t.Fatalf("seed aged user: %v", err)
+	}
+	if _, err := conn.Exec(
+		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES ('filler', 'filler@example.com', 'x', 'user', 1)`,
+	); err != nil {
+		t.Fatalf("seed filler user: %v", err)
+	}
+	var fillerBefore time.Time
+	if err := conn.QueryRow(
+		"SELECT password_changed_at FROM users WHERE username = 'filler'",
+	).Scan(&fillerBefore); err != nil {
+		t.Fatalf("select filler before replay: %v", err)
+	}
+	if fillerBefore.Unix() != 0 {
+		t.Fatalf("test baseline: filler row should carry the epoch default, got %v", fillerBefore)
+	}
+
+	// Simulate the lost/edited tracking state: the launcher's untracked-
+	// replay path re-runs every migration over the populated schema.
+	if _, err := conn.Exec("DELETE FROM schema_migrations"); err != nil {
+		t.Fatalf("wipe tracking: %v", err)
+	}
+	if err := db.migrate(); err != nil {
+		t.Fatalf("replay migrate over untracked populated database: %v", err)
+	}
+
+	// The real timestamp must survive the replay untouched.
+	var agedAfter time.Time
+	if err := conn.QueryRow(
+		"SELECT password_changed_at FROM users WHERE username = 'aged'",
+	).Scan(&agedAfter); err != nil {
+		t.Fatalf("select aged after replay: %v", err)
+	}
+	want := time.Date(2020, 6, 15, 12, 0, 0, 0, time.UTC)
+	if !agedAfter.Equal(want) {
+		t.Errorf("replay reset a real password_changed_at: got %v, want %v (password ages must survive migration replays)", agedAfter, want)
+	}
+
+	// The epoch filler is a no-data marker: the replay's backfill must stamp
+	// exactly those rows with the current timestamp.
+	var fillerAfter time.Time
+	if err := conn.QueryRow(
+		"SELECT password_changed_at FROM users WHERE username = 'filler'",
+	).Scan(&fillerAfter); err != nil {
+		t.Fatalf("select filler after replay: %v", err)
+	}
+	if fillerAfter.Before(time.Now().UTC().Add(-time.Minute)) {
+		t.Errorf("replay should stamp the epoch filler row with ~now, got %v", fillerAfter)
+	}
+}
+
 // TestSQLiteDialect_DSN_PreservesPathVerbatim pins the no-re-encoding
 // contract: the file path stays byte-identical to the caller's input. The
 // former url.Parse().String() rewrite percent-encoded spaces (and the driver
