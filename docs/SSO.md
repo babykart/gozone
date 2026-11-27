@@ -179,7 +179,9 @@ https://dns-admin.example.com/auth/oidc/<name>/callback
 > ```
 >
 > If the provider does not return a discovery document, GoZone skips it at
-> startup with a `oidc provider discovery failed` warning.
+> startup with a `oidc provider discovery failed` warning and retries it in
+> the background (about once a minute): once the IdP answers, the provider
+> appears on `/login` without a restart.
 
 ### Gitea
 
@@ -487,7 +489,7 @@ writes, so cross-instance idle lags by at most ~1 minute).
 
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
-| `oidc provider discovery failed; skipping` at startup | `issuer_url` wrong, or the provider does not expose `/.well-known/openid-configuration` | `curl` the discovery URL; correct `issuer_url`; ensure the provider supports OIDC (GitHub user OAuth does not — see [GitHub](#github--not-directly-supported)). |
+| `oidc provider discovery failed at startup; retrying in the background` (previously `…skipping`) | `issuer_url` wrong, or the provider does not expose `/.well-known/openid-configuration` | `curl` the discovery URL; correct `issuer_url`; ensure the provider supports OIDC (GitHub user OAuth does not — see [GitHub](#github--not-directly-supported)). Failed providers are retried in the background about once a minute — the button appears once the IdP answers, no restart needed. |
 | No "Sign in with…" button on `/login` | `oidc.enabled: false`, or no provider could be discovered | Check the startup log; at least one provider must discover successfully. |
 | `Single sign-on failed.` after the IdP redirect | `state` mismatch/expired, token verification failed, or the account is disabled / not provisioned | Verify clocks are in sync (JWT `exp`/`iat`); decode the ID token (e.g. `jwt.io`) and check `email_verified` is `true`; set `auto_provision: true`, pre-link the account, or ensure a local account exists with the matching verified email (privileged accounts — admin/operator — are never linked by email — bind the identity manually); check the server log for the specific `oidc callback:` warning. |
 | `account provisioning conflict; ask an administrator to link your account` | `auto_provision: true` but the IdP did not assert `email_verified: true`, so the matching existing account was not linked and provisioning collided with it — or the matching account is **privileged (admin/operator)**, which is never e-mail-linked | Preferred: verify the user's email in the IdP realm so `email_verified: true` is emitted. Or, for a trusted IdP, set `oidc.require_verified_email: false` to link on the email alone. (This message implies `auto_provision` is on at runtime.) For a privileged account, bind the identity manually in `external_identities`. |
