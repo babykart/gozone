@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -114,6 +115,14 @@ func TestChangePassword_Success(t *testing.T) {
 	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
 	h.DB.Exec("UPDATE users SET must_change_password = 1 WHERE id = ?", uid)
 
+	// M10: seed the failed-login counter just below the lockout threshold —
+	// the successful change below must reset it and leave no lockout behind,
+	// exactly like a successful login does.
+	h.Cfg.LoginLock.MaxFailedAttempts = 3
+	if _, err := h.DB.Exec("UPDATE users SET failed_login_attempts = 2 WHERE id = ?", uid); err != nil {
+		t.Fatalf("seed failed_login_attempts: %v", err)
+	}
+
 	var hash string
 	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash)
 
@@ -142,6 +151,23 @@ func TestChangePassword_Success(t *testing.T) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(newHash), []byte("Newpass2!")); err != nil {
 		t.Errorf("new hash should validate the new password: %v", err)
+	}
+
+	// M10: the successful change must reset the seeded failed-login counter
+	// and leave no automatic lockout behind (ResetFailedLogins after commit).
+	var failedAttempts int
+	if err := h.DB.QueryRow("SELECT failed_login_attempts FROM users WHERE id = ?", uid).Scan(&failedAttempts); err != nil {
+		t.Fatalf("read failed_login_attempts: %v", err)
+	}
+	if failedAttempts != 0 {
+		t.Errorf("expected failed_login_attempts reset to 0 after a successful change, got %d", failedAttempts)
+	}
+	locked, until, err := h.DB.UserLockStatus(context.Background(), uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if locked || !until.IsZero() {
+		t.Errorf("expected no lockout after a successful change, got locked=%v until=%v", locked, until)
 	}
 }
 
@@ -303,6 +329,29 @@ func TestChangePassword_WrongCurrentRejected(t *testing.T) {
 	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&unchanged)
 	if unchanged != hash {
 		t.Error("password hash should be unchanged after rejected change")
+	}
+
+	// M10: the wrong-current attempt must be journaled in login_attempts
+	// (success=false, keyed to this user) exactly like a failed login.
+	var attempts int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ?", "target").Scan(&attempts); err != nil {
+		t.Fatalf("count login_attempts: %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected exactly 1 journaled login_attempts row for the wrong-current attempt, got %d", attempts)
+	}
+	var gotUserID int64
+	var gotSuccess int
+	if err := h.DB.QueryRow(
+		"SELECT user_id, success FROM login_attempts WHERE username = ?", "target",
+	).Scan(&gotUserID, &gotSuccess); err != nil {
+		t.Fatalf("read login_attempts row: %v", err)
+	}
+	if gotUserID != uid {
+		t.Errorf("login_attempts.user_id = %d, want %d", gotUserID, uid)
+	}
+	if gotSuccess != 0 {
+		t.Errorf("login_attempts.success = %d, want 0 (failed attempt)", gotSuccess)
 	}
 }
 
@@ -1023,5 +1072,276 @@ func TestChangePassword_BearerTokenPreservesIdentity(t *testing.T) {
 	}
 	if newClaims.SessionID != "fixed-sid-123" {
 		t.Errorf("bearer session: re-issued token must preserve SessionID %q, got %q", "fixed-sid-123", newClaims.SessionID)
+	}
+}
+
+// submitChangePassword posts the self-service change-password form as the
+// given user and returns the recorder. Passwords are URL-encoded so special
+// characters survive the form parsing verbatim.
+func submitChangePassword(h *Handler, user *models.User, current, newPassword string) *httptest.ResponseRecorder {
+	body := "current_password=" + url.QueryEscape(current) +
+		"&new_password=" + url.QueryEscape(newPassword) +
+		"&confirm_password=" + url.QueryEscape(newPassword)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/change-password", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(context.WithValue(context.Background(), middleware.UserContextKey, user))
+	h.ChangePassword(w, r)
+	return w
+}
+
+// failedLoginAttempts reads the user's automatic-lockout counter.
+func failedLoginAttempts(t *testing.T, h *Handler, userID int64) int {
+	t.Helper()
+	var n int
+	if err := h.DB.QueryRow("SELECT failed_login_attempts FROM users WHERE id = ?", userID).Scan(&n); err != nil {
+		t.Fatalf("read failed_login_attempts: %v", err)
+	}
+	return n
+}
+
+// countLoginAttempts counts the login_attempts journal rows for a username.
+func countLoginAttempts(t *testing.T, h *Handler, username string) int {
+	t.Helper()
+	var n int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM login_attempts WHERE username = ?", username).Scan(&n); err != nil {
+		t.Fatalf("count login_attempts: %v", err)
+	}
+	return n
+}
+
+// TestChangePassword_FailedAttemptsLockAccount is the M10 flow regression:
+// wrong-current-password submissions on the self-service change form feed
+// the same automatic lockout as failed logins. After max_failed_attempts
+// wrong submissions the account locks; while locked even the CORRECT
+// current password is denied with a response byte-identical to an ordinary
+// wrong-current response (the pre-check fires before the password is
+// verified, so a correct guess must not rotate the hash); a failure on an
+// already-locked account re-arms the lockout window (sliding, M-SEC5
+// parity); once the lock expires the correct current password succeeds.
+func TestChangePassword_FailedAttemptsLockAccount(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	_ = seedAdminUser(t, h) // the target is NOT the last enabled admin
+	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
+	h.Cfg.LoginLock.MaxFailedAttempts = 3
+	h.Cfg.LoginLock.LockoutDurationMinutes = 15
+
+	var hash string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash); err != nil {
+		t.Fatalf("read hash: %v", err)
+	}
+	user := &models.User{ID: uid, Username: "target", Role: "user", PasswordHash: hash}
+
+	// Drive the account to the lockout threshold with wrong current
+	// passwords; every response keeps the ordinary wrong-current shape.
+	var lastWrong *httptest.ResponseRecorder
+	for i := 0; i < 3; i++ {
+		lastWrong = submitChangePassword(h, user, "wrong", "Newpass2!")
+		if lastWrong.Code != http.StatusBadRequest {
+			t.Fatalf("wrong attempt %d: expected 400, got %d (body: %s)", i+1, lastWrong.Code, lastWrong.Body.String())
+		}
+	}
+	wrongBody := lastWrong.Body.String()
+
+	// The threshold failure must have locked the account.
+	locked, _, err := h.DB.UserLockStatus(context.Background(), uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if !locked {
+		t.Errorf("expected account locked after 3 failed attempts (failed_login_attempts=%d)", failedLoginAttempts(t, h, uid))
+	}
+
+	// While locked, the CORRECT current password must be denied with a
+	// response byte-identical to the wrong-current one, and the stored hash
+	// must be untouched (the denial happens before the password verify).
+	wLocked := submitChangePassword(h, user, "Oldpass1!", "Newpass2!")
+	if wLocked.Code != http.StatusBadRequest {
+		t.Errorf("correct current password while locked must be denied with 400, got %d (body: %s)", wLocked.Code, wLocked.Body.String())
+	}
+	if wLocked.Body.String() != wrongBody {
+		t.Errorf("locked-denial body must be byte-identical to the wrong-current body:\nlocked: %q\nwrong:  %q", wLocked.Body.String(), wrongBody)
+	}
+	var unchanged string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&unchanged); err != nil {
+		t.Fatalf("read hash after locked denial: %v", err)
+	}
+	if unchanged != hash {
+		t.Error("password hash must be unchanged when the change is denied by the lockout pre-check")
+	}
+
+	// Sliding extension (M-SEC5 parity): a failure on an already-locked
+	// account re-arms the window from now. Seed a short remaining lock so
+	// the re-arm is observable at second granularity (dialect-safe), then
+	// submit one more wrong current password.
+	if _, err := h.DB.Exec("UPDATE users SET locked_until = ? WHERE id = ?", time.Now().UTC().Add(time.Minute), uid); err != nil {
+		t.Fatalf("seed short lock: %v", err)
+	}
+	submitChangePassword(h, user, "wrong", "Newpass2!")
+	_, newUntil, err := h.DB.UserLockStatus(context.Background(), uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus after extension: %v", err)
+	}
+	lockoutDuration := time.Duration(h.Cfg.LoginLock.LockoutDurationMinutes) * time.Minute
+	if expectedMin := time.Now().Add(lockoutDuration - 2*time.Minute); !newUntil.After(expectedMin) {
+		t.Errorf("lockout not extended while locked: locked_until=%v, expected at least %v", newUntil, expectedMin)
+	}
+
+	// Once the lock expires, the correct current password succeeds again.
+	if _, err := h.DB.Exec("UPDATE users SET locked_until = ? WHERE id = ?", time.Now().UTC().Add(-time.Minute), uid); err != nil {
+		t.Fatalf("expire lock: %v", err)
+	}
+	wOK := submitChangePassword(h, user, "Oldpass1!", "Newpass2!")
+	if wOK.Code != http.StatusSeeOther {
+		t.Fatalf("expected the correct current password to succeed once the lock expired, got %d (body: %s)", wOK.Code, wOK.Body.String())
+	}
+	var newHash string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&newHash); err != nil {
+		t.Fatalf("read rotated hash: %v", err)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(newHash), []byte("Newpass2!")); err != nil {
+		t.Errorf("new hash should validate the new password after the lock expired: %v", err)
+	}
+}
+
+// TestChangePassword_LockStatusErrorFailsClosed mirrors the login fail-closed
+// contract (TestLogin_LockoutCheckErrorFailsClosed): when the lockout status
+// cannot be read from the DB, the change must be DENIED even with the
+// correct current password — otherwise a DB error would bypass the lockout
+// for an account that is actually locked. The response is byte-identical to
+// an ordinary wrong-current response, and the attempt is neither journaled
+// nor counted (a system-side inability to check status is not an
+// authentication failure).
+func TestChangePassword_LockStatusErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	_ = seedAdminUser(t, h)
+	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
+	h.Cfg.LoginLock.MaxFailedAttempts = 3
+
+	var hash string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash); err != nil {
+		t.Fatalf("read hash: %v", err)
+	}
+	user := &models.User{ID: uid, Username: "target", Role: "user", PasswordHash: hash}
+
+	// Reference response: one ordinary wrong-current denial on THIS handler
+	// before the column drop — byte-identical stub templates, config
+	// defaults and BackURL fallback, and it seeds the journal/counter
+	// baseline (1 row, 1 counted failure) the fail-closed assertions build on.
+	refW := submitChangePassword(h, user, "wrong", "Newpass2!")
+	if refW.Code != http.StatusBadRequest {
+		t.Fatalf("reference wrong-current: expected 400, got %d (body: %s)", refW.Code, refW.Body.String())
+	}
+	if n := countLoginAttempts(t, h, "target"); n != 1 {
+		t.Fatalf("baseline journal: expected 1 row after the reference denial, got %d", n)
+	}
+	if n := failedLoginAttempts(t, h, uid); n != 1 {
+		t.Fatalf("baseline counter: expected 1 after the reference denial, got %d", n)
+	}
+
+	// Break UserLockStatus (SELECT locked_until ...) while leaving the
+	// phase-one password_hash read working, so the handler reaches the
+	// lockout pre-check and sees a DB error there.
+	if _, err := h.DB.Exec(`ALTER TABLE users DROP COLUMN locked_until`); err != nil {
+		t.Fatalf("drop locked_until column: %v (SQLite too old for DROP COLUMN?)", err)
+	}
+
+	w := submitChangePassword(h, user, "Oldpass1!", "Newpass2!")
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("fail-closed: correct current password must be denied with 400 when the lockout status is unreadable, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if w.Body.String() != refW.Body.String() {
+		t.Errorf("fail-closed body must be byte-identical to the wrong-current body:\nfail-closed: %q\nwrong:       %q", w.Body.String(), refW.Body.String())
+	}
+	if n := countLoginAttempts(t, h, "target"); n != 1 {
+		t.Errorf("fail-closed must NOT journal an attempt row, got %d", n)
+	}
+	if n := failedLoginAttempts(t, h, uid); n != 1 {
+		t.Errorf("fail-closed must NOT increment failed_login_attempts, got %d", n)
+	}
+}
+
+// TestChangePassword_LastEnabledAdminNeverLocked mirrors
+// TestLogin_LastAdmin_NotLocked through the self-service path: failed
+// attempts against the SOLE enabled admin must count (up to one below the
+// threshold, so the next failure still counts) but must never set
+// locked_until — otherwise password spraying at the change form could lock
+// every admin out of the instance.
+func TestChangePassword_LastEnabledAdminNeverLocked(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	// No seedAdminUser: the target IS the sole enabled admin.
+	uid := testutil.SeedTestUser(t, h.DB, "soleadmin", "Oldpass1!", "admin", true)
+	h.Cfg.LoginLock.MaxFailedAttempts = 2
+	h.Cfg.LoginLock.LockoutDurationMinutes = 15
+
+	var hash string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash); err != nil {
+		t.Fatalf("read hash: %v", err)
+	}
+	user := &models.User{ID: uid, Username: "soleadmin", Role: "admin", PasswordHash: hash}
+
+	// More than the threshold: every wrong submission is still refused with
+	// the ordinary wrong-current response.
+	for i := 0; i < 3; i++ {
+		w := submitChangePassword(h, user, "wrong", "Newpass2!")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("wrong attempt %d: expected 400, got %d (body: %s)", i+1, w.Code, w.Body.String())
+		}
+	}
+
+	locked, _, err := h.DB.UserLockStatus(context.Background(), uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if locked {
+		t.Error("sole enabled admin must NOT be locked by failed change-password attempts")
+	}
+	// The exemption path COUNTS without locking: the counter must have moved
+	// (the attempts were processed, not ignored) yet stay below the
+	// threshold (the lock the threshold triggered was refused).
+	if n := failedLoginAttempts(t, h, uid); n <= 0 || n >= h.Cfg.LoginLock.MaxFailedAttempts {
+		t.Errorf("expected 0 < failed_login_attempts < %d after the last-admin exemption, got %d", h.Cfg.LoginLock.MaxFailedAttempts, n)
+	}
+}
+
+// TestChangePassword_LockoutDisabledJournalsOnly pins the flag-off
+// behaviour: with login_lock.max_failed_attempts = 0 the automatic lockout
+// is off — wrong-current submissions are still journaled in login_attempts
+// (forensics), but nothing is counted and no lockout is ever applied.
+func TestChangePassword_LockoutDisabledJournalsOnly(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	_ = seedAdminUser(t, h)
+	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
+	h.Cfg.LoginLock.MaxFailedAttempts = 0
+
+	var hash string
+	if err := h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&hash); err != nil {
+		t.Fatalf("read hash: %v", err)
+	}
+	user := &models.User{ID: uid, Username: "target", Role: "user", PasswordHash: hash}
+
+	for i := 0; i < 2; i++ {
+		w := submitChangePassword(h, user, "wrong", "Newpass2!")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("wrong attempt %d: expected 400, got %d (body: %s)", i+1, w.Code, w.Body.String())
+		}
+	}
+
+	if n := countLoginAttempts(t, h, "target"); n != 2 {
+		t.Errorf("expected 2 journaled login_attempts rows with the lockout disabled, got %d", n)
+	}
+	if n := failedLoginAttempts(t, h, uid); n != 0 {
+		t.Errorf("failed_login_attempts must stay 0 with the lockout disabled, got %d", n)
+	}
+	locked, _, err := h.DB.UserLockStatus(context.Background(), uid)
+	if err != nil {
+		t.Fatalf("UserLockStatus: %v", err)
+	}
+	if locked {
+		t.Error("account must never lock with login_lock.max_failed_attempts = 0")
 	}
 }

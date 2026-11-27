@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	chimw "github.com/go-chi/chi/v5/middleware"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/babykart/gozone/internal/constants"
@@ -114,6 +115,41 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
+	// Automatic brute-force lockout on the current-password check, mirroring
+	// Login: without it a stolen session could brute-force the current
+	// password invisibly. Flag-gated on max_failed_attempts > 0 like the
+	// login lockout (manual locks are enforced by the auth middleware for
+	// web sessions). Every denial renders the SAME generic text as a wrong
+	// password — no lock-state oracle on the authenticated page.
+	clientIP := chimw.GetClientIP(r.Context())
+	if clientIP == "" {
+		clientIP = r.RemoteAddr
+	}
+	maxAttempts := h.Cfg.LoginLock.MaxFailedAttempts
+	lockoutDuration := time.Duration(h.Cfg.LoginLock.LockoutDurationMinutes) * time.Minute
+	if maxAttempts > 0 {
+		locked, until, err := h.DB.UserLockStatus(ctx, user.ID)
+		if err != nil {
+			// Fail-closed (login parity): when the lockout status cannot be
+			// determined, deny the change rather than risk bypassing an
+			// active lockout. The attempt is NOT journaled or counted — a
+			// system-side inability to check status is not an authentication
+			// failure, and counting it could unfairly lock users out during
+			// transient DB issues.
+			logger.Error("failed to check lockout status; denying password change (fail-closed)", "user_id", user.ID, "error", err)
+			h.renderError(w, r, "Current password is incorrect")
+			return
+		}
+		if locked {
+			// recordFailedAttempt on an already-locked account extends the
+			// lockout window (M-SEC5 sliding expiration parity with Login).
+			logger.Warn("password change attempt on locked account", "user_id", user.ID, "locked_until", until)
+			h.recordFailedAttempt(ctx, user.Username, user.ID, clientIP, maxAttempts, lockoutDuration)
+			h.renderError(w, r, "Current password is incorrect")
+			return
+		}
+	}
+
 	// Phase one — no transaction held. Refetch the current hash from the
 	// plain DB handle: loadUser no longer carries it in the request context,
 	// and this read is the value the phase-two compare-and-swap keys on.
@@ -128,6 +164,9 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// whose password an admin reset knows the temp password (enter it as
 	// "current"), and an expired-password user knows their old password.
 	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(currentPassword)); err != nil {
+		// Journal, count and lock exactly like a failed login: a stolen
+		// session must not brute-force the current password invisibly.
+		h.recordFailedAttempt(ctx, user.Username, user.ID, clientIP, maxAttempts, lockoutDuration)
 		h.renderError(w, r, "Current password is incorrect")
 		return
 	}
@@ -213,6 +252,18 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	if err := tx.Commit(); err != nil {
 		h.renderInternalError(w, r, "Failed to commit transaction", err)
 		return
+	}
+
+	// Reset the failed-login counter on a successful change, mirroring the
+	// login success path: a correct current password is proof of knowledge,
+	// so a stale counter must not stay armed. Run after commit: the reset
+	// uses the outer DB handle, so calling it while the write transaction is
+	// open can block SQLite's single-connection pool. Best-effort: a reset
+	// error must not fail the completed change.
+	if maxAttempts > 0 {
+		if err := h.DB.ResetFailedLogins(ctx, user.ID); err != nil {
+			logger.Error("failed to reset failed-login counter", "user_id", user.ID, "error", err)
+		}
 	}
 
 	// Re-issue the current session so the user stays logged in:
