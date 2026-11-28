@@ -408,9 +408,6 @@ func TestListAPIKeys_AllowListsFlashErrorCodes(t *testing.T) {
 	}
 }
 
-// TestCreateAPIKey_DefaultFormNeverExpires verifies the expiry handling of the
-// original form (no expires_in field): the key is stored without an expiry and
-// therefore authenticates until deleted.
 // TestCreateAPIKey_ConcurrentCreationsRespectCap is the quota race
 // regression: two creations racing under a cap of one must not both succeed
 // (COUNT-then-INSERT without a lock let both read "below the cap" on
@@ -468,7 +465,13 @@ func TestCreateAPIKey_ConcurrentCreationsRespectCap(t *testing.T) {
 	}
 }
 
-func TestCreateAPIKey_DefaultFormNeverExpires(t *testing.T) {
+// TestCreateAPIKey_MissingExpiryDefaultsToFormDefault verifies the expiry
+// handling of a creation request without an expires_in field: the browser
+// form's <select> always submits a value, so an absent field only arrives from
+// a forged or non-browser request — and such a request must get the form's
+// default duration (90 days), not a never-expiring key. The audit entry
+// records the defaulted duration rather than "no expiry".
+func TestCreateAPIKey_MissingExpiryDefaultsToFormDefault(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
 	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
@@ -489,8 +492,53 @@ func TestCreateAPIKey_DefaultFormNeverExpires(t *testing.T) {
 	if err := h.DB.QueryRow("SELECT expires_at FROM api_keys WHERE user_id = ?", user.ID).Scan(&expires); err != nil {
 		t.Fatalf("select expires_at: %v", err)
 	}
+	if !expires.Valid {
+		t.Fatal("expected a non-NULL expires_at for a form without expires_in (defaults to the form's 90-day default)")
+	}
+	want := time.Now().UTC().Add(90 * 24 * time.Hour)
+	if d := expires.Time.Sub(want); d < -5*time.Minute || d > 5*time.Minute {
+		t.Errorf("expires_at = %v, want ~%v (skew %v)", expires.Time, want, d)
+	}
+
+	var details string
+	if err := h.DB.QueryRow(
+		"SELECT details FROM activity_logs WHERE action = 'create_api_key' AND user_id = ?", user.ID,
+	).Scan(&details); err != nil {
+		t.Fatalf("select audit entry: %v", err)
+	}
+	wantDetails := "Created API key: legacy [api:write] (expires in 90 days)"
+	if details != wantDetails {
+		t.Errorf("audit details = %q, want %q", details, wantDetails)
+	}
+}
+
+// TestCreateAPIKey_ExplicitNeverExpires pins the explicit "Never" choice:
+// expires_in=0 is an allow-listed option the user actually submitted, so the
+// key is stored without an expiry (NULL expires_at) and authenticates until
+// deleted.
+func TestCreateAPIKey_ExplicitNeverExpires(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/profile/api-keys/create", strings.NewReader("description=never&expires_in=0&scope=api:write"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(ctx)
+	h.CreateAPIKey(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected redirect 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	var expires sql.NullTime
+	if err := h.DB.QueryRow("SELECT expires_at FROM api_keys WHERE user_id = ?", user.ID).Scan(&expires); err != nil {
+		t.Fatalf("select expires_at: %v", err)
+	}
 	if expires.Valid {
-		t.Errorf("expected NULL expires_at for a form without expires_in, got %v", expires.Time)
+		t.Errorf("expected NULL expires_at for expires_in=0 (explicit Never), got %v", expires.Time)
 	}
 }
 

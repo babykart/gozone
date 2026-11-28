@@ -156,11 +156,19 @@ func (h *Handler) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, "api_keys.html", data)
 }
 
+// defaultAPIKeyExpiryDays is the lifetime applied when a creation request
+// carries no expires_in field at all. The browser form's <select> always
+// submits a value — its selected option is 90 — so an absent field only
+// arrives from a forged or non-browser request, and such a request must get
+// the form's default rather than a never-expiring key.
+const defaultAPIKeyExpiryDays = 90
+
 // apiKeyExpiryChoices is the closed set of expiry durations (in days) the
 // creation form may request, mirroring the <select> options in api_keys.html.
 // A closed allow-list rather than a parsed duration keeps a forged request
-// from minting a key with an arbitrary (e.g. multi-decade) lifetime. 0 means
-// the key never expires.
+// from minting a key with an arbitrary (e.g. multi-decade) lifetime. 0 is the
+// explicit "Never" choice — an allow-listed option the user actually
+// submitted — and means the key never expires.
 var apiKeyExpiryChoices = map[int]struct{}{
 	0:   {},
 	30:  {},
@@ -168,12 +176,15 @@ var apiKeyExpiryChoices = map[int]struct{}{
 	365: {},
 }
 
-// parseAPIKeyExpiryDays validates the form's expires_in value (a day count
-// from apiKeyExpiryChoices, or "" meaning the field was not submitted).
+// parseAPIKeyExpiryDays validates the form's expires_in value: a day count
+// from apiKeyExpiryChoices, or "" meaning the field was not submitted (a
+// forged or non-browser request, since the form's <select> always submits a
+// value). An absent field defaults to defaultAPIKeyExpiryDays — the form's
+// selected option — so such a request cannot mint a never-expiring key.
 // Returns an error for any other value.
 func parseAPIKeyExpiryDays(formValue string) (int, error) {
 	if formValue == "" {
-		return 0, nil
+		return defaultAPIKeyExpiryDays, nil
 	}
 	days, err := strconv.Atoi(strings.TrimSpace(formValue))
 	if err != nil {
