@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
@@ -94,6 +96,139 @@ func TestClientIPMiddleware_NoTrustedProxiesUsesRemoteAddr(t *testing.T) {
 
 	if resolved != "198.51.100.7" {
 		t.Errorf("no trusted proxies: expected RemoteAddr %q, got %q", "198.51.100.7", resolved)
+	}
+}
+
+// interceptUntrustedProxyWarn swaps the once-gated warning seams for a fresh
+// sync.Once and a recording stub, restoring the process-global vars on cleanup
+// so sibling tests see the real implementation. It returns a func reporting
+// how many times the warning fired and the last message captured.
+func interceptUntrustedProxyWarn(t *testing.T) func() (int, string) {
+	t.Helper()
+	savedOnce := warnUntrustedProxyOnce
+	savedFn := warnUntrustedProxy
+	calls := 0
+	lastMsg := ""
+	warnUntrustedProxyOnce = &sync.Once{}
+	warnUntrustedProxy = func(msg string) {
+		calls++
+		lastMsg = msg
+	}
+	t.Cleanup(func() {
+		warnUntrustedProxyOnce = savedOnce
+		warnUntrustedProxy = savedFn
+	})
+	return func() (int, string) { return calls, lastMsg }
+}
+
+// TestClientIPMiddleware_NoTrustedProxiesWarnsOnForwardedHeaders verifies the
+// one-time-per-process deployment hint: a request carrying X-Forwarded-For
+// while server.trusted_proxies is empty fires the warning, and a second such
+// request does NOT (sync.Once through the real middleware path). The
+// fail-closed resolution must stay unchanged: the XFF value is not honoured.
+func TestClientIPMiddleware_NoTrustedProxiesWarnsOnForwardedHeaders(t *testing.T) {
+	warnState := interceptUntrustedProxyWarn(t)
+
+	mw := clientIPMiddleware(nil, nil)
+	var resolved string
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resolved = chimw.GetClientIP(r.Context())
+	}))
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.1:12345"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7")
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+
+	got, warnMsg := warnState()
+	if got != 1 {
+		t.Fatalf("first forwarded-header request: expected warning to fire once, got %d", got)
+	}
+	// The guidance must be complete: trusted_proxies alone is not enough for
+	// a proxy that only sends X-Real-Ip — the resolution path honours
+	// X-Forwarded-For exclusively.
+	for _, want := range []string{"server.trusted_proxies", "have the proxy send X-Forwarded-For", "X-Real-Ip alone is not honoured"} {
+		if !strings.Contains(warnMsg, want) {
+			t.Errorf("warning message missing guidance %q: %s", want, warnMsg)
+		}
+	}
+
+	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	r2.RemoteAddr = "10.0.0.1:12345"
+	r2.Header.Set("X-Forwarded-For", "203.0.113.8")
+	handler.ServeHTTP(httptest.NewRecorder(), r2)
+
+	if got, _ := warnState(); got != 1 {
+		t.Errorf("second forwarded-header request: expected warning still at 1 (once per process), got %d", got)
+	}
+
+	// Fail-closed: XFF stays ignored when trusted_proxies is empty.
+	if resolved != "10.0.0.1" {
+		t.Errorf("empty trusted proxies: expected RemoteAddr host %q, got %q (XFF must stay ignored)", "10.0.0.1", resolved)
+	}
+}
+
+// TestClientIPMiddleware_NoTrustedProxiesWarnsOnXRealIP verifies that
+// X-Real-Ip alone (no X-Forwarded-For) also triggers the deployment hint when
+// server.trusted_proxies is empty.
+func TestClientIPMiddleware_NoTrustedProxiesWarnsOnXRealIP(t *testing.T) {
+	warnState := interceptUntrustedProxyWarn(t)
+
+	mw := clientIPMiddleware(nil, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.1:12345"
+	r.Header.Set("X-Real-Ip", "203.0.113.7")
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+
+	got, warnMsg := warnState()
+	if got != 1 {
+		t.Errorf("X-Real-Ip without trusted proxies: expected warning to fire once, got %d", got)
+	}
+	// The X-Real-Ip trigger must not prescribe an incomplete fix: the message
+	// must point at X-Forwarded-For as well, since X-Real-Ip alone is never
+	// honoured by the resolution path.
+	if !strings.Contains(warnMsg, "X-Real-Ip alone is not honoured") {
+		t.Errorf("X-Real-Ip warning missing the not-honoured guidance: %s", warnMsg)
+	}
+}
+
+// TestClientIPMiddleware_NoTrustedProxiesPlainRequestStaysSilent verifies that
+// a request without forwarded headers and no trusted_proxies configured does
+// not fire the warning.
+func TestClientIPMiddleware_NoTrustedProxiesPlainRequestStaysSilent(t *testing.T) {
+	warnState := interceptUntrustedProxyWarn(t)
+
+	mw := clientIPMiddleware(nil, nil)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "198.51.100.7:54321"
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+
+	if got, _ := warnState(); got != 0 {
+		t.Errorf("plain request without forwarded headers: expected no warning, got %d", got)
+	}
+}
+
+// TestClientIPMiddleware_TrustedProxiesConfiguredStaysSilent verifies that a
+// deployment with server.trusted_proxies configured never fires the warning,
+// even when forwarded headers arrive.
+func TestClientIPMiddleware_TrustedProxiesConfiguredStaysSilent(t *testing.T) {
+	warnState := interceptUntrustedProxyWarn(t)
+
+	trusted := []string{"10.0.0.0/8"}
+	mw := clientIPMiddleware(trusted, mustTrustedProxies(t, trusted...))
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "10.0.0.1:12345"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7")
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+
+	if got, _ := warnState(); got != 0 {
+		t.Errorf("configured trusted proxies: expected no warning, got %d", got)
 	}
 }
 

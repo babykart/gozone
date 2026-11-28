@@ -9,12 +9,39 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
 
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
+)
+
+// untrustedProxyWarnMsg is the deployment hint logged once per process when
+// forwarded headers arrive while server.trusted_proxies is empty: header
+// seen, the empty-list cause, the consequence (all clients share the proxy
+// address: per-IP rate limits collapse site-wide, logs and login_attempts
+// record one IP) and the complete fix — trusted_proxies AND a proxy that
+// sends X-Forwarded-For, because X-Real-Ip alone is never honoured by the
+// resolution path.
+const untrustedProxyWarnMsg = "forwarded headers (X-Forwarded-For/X-Real-Ip) seen while server.trusted_proxies is empty: all clients share the proxy address, per-IP rate limits and audit logs collapse to one IP; set server.trusted_proxies to the proxy CIDR range(s) and have the proxy send X-Forwarded-For (X-Real-Ip alone is not honoured)"
+
+var (
+	// warnUntrustedProxyOnce gates the deployment hint to a single log line
+	// per process: the condition (forwarded headers seen while
+	// server.trusted_proxies is empty) recurs on every request behind an
+	// unconfigured reverse proxy, and one warn is enough to surface it. It is
+	// a pointer so tests can swap in a fresh Once without copying the noCopy
+	// lock (go vet).
+	warnUntrustedProxyOnce = &sync.Once{}
+	// warnUntrustedProxy is a variable so tests can intercept the emission
+	// and capture the message; the real implementation logs it as-is. The
+	// fail-closed IP resolution itself is unchanged — this is a hint, not a
+	// behavior change.
+	warnUntrustedProxy = func(msg string) {
+		logger.Warn(msg)
+	}
 )
 
 // requestLogger logs each HTTP request. It uses r.URL.Path instead of
@@ -54,9 +81,26 @@ func requestLogger(next http.Handler) http.Handler {
 // takes strings) and prefixes their parsed form — both come from
 // config.ParseTrustedProxies, called once in runServer, so no parsing
 // happens here.
+//
+// When trusted_proxies is empty, a request carrying X-Forwarded-For or
+// X-Real-Ip almost certainly means GoZone sits behind an unconfigured
+// reverse proxy: the fail-closed resolution then keys every client on the
+// proxy's address, collapsing the per-IP login/API rate limits site-wide and
+// recording a single IP in logs and login_attempts. That misconfiguration is
+// silent, so the middleware fires a one-time-per-process warn
+// (warnUntrustedProxyOnce) describing the consequence and the fix. The IP
+// resolution itself is unchanged — the forwarded headers are still ignored.
 func clientIPMiddleware(trustedProxies []string, prefixes []netip.Prefix) func(http.Handler) http.Handler {
 	if len(trustedProxies) == 0 {
-		return chimw.ClientIPFromRemoteAddr
+		return func(h http.Handler) http.Handler {
+			remote := chimw.ClientIPFromRemoteAddr(h)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-Ip") != "" {
+					warnUntrustedProxyOnce.Do(func() { warnUntrustedProxy(untrustedProxyWarnMsg) })
+				}
+				remote.ServeHTTP(w, r)
+			})
+		}
 	}
 
 	return func(h http.Handler) http.Handler {
