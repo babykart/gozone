@@ -43,7 +43,7 @@ The default for keys created before scopes existed is `api:write`.
 
 ## Rate Limiting
 
-API requests are rate-limited to **100 requests per minute** per API key. Exceeding the limit returns HTTP 429 with a `Retry-After` header and the standard error envelope (`code: RATE_LIMITED`).
+API requests are rate-limited to a default of **100 requests per minute per API key** (`rate_limits.api_per_key_per_minute`) and **300 requests per minute per source IP** (`rate_limits.api_per_ip_per_minute`, counted before authentication); REST and MCP share the same limiters. Exceeding the limit returns HTTP 429 with a `Retry-After` header and the standard error envelope (`code: RATE_LIMITED`).
 
 ## Zone Identifiers
 
@@ -408,7 +408,7 @@ scalar statistics only.
 | Method | Path | Response |
 |--------|------|----------|
 | `GET` | `/health` | `{"status":"ok"}` |
-| `GET` | `/health/ready` | Dependency check (DB ping + uncached PowerDNS call); returns 503 while either dependency is down. Rate-limited to 120 requests/minute per source IP (429 with `Retry-After` beyond) — keep probe intervals at or above a few seconds. |
+| `GET` | `/health/ready` | Dependency check (DB ping + uncached PowerDNS call); returns 503 while either dependency is down. Default 120 requests/minute per source IP (`rate_limits.health_ready_per_minute`; 429 with `Retry-After` beyond) — keep probe intervals at or above a few seconds. |
 | `GET` | `/health/live` | Liveness probe (constant response, no dependency checks, not rate-limited) |
 ## MCP (AI agents)
 

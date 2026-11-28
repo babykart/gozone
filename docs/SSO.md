@@ -32,8 +32,9 @@ GoZone implements the **OIDC Authorization Code flow with PKCE (S256)**:
 > [Provider notes](#provider-notes).
 
 The OIDC login and callback endpoints are rate-limited by a dedicated
-30/min per-IP budget (namespace `sso:ip:`, enforced twice: in-process limiter
-plus cluster-wide counterpart). This is flood control only — the `state`
+per-IP budget — default 30/min per IP (`rate_limits.sso_per_ip_per_minute`),
+namespace `sso:ip:`, enforced twice: in-process limiter
+plus cluster-wide counterpart. This is flood control only — the `state`
 parameter is AES-256-GCM encrypted, bound to the browser and single-use, so
 brute-forcing it is infeasible. The budget is separate from `/login`'s:
 SSO traffic behind a shared egress address cannot exhaust password-login

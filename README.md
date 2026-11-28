@@ -190,7 +190,7 @@ An admin/operator password reset (`UpdateUser`, `gozone user reset-password`) fl
 
 ### Login Lockout (brute-force protection)
 
-`/login` is always protected by an in-memory per-IP rate limiter (5/min). The knobs below add defence-in-depth against credential-stuffing and distributed brute-force:
+`/login` is always protected by an in-memory per-IP rate limiter (default 5/min, configurable via `rate_limits.login_per_ip_per_minute`). The knobs below add defence-in-depth against credential-stuffing and distributed brute-force:
 
 | YAML Path | Environment Variable | Default | Description |
 |-----------|---------------------|---------|-------------|
@@ -200,7 +200,7 @@ An admin/operator password reset (`UpdateUser`, `gozone user reset-password`) fl
 | `login_lock.username_global_rate_limit_per_minute` | `GOZONE_LOGIN_USERNAME_GLOBAL_RATE_PER_MINUTE` | `60` | Cluster-wide ceiling on login attempts per minute per attempted username across **all** source IPs — the distributed-brute-force cap, shared across instances. Complements the per-pair limit; `0` disables. |
 | `login_lock.attempts_retention_hours` | `GOZONE_LOGIN_ATTEMPTS_RETENTION_HOURS` | `24` | How long a login attempt is kept in the `login_attempts` audit table before being purged. |
 
-The client IP is resolved through chi's `ClientIPFrom*` middleware: by default `ClientIPFromRemoteAddr` (TCP source only, fail-closed against XFF/Real-IP spoofing). When `server.trusted_proxies` is configured with a list of CIDR ranges, the middleware switches to `ClientIPFromXFF` and walks XFF right-to-left until the first non-trusted hop. Leave `trusted_proxies` empty when GoZone is directly reachable on the public Internet — an attacker in direct access cannot rotate `X-Forwarded-For` to bypass the rate-limit.
+The client IP is resolved through chi's `ClientIPFrom*` middleware: by default `ClientIPFromRemoteAddr` (TCP source only, fail-closed against XFF/Real-IP spoofing). When `server.trusted_proxies` is configured with a list of CIDR ranges, the middleware switches to `ClientIPFromXFF` and walks XFF right-to-left until the first non-trusted hop. Leave `trusted_proxies` empty when GoZone is directly reachable on the public Internet — an attacker in direct access cannot rotate `X-Forwarded-For` to bypass the rate-limit. The `/login` per-IP ceiling is configured under `rate_limits` (see [Rate Limits](#rate-limits)); the username pair and global ceilings retain the `login_lock` keys above.
 
 All three authentication failure paths — unknown username, wrong password, locked account — return the **same** redirect target (`/login?error=invalid_credentials`) and the same generic banner ("Invalid username or password."). The mapping is centralised in `loginErrorMessages` so the raw query code cannot leak into the rendered template, closing the account-enumeration channel that a different error message (e.g. `account_locked`) would otherwise expose. The constant-time dummy bcrypt compare on unknown users covers the timing channel; per-IP, per-pair, per-username and persistent account lockouts cover the rate channel.
 
@@ -277,6 +277,22 @@ gozone user reset-password admin --password 's3cret!'
 ```
 
 Like `unlock`, the reset attempts a `reset_password_cli` entry in `activity_logs` with `user_id = NULL` (the actor is the shell operator, identified as `user@host`) once the password change has committed, so the audit trail records the intervention. The audit write is best-effort: a failure logs a warning and leaves the reset itself untouched.
+
+### Rate Limits
+
+Per-minute HTTP rate-limit ceilings. Every value must be at least 1 — `0` or a negative value fails startup. The login, change-password and SSO ceilings are enforced twice (an in-process limiter in front, plus a cluster-wide mirror on the shared `rate_limit_counters` table); the API and readiness ceilings are per-instance anti-flood throttles.
+
+| YAML Path | Environment Variable | Default | Description |
+|-----------|---------------------|---------|-------------|
+| `rate_limits.api_per_key_per_minute` | `GOZONE_RATE_LIMITS_API_PER_KEY_PER_MINUTE` | `100` | Authenticated API requests per API key. REST and MCP share the same limiter instances. |
+| `rate_limits.api_per_ip_per_minute` | `GOZONE_RATE_LIMITS_API_PER_IP_PER_MINUTE` | `300` | API requests per source IP, counted before authentication so a key-rotation flood is refused before any API-key database lookup. |
+| `rate_limits.login_per_ip_per_minute` | `GOZONE_RATE_LIMITS_LOGIN_PER_IP_PER_MINUTE` | `5` | Login attempts per source IP. |
+| `rate_limits.change_password_pair_per_minute` | `GOZONE_RATE_LIMITS_CHANGE_PASSWORD_PAIR_PER_MINUTE` | `5` | Change-password attempts per (user, IP) pair — one user's retry burst cannot 429 another user behind the same NAT address. |
+| `rate_limits.change_password_user_per_minute` | `GOZONE_RATE_LIMITS_CHANGE_PASSWORD_USER_PER_MINUTE` | `30` | Change-password attempts per user across all source IPs (the distributed current-password-guessing cap). |
+| `rate_limits.sso_per_ip_per_minute` | `GOZONE_RATE_LIMITS_SSO_PER_IP_PER_MINUTE` | `30` | OIDC login/callback hits per source IP. One SSO sign-in costs two route hits (redirect + callback), so a value below 2 breaks the sign-in pair. |
+| `rate_limits.health_ready_per_minute` | `GOZONE_RATE_LIMITS_HEALTH_READY_PER_MINUTE` | `120` | Unauthenticated `/health/ready` probes per source IP. Keep at or above the deployment's probe traffic — a lower value (e.g. several pods' kubelet probes aggregating behind one node IP) can mark healthy pods unhealthy. |
+
+Config files are decoded strictly (unknown keys fail startup), so older binaries reject a config carrying this section: remove the `rate_limits` block before downgrading.
 
 ### Admin User (initial seed)
 
@@ -363,7 +379,7 @@ GoZone keeps durable auth/security state in the shared database and coordinates 
 **Cluster-wide (shared via the database)** — identical on every instance, enforced consistently regardless of which instance handles a request:
 
 - Users, roles, enable/disable and lock state; the persistent brute-force lockout (`locked_until`, `failed_login_attempts`) and manual admin locks (`manual_lock_until`).
-- **Login rate limiting** — three limiter families protect `/login`: per-IP (`5/min`), per-(username, IP) pair (`login_lock.username_rate_limit_per_minute`) and the global per-username ceiling across all source IPs (`login_lock.username_global_rate_limit_per_minute`). Every family is enforced twice — an in-process limiter in front as a cheap flood gate, plus a cluster-wide counterpart backed by the shared `rate_limit_counters` table under namespaced bucket keys (`login:ip:` / `login:pair:` / `login:user:`, so a crafted username can never collide with another family's bucket). The OIDC login/callback endpoints draw from their **own** dedicated per-IP budget (`sso:ip:`, `30/min`, enforced twice like the login families): one SSO sign-in costs two route hits, and SSO traffic behind a shared egress address must not exhaust — nor be exhausted by — the password-login budget. Every replica draws from the same per-minute budget, so the ceiling does not scale with the instance count; the database counter is the authoritative budget. Window boundaries derive from each instance's clock, so small clock skew between replicas can shift a boundary slightly (the budget itself stays shared).
+- **Login rate limiting** — three limiter families protect `/login`: per-IP (default `5/min`, `rate_limits.login_per_ip_per_minute`), per-(username, IP) pair (`login_lock.username_rate_limit_per_minute`) and the global per-username ceiling across all source IPs (`login_lock.username_global_rate_limit_per_minute`). Every family is enforced twice — an in-process limiter in front as a cheap flood gate, plus a cluster-wide counterpart backed by the shared `rate_limit_counters` table under namespaced bucket keys (`login:ip:` / `login:pair:` / `login:user:`, so a crafted username can never collide with another family's bucket). The OIDC login/callback endpoints draw from their **own** dedicated per-IP budget (`sso:ip:`, default `30/min`, `rate_limits.sso_per_ip_per_minute`, enforced twice like the login families): one SSO sign-in costs two route hits, and SSO traffic behind a shared egress address must not exhaust — nor be exhausted by — the password-login budget. Every replica draws from the same per-minute budget, so the ceiling does not scale with the instance count; the database counter is the authoritative budget. Window boundaries derive from each instance's clock, so small clock skew between replicas can shift a boundary slightly (the budget itself stays shared).
 - Password policy, password history and password expiry.
 - Session idle/absolute lifetime (the `sessions` table) and JWT revocation (`tokens_valid_after`, plus the per-`jti` `revoked_tokens` table).
 - API keys, activity/login-attempt audit, and OIDC account linking (`external_identities`).
@@ -372,7 +388,7 @@ GoZone keeps durable auth/security state in the shared database and coordinates 
 
 **Per-node (in-memory, NOT shared across instances):**
 
-- **Anti-flood throttles** — API per-IP (`300/min`), API per-key (`100/min`) and readiness-probe (`120/min`) rate limiting. The effective ceiling scales with the instance count: with *N* instances a single client can sustain up to roughly *N×* the configured rate (one fresh bucket per instance). These are flood throttles rather than security budgets, and the readiness limiter in particular must not depend on the database it probes; login limiting (above) and account lockout cap the security-relevant traffic regardless of instance count.
+- **Anti-flood throttles** — API per-IP (default `300/min`, `rate_limits.api_per_ip_per_minute`), API per-key (default `100/min`, `rate_limits.api_per_key_per_minute`) and readiness-probe (default `120/min`, `rate_limits.health_ready_per_minute`) rate limiting. The effective ceiling scales with the instance count: with *N* instances a single client can sustain up to roughly *N×* the configured rate (one fresh bucket per instance). These are flood throttles rather than security budgets, and the readiness limiter in particular must not depend on the database it probes; login limiting (above) and account lockout cap the security-relevant traffic regardless of instance count.
 - **Session-tracker cache** — an in-memory cache coarsens idle/absolute writes, so cross-instance inactivity detection lags by at most ~1 minute; it always falls back to the shared `sessions` table, so the limit itself is still cluster-wide.
 
 **Mitigations for stricter per-client guarantees:** enable session affinity ("sticky sessions") at the load balancer — hashing on the `gozone_session` cookie routes a given client to one instance, restoring single-node accounting for the per-node anti-flood throttles. This reduces horizontal spreading for that traffic, so weigh it against your load-balancing goals.

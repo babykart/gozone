@@ -226,9 +226,9 @@ Client ──POST /api/v1/zones──► chi Router
 ```
 Browser ──POST /login──► chi Router
                           │
-                          ▼ per-IP RateLimiter (5/min, AND-compounded)
-                          ▼ per-(username, IP) pair RateLimiter (5/min)
-                          ▼ global per-username RateLimiter (60/min, all IPs)
+                          ▼ per-IP RateLimiter (default 5/min, AND-compounded)
+                          ▼ per-(username, IP) pair RateLimiter (default 5/min)
+                          ▼ global per-username RateLimiter (default 60/min, all IPs)
                           ▼ CSRF middleware
                           ▼ Auth → LoginHandler
                           │
@@ -454,7 +454,7 @@ APIKeyAuth middleware
   │                                                tracker), the column is
   │                                                informational; skipped when a
   │                                                control above refused
-  ├── RateLimiter per API key (100/min)
+  ├── RateLimiter per API key (default 100/min)
   └── context.WithValue(UserContextKey, user) + context.WithValue(APIKeyScopeContextKey, scope)
 
 RequireWriteScope (on /api/v1, after the per-key limiter)
@@ -472,7 +472,7 @@ budget is identical on every replica):
 
 | Layer | Backend | Limit | Scope |
 |-------|---------|-------|-------|
-| Per-IP | In-memory token bucket + DBRateLimiter | 5/min | Resolved client IP (`chimw.GetClientIP(ctx)`), key `login:ip:<ip>` |
+| Per-IP | In-memory token bucket + DBRateLimiter | 5/min (default, `rate_limits.login_per_ip_per_minute`) | Resolved client IP (`chimw.GetClientIP(ctx)`), key `login:ip:<ip>` |
 | Per-(username, IP) pair | In-memory token bucket + DBRateLimiter | 5/min (configurable) | Lowercased attempted username + client IP, key `login:pair:<len>:<user>\|<ip>` |
 | Global per-username | In-memory token bucket + DBRateLimiter | 60/min (configurable, 0 disables) | Lowercased attempted username across ALL source IPs, key `login:user:<user>` |
 
@@ -763,8 +763,8 @@ This split exists because the web UI drives a *merge* workflow (existing + user 
 
 The login endpoint is protected by three rate-limit families plus the
 persistent lockout, all of which must allow:
-1. **Per-IP rate limiter** — 5/min, in-process token bucket keyed on the resolved client IP (fail-closed against XFF spoofing via chi's `ClientIPFrom*`), mirrored cluster-wide by a DBRateLimiter; key `login:ip:<ip>`
-2. **Per-(username, IP) pair rate limiter** — 5/min, in-process token bucket keyed on the lowercased attempted username AND the client IP (key `login:pair:<len>:<user>|<ip>`), mirrored cluster-wide. Pair keying stops one attacker IP from exhausting the shared bucket and 429-ing the legitimate owner of a targeted account for everyone.
+1. **Per-IP rate limiter** — default 5/min (`rate_limits.login_per_ip_per_minute`), in-process token bucket keyed on the resolved client IP (fail-closed against XFF spoofing via chi's `ClientIPFrom*`), mirrored cluster-wide by a DBRateLimiter; key `login:ip:<ip>`
+2. **Per-(username, IP) pair rate limiter** — default 5/min, in-process token bucket keyed on the lowercased attempted username AND the client IP (key `login:pair:<len>:<user>|<ip>`), mirrored cluster-wide. Pair keying stops one attacker IP from exhausting the shared bucket and 429-ing the legitimate owner of a targeted account for everyone.
 3. **Global per-username ceiling** — 60/min (configurable, `login_lock.username_global_rate_limit_per_minute`, 0 disables), in-process token bucket keyed on the lowercased attempted username across ALL source IPs (`login:user:<user>`), mirrored cluster-wide; the distributed-brute-force cap.
 4. **Persistent per-account lockout** — `users.failed_login_attempts` and `users.locked_until` columns; locked accounts are rejected before any bcrypt work (no timing side channel)
 

@@ -144,6 +144,35 @@ login_lock:
   username_global_rate_limit_per_minute: 60
   attempts_retention_hours: 24
 
+# HTTP rate-limit ceilings, in requests per minute. Every value must be at
+# least 1 — 0 or a negative value fails startup. The login, change-password
+# and SSO ceilings are enforced twice (an in-process limiter in front, plus a
+# cluster-wide mirror on the shared rate_limit_counters table); the API and
+# readiness ceilings are per-instance anti-flood throttles.
+rate_limits:
+  # Authenticated API requests per API key. REST and MCP share the same
+  # limiter instances.
+  api_per_key_per_minute: 100
+  # API requests per source IP, counted BEFORE authentication so a
+  # key-rotation flood is refused before any API-key database lookup.
+  api_per_ip_per_minute: 300
+  # Login attempts per source IP.
+  login_per_ip_per_minute: 5
+  # Change-password attempts per (user, IP) pair — one user's retry burst
+  # cannot 429 another user behind the same NAT address.
+  change_password_pair_per_minute: 5
+  # Change-password attempts per user across ALL source IPs (the distributed
+  # current-password-guessing cap).
+  change_password_user_per_minute: 30
+  # OIDC login/callback hits per source IP. One SSO sign-in costs two route
+  # hits (redirect + callback), so a value below 2 breaks the sign-in pair.
+  sso_per_ip_per_minute: 30
+  # Unauthenticated /health/ready probes per source IP. Keep this at or above
+  # the deployment's probe traffic: a value below it (e.g. several pods'
+  # kubelet probes aggregating behind one node IP) can mark healthy pods
+  # unhealthy.
+  health_ready_per_minute: 120
+
 logging:
   # debug, info, warn or error. Overridable at runtime with GOZONE_LOG_LEVEL —
   # the one-liner way to raise the level during an incident on a containerised
