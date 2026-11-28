@@ -636,6 +636,61 @@ func TestApplyTemplateToZone_ActivityLogged(t *testing.T) {
 	}
 }
 
+// TestApplyTemplateToZone_AuditSnapshots pins the apply-template audit
+// enrichment: the activity row carries a bounded before-image of the RRSets
+// the template touches (old_value), the post-merge image of the written
+// RRSets (new_value), and details naming the template by its label.
+func TestApplyTemplateToZone_AuditSnapshots(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			w.Write([]byte(`{"rrsets":[
+				{"name":"example.com.","type":"TXT","ttl":3600,"records":[{"content":"\"v=spf1 mx ~all\""}]}
+			]}`)) // #nosec G104 -- test helper
+			return
+		}
+		if r.Method == http.MethodPatch {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	defer srv.Close()
+
+	userID := seedUserWithHash(t, h, "templateuser", "pass", "admin")
+
+	templateID := seedTemplate(t, h, "audit-tmpl", "")
+	seedTemplateRecord(t, h, templateID, "@", "TXT", "v=spf1 include:_spf.example.com ~all", 3600)
+
+	user := &models.User{ID: userID, Username: "templateuser", Role: "admin"}
+	body := "template_id=" + strconv.FormatInt(templateID, 10)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/example.com./apply-template", strings.NewReader(body))
+	r.SetPathValue("zone_id", "example.com.")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, user)
+	h.ApplyTemplateToZone(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+
+	var details, oldValue, newValue string
+	if err := h.DB.QueryRow("SELECT details, old_value, new_value FROM activity_logs WHERE action='apply_template' AND zone_id='example.com.'").Scan(&details, &oldValue, &newValue); err != nil {
+		t.Fatalf("read apply_template audit row: %v", err)
+	}
+	if !strings.Contains(details, "audit-tmpl") {
+		t.Errorf("details must name the template label, got %q", details)
+	}
+	if !strings.Contains(oldValue, "v=spf1 mx ~all") {
+		t.Errorf("old_value must snapshot the pre-existing TXT record, got %q", oldValue)
+	}
+	if !strings.Contains(newValue, "v=spf1 mx ~all") || !strings.Contains(newValue, "_spf.example.com") {
+		t.Errorf("new_value must carry the merged TXT image (existing + template), got %q", newValue)
+	}
+}
+
 func TestSeedBuiltinTemplates(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())

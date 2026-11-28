@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -38,9 +37,10 @@ import (
 //     removed.
 //
 // Both modes fetch the pre-import zone state under the lock (the before-image)
-// and audit a bounded snapshot of the affected RRSets — capped at
-// importBeforeImageMaxSets entries and importBeforeImageMaxBytes bytes, with
-// the truncation noted in the activity details.
+// and audit bounded before/after snapshots of the affected RRSets — capped at
+// auditSnapshotMaxSets entries and auditSnapshotMaxBytes bytes (see
+// rrsetsBeforeImage/rrsetsAfterImage in records.go), with any truncation noted
+// in the activity details.
 func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 	zoneID := r.PathValue("zone_id")
 
@@ -136,7 +136,7 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	oldValue, affected, shown := importBeforeImage(existing, rrsets)
+	oldValue, affected, shown := rrsetsBeforeImage(existing, rrsets)
 
 	mode := r.FormValue("mode")
 	if mode != "replace" {
@@ -173,15 +173,21 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 	// 10 MiB import can carry thousands of RRSets, and each row was its own
 	// implicit transaction — on SQLite (one connection) that serialized the
 	// whole application behind the loop and drowned the zone's activity view.
+	// The after-image snapshots the exact post-merge payload PowerDNS
+	// received, under the same bounds as the before-image.
 	recordCount := 0
 	for _, rs := range rrsets {
 		recordCount += len(rs.Records)
 	}
+	newValue, newShown := rrsetsAfterImage(patch)
 	details := fmt.Sprintf("Imported %d RRSets (%d records) from %s zone file (%s mode)", len(rrsets), recordCount, strings.ToUpper(format), mode)
 	if shown < affected {
 		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", shown, affected)
 	}
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "import_zone", Details: details, OldValue: oldValue}); err != nil {
+	if newShown < len(patch) {
+		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+	}
+	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "import_zone", Details: details, OldValue: oldValue, NewValue: newValue}); err != nil {
 		logger.Error("failed to log import_zone activity", "zone_id", zoneID, "error", err)
 	}
 
@@ -222,68 +228,6 @@ func buildImportMergePatch(rrsets, existing []models.RRSet) ([]models.RRSet, err
 	}
 
 	return finalizeBatchRRSets(mergedMap, nil, true)
-}
-
-const (
-	// importBeforeImageMaxSets caps how many RRSets of the pre-import zone
-	// state are snapshotted into the audit row's old_value.
-	importBeforeImageMaxSets = 100
-	// importBeforeImageMaxBytes caps the serialized size of that snapshot so
-	// a huge import cannot blow up the activity_logs row.
-	importBeforeImageMaxBytes = 48 * 1024
-)
-
-// importBeforeImage builds the bounded audit snapshot of the pre-import zone
-// state: the JSON-array serialization (single-encoded) of the existing RRSets
-// whose canonical key matches an imported key. It stops before exceeding
-// EITHER importBeforeImageMaxSets entries OR importBeforeImageMaxBytes
-// serialized bytes (accounting for the JSON array framing: 2 + sum(len) +
-// (n-1)), so the result is always valid JSON. It returns the snapshot ("" when
-// nothing fits), the number of affected existing RRSets, and how many were
-// included.
-func importBeforeImage(existing, imported []models.RRSet) (oldValue string, affected, shown int) {
-	importedKeys := make(map[string]struct{}, len(imported))
-	for i := range imported {
-		importedKeys[dnsops.RRSetKey(imported[i].Name, imported[i].Type)] = struct{}{}
-	}
-
-	var snaps []json.RawMessage
-	total := 2 // "[" + "]"
-	capped := false
-	for i := range existing {
-		key := dnsops.RRSetKey(existing[i].Name, existing[i].Type)
-		if _, ok := importedKeys[key]; !ok {
-			continue
-		}
-		affected++
-		if capped || len(snaps) >= importBeforeImageMaxSets {
-			// A cap is reached: stop including snapshots but keep counting
-			// the affected RRSets, so the details can report the real total.
-			continue
-		}
-		snap := rrsetSnapshot(&existing[i])
-		if snap == "" {
-			continue // defensive: never place an invalid/empty element
-		}
-		size := len(snap)
-		if len(snaps) > 0 {
-			size++ // "," separator
-		}
-		if total+size > importBeforeImageMaxBytes {
-			capped = true
-			continue
-		}
-		snaps = append(snaps, json.RawMessage(snap))
-		total += size
-	}
-	if len(snaps) == 0 {
-		return "", affected, 0
-	}
-	data, err := json.Marshal(snaps)
-	if err != nil {
-		return "", affected, 0
-	}
-	return string(data), affected, len(snaps)
 }
 
 func detectFormat(filename string) string {

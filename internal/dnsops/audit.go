@@ -24,7 +24,7 @@ type auditExecer interface {
 // NewValue are optional: an empty ZoneID is written as NULL (the activity is
 // not zone-scoped), and OldValue/NewValue default to "" when omitted.
 type ActivityEntry struct {
-	UserID   int64
+	UserID   int64  // 0 → NULL: system actor (background job, CLI operator)
 	ZoneID   string // optional; "" → NULL
 	Action   string
 	Details  string
@@ -37,6 +37,11 @@ type ActivityEntry struct {
 // to the caller. Best-effort callers log it and continue; transactional
 // callers treat it as fatal and roll back (preserving the "no operation
 // without its audit trail" invariant).
+//
+// A zero UserID means the actor is the system itself (a background job or
+// the CLI operator) and is written as NULL — the same convention the CLI
+// uses for its operator entries, and the only honest value: 0 is not a
+// valid user id and would violate the user_id foreign key.
 //
 // The row must outlive the request that produced it: a client disconnect
 // right after a successful mutation cancels the request context, and
@@ -58,9 +63,13 @@ func LogActivity(ctx context.Context, db auditExecer, e ActivityEntry) error {
 	if e.ZoneID != "" {
 		zoneID = e.ZoneID
 	}
+	var userID any
+	if e.UserID != 0 {
+		userID = e.UserID
+	}
 	_, err := db.ExecContext(ctx,
 		"INSERT INTO activity_logs (user_id, zone_id, action, details, old_value, new_value) VALUES (?, ?, ?, ?, ?, ?)",
-		e.UserID, zoneID, e.Action, e.Details, e.OldValue, e.NewValue,
+		userID, zoneID, e.Action, e.Details, e.OldValue, e.NewValue,
 	)
 	return err
 }

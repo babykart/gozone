@@ -473,7 +473,8 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 	if vars["ZONE"] == "" {
 		vars["ZONE"] = zoneID
 	}
-	rrsets, err := h.substituteTemplateRecords(zoneID, h.templateLabelFor(r.Context(), templateID, templateIDStr), records, vars)
+	templateLabel := h.templateLabelFor(r.Context(), templateID, templateIDStr)
+	rrsets, err := h.substituteTemplateRecords(zoneID, templateLabel, records, vars)
 	if err != nil {
 		h.renderError(w, r, err.Error())
 		return
@@ -526,7 +527,25 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "apply_template", Details: fmt.Sprintf("Applied template %s", templateIDStr)}); err != nil {
+	// The audit row names the template by its label and carries bounded
+	// before/after snapshots of the touched RRSets: the pre-apply zone state
+	// for the template's keys and the post-merge write payload. The counts
+	// describe what PowerDNS actually received (after merge/dedup), matching
+	// the batch-create summary convention.
+	oldValue, oldAffected, oldShown := rrsetsBeforeImage(existing, rrsets)
+	newValue, newShown := rrsetsAfterImage(patch)
+	patchRecordCount := 0
+	for _, rr := range patch {
+		patchRecordCount += len(rr.Records)
+	}
+	details := fmt.Sprintf("Applied template %s: %d record(s) across %d record set(s)", templateLabel, patchRecordCount, len(patch))
+	if oldShown < oldAffected {
+		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
+	}
+	if newShown < len(patch) {
+		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+	}
+	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "apply_template", Details: details, OldValue: oldValue, NewValue: newValue}); err != nil {
 		logger.Error("failed to log activity", "error", err)
 	}
 	zoneRedirect(w, r, zoneID, "")

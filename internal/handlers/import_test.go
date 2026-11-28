@@ -75,10 +75,10 @@ www IN A 192.0.2.1
 	}
 }
 
-// TestImportZone_RFC2317ZoneRedirectEscaped is the M7 regression on the
-// import flow: the success redirect back to the zone view must
-// percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
-// the zone id into two path segments and 404 the follow-up GET.
+// TestImportZone_RFC2317ZoneRedirectEscaped is the RFC 2317 redirect
+// regression on the import flow: the success redirect back to the zone view
+// must percent-encode an RFC 2317 zone id — a raw "/" in the Location would
+// split the zone id into two path segments and 404 the follow-up GET.
 func TestImportZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, importPDNS())
@@ -2011,12 +2011,12 @@ func rrsetHasComment(rr *models.RRSet, want string) bool {
 }
 
 // importAuditRow reads the most recent import_zone audit row.
-func importAuditRow(t *testing.T, h *Handler) (details, oldValue string) {
+func importAuditRow(t *testing.T, h *Handler) (details, oldValue, newValue string) {
 	t.Helper()
-	if err := h.DB.QueryRow(`SELECT details, old_value FROM activity_logs WHERE action = 'import_zone' ORDER BY id DESC LIMIT 1`).Scan(&details, &oldValue); err != nil {
+	if err := h.DB.QueryRow(`SELECT details, old_value, new_value FROM activity_logs WHERE action = 'import_zone' ORDER BY id DESC LIMIT 1`).Scan(&details, &oldValue, &newValue); err != nil {
 		t.Fatalf("read import_zone audit row: %v", err)
 	}
-	return details, oldValue
+	return details, oldValue, newValue
 }
 
 // TestImportZone_MergeDefaultKeepsSibling pins the default merge mode: with
@@ -2059,12 +2059,15 @@ www IN A 5.6.7.8`
 		t.Errorf("merged www/A must preserve the existing 'ops' comment, got %+v", www.Comments)
 	}
 
-	details, oldValue := importAuditRow(t, h)
+	details, oldValue, newValue := importAuditRow(t, h)
 	if oldValue == "" {
 		t.Error("import_zone audit row must carry a before-image old_value")
 	}
 	if !strings.Contains(oldValue, "1.2.3.4") {
 		t.Errorf("old_value must snapshot the pre-import www/A record, got %q", oldValue)
+	}
+	if !strings.Contains(newValue, "1.2.3.4") || !strings.Contains(newValue, "5.6.7.8") {
+		t.Errorf("new_value must carry the post-merge www/A image (existing + imported), got %q", newValue)
 	}
 	if !strings.Contains(details, "merge") {
 		t.Errorf("details must name the merge mode, got %q", details)
@@ -2101,9 +2104,12 @@ www IN A 5.6.7.8`
 	}
 	assertRecordContents(t, www, []string{"5.6.7.8"})
 
-	details, oldValue := importAuditRow(t, h)
+	details, oldValue, newValue := importAuditRow(t, h)
 	if !strings.Contains(oldValue, "1.2.3.4") {
 		t.Errorf("old_value must snapshot the replaced www/A record, got %q", oldValue)
+	}
+	if !strings.Contains(newValue, "5.6.7.8") || strings.Contains(newValue, "1.2.3.4") {
+		t.Errorf("new_value must carry only the imported post-replace image, got %q", newValue)
 	}
 	if !strings.Contains(details, "replace") {
 		t.Errorf("details must name the replace mode, got %q", details)
@@ -2623,7 +2629,7 @@ www.example.com. IN A 5.6.7.8`
 	}
 	assertRecordContents(t, www, []string{"1.2.3.4", "5.6.7.8"})
 
-	_, oldValue := importAuditRow(t, h)
+	_, oldValue, _ := importAuditRow(t, h)
 	if oldValue == "" || !strings.Contains(oldValue, "1.2.3.4") {
 		t.Errorf("before-image must be captured through canonical key matching, got %q", oldValue)
 	}
@@ -2700,7 +2706,7 @@ func TestImportZone_BeforeImageBoundedAndExcludesUnaffected(t *testing.T) {
 	w := postImport(t, h, "example.com.", importBody("test.zone", "text/plain", bindContent, ""))
 	assertImportRedirect(t, w)
 
-	details, oldValue := importAuditRow(t, h)
+	details, oldValue, _ := importAuditRow(t, h)
 	if oldValue == "" {
 		t.Fatal("import_zone audit row must carry a before-image old_value")
 	}
@@ -2724,12 +2730,12 @@ func TestImportZone_BeforeImageBoundedAndExcludesUnaffected(t *testing.T) {
 	}
 }
 
-// --- importBeforeImage helper unit tests ------------------------------------
+// --- audit snapshot helper unit tests ----------------------------------------
 
-// beforeImageRRSet builds an A RRSet whose serialized snapshot has length
+// sizedSnapshotRRSet builds an A RRSet whose serialized snapshot has length
 // snapLen (achieved by padding the record content; plain 'x' bytes marshal
 // verbatim inside the JSON string, so snapshot size grows exactly with pad).
-func beforeImageRRSet(name string, snapLen int) models.RRSet {
+func sizedSnapshotRRSet(name string, snapLen int) models.RRSet {
 	rr := models.RRSet{
 		Name:    name,
 		Type:    "A",
@@ -2738,51 +2744,51 @@ func beforeImageRRSet(name string, snapLen int) models.RRSet {
 	}
 	pad := snapLen - len(rrsetSnapshot(&rr))
 	if pad < 0 {
-		panic("beforeImageRRSet: base snapshot larger than requested size")
+		panic("sizedSnapshotRRSet: base snapshot larger than requested size")
 	}
 	rr.Records[0].Content += strings.Repeat("x", pad)
 	if got := len(rrsetSnapshot(&rr)); got != snapLen {
-		panic(fmt.Sprintf("beforeImageRRSet: snapshot len = %d, want %d", got, snapLen))
+		panic(fmt.Sprintf("sizedSnapshotRRSet: snapshot len = %d, want %d", got, snapLen))
 	}
 	return rr
 }
 
-func assertBeforeImageJSON(t *testing.T, oldValue string, wantLen int) []map[string]interface{} {
+func assertAuditSnapshotJSON(t *testing.T, value string, wantLen int) []map[string]interface{} {
 	t.Helper()
 	var snapshot []map[string]interface{}
-	if err := json.Unmarshal([]byte(oldValue), &snapshot); err != nil {
-		t.Fatalf("before-image must decode as a JSON array of RRSet snapshots: %v", err)
+	if err := json.Unmarshal([]byte(value), &snapshot); err != nil {
+		t.Fatalf("audit snapshot must decode as a JSON array of RRSet snapshots: %v", err)
 	}
 	if len(snapshot) != wantLen {
-		t.Errorf("before-image has %d entries, want %d", len(snapshot), wantLen)
+		t.Errorf("audit snapshot has %d entries, want %d", len(snapshot), wantLen)
 	}
 	return snapshot
 }
 
-// TestImportBeforeImage_ByteBudgetJustUnder pins the byte budget: a single
+// TestRRsetsBeforeImage_ByteBudgetJustUnder pins the byte budget: a single
 // affected RRSet whose snapshot lands ~50 bytes under the budget is fully
 // included.
-func TestImportBeforeImage_ByteBudgetJustUnder(t *testing.T) {
+func TestRRsetsBeforeImage_ByteBudgetJustUnder(t *testing.T) {
 	t.Parallel()
-	existing := []models.RRSet{beforeImageRRSet("a.example.com.", importBeforeImageMaxBytes-50)}
+	existing := []models.RRSet{sizedSnapshotRRSet("a.example.com.", auditSnapshotMaxBytes-50)}
 	imported := []models.RRSet{{Name: "a.example.com.", Type: "A"}}
 
-	oldValue, affected, shown := importBeforeImage(existing, imported)
+	oldValue, affected, shown := rrsetsBeforeImage(existing, imported)
 	if affected != 1 || shown != 1 {
 		t.Fatalf("affected/shown = %d/%d, want 1/1", affected, shown)
 	}
-	assertBeforeImageJSON(t, oldValue, 1)
+	assertAuditSnapshotJSON(t, oldValue, 1)
 }
 
-// TestImportBeforeImage_ByteBudgetJustOver pins the byte budget stop: a
+// TestRRsetsBeforeImage_ByteBudgetJustOver pins the byte budget stop: a
 // single affected RRSet whose snapshot lands ~50 bytes over the budget fits
 // nothing — oldValue is "" but affected is still reported.
-func TestImportBeforeImage_ByteBudgetJustOver(t *testing.T) {
+func TestRRsetsBeforeImage_ByteBudgetJustOver(t *testing.T) {
 	t.Parallel()
-	existing := []models.RRSet{beforeImageRRSet("a.example.com.", importBeforeImageMaxBytes+50)}
+	existing := []models.RRSet{sizedSnapshotRRSet("a.example.com.", auditSnapshotMaxBytes+50)}
 	imported := []models.RRSet{{Name: "a.example.com.", Type: "A"}}
 
-	oldValue, affected, shown := importBeforeImage(existing, imported)
+	oldValue, affected, shown := rrsetsBeforeImage(existing, imported)
 	if affected != 1 || shown != 0 {
 		t.Fatalf("affected/shown = %d/%d, want 1/0", affected, shown)
 	}
@@ -2791,40 +2797,40 @@ func TestImportBeforeImage_ByteBudgetJustOver(t *testing.T) {
 	}
 }
 
-// TestImportBeforeImage_ByteBudgetPartialInclusion pins the framing math
+// TestRRsetsBeforeImage_ByteBudgetPartialInclusion pins the framing math
 // (2 + sum(len) + (n-1)): with three equal snapshots sized so two fit exactly
 // under the budget but the third would exceed it, the snapshot holds the
 // first two and stays valid JSON.
-func TestImportBeforeImage_ByteBudgetPartialInclusion(t *testing.T) {
+func TestRRsetsBeforeImage_ByteBudgetPartialInclusion(t *testing.T) {
 	t.Parallel()
-	perSnap := (importBeforeImageMaxBytes - 3) / 2 // two fit: 2 + 2*perSnap + 1 <= budget
+	perSnap := (auditSnapshotMaxBytes - 3) / 2 // two fit: 2 + 2*perSnap + 1 <= budget
 	existing := []models.RRSet{
-		beforeImageRRSet("r1.example.com.", perSnap),
-		beforeImageRRSet("r2.example.com.", perSnap),
-		beforeImageRRSet("r3.example.com.", perSnap),
+		sizedSnapshotRRSet("r1.example.com.", perSnap),
+		sizedSnapshotRRSet("r2.example.com.", perSnap),
+		sizedSnapshotRRSet("r3.example.com.", perSnap),
 	}
 	imported := []models.RRSet{
 		{Name: "r1.example.com.", Type: "A"},
 		{Name: "r2.example.com.", Type: "A"},
 		{Name: "r3.example.com.", Type: "A"},
 	}
-	if 2+3*perSnap+2 <= importBeforeImageMaxBytes {
-		t.Fatalf("test construction: three snapshots of %d bytes would fit, want them to exceed %d", perSnap, importBeforeImageMaxBytes)
+	if 2+3*perSnap+2 <= auditSnapshotMaxBytes {
+		t.Fatalf("test construction: three snapshots of %d bytes would fit, want them to exceed %d", perSnap, auditSnapshotMaxBytes)
 	}
 
-	oldValue, affected, shown := importBeforeImage(existing, imported)
+	oldValue, affected, shown := rrsetsBeforeImage(existing, imported)
 	if affected != 3 || shown != 2 {
 		t.Fatalf("affected/shown = %d/%d, want 3/2", affected, shown)
 	}
-	snapshot := assertBeforeImageJSON(t, oldValue, 2)
+	snapshot := assertAuditSnapshotJSON(t, oldValue, 2)
 	if len(snapshot) > 0 && snapshot[0]["name"] != "r1.example.com." {
 		t.Errorf("first included snapshot must be the first affected RRSet, got %v", snapshot[0]["name"])
 	}
 }
 
-// TestImportBeforeImage_CountCap pins the entry cap: 101 tiny affected RRSets
+// TestRRsetsBeforeImage_CountCap pins the entry cap: 101 tiny affected RRSets
 // yield exactly 100 included snapshots and the correct affected/shown counts.
-func TestImportBeforeImage_CountCap(t *testing.T) {
+func TestRRsetsBeforeImage_CountCap(t *testing.T) {
 	t.Parallel()
 	existing := make([]models.RRSet, 0, 101)
 	imported := make([]models.RRSet, 0, 101)
@@ -2839,11 +2845,73 @@ func TestImportBeforeImage_CountCap(t *testing.T) {
 		imported = append(imported, models.RRSet{Name: name, Type: "A"})
 	}
 
-	oldValue, affected, shown := importBeforeImage(existing, imported)
+	oldValue, affected, shown := rrsetsBeforeImage(existing, imported)
 	if affected != 101 || shown != 100 {
 		t.Fatalf("affected/shown = %d/%d, want 101/100", affected, shown)
 	}
-	assertBeforeImageJSON(t, oldValue, 100)
+	assertAuditSnapshotJSON(t, oldValue, 100)
+}
+
+// TestRRsetsAfterImage_CountCap pins the entry cap on the post-merge image:
+// 101 written RRSets yield exactly 100 included snapshots.
+func TestRRsetsAfterImage_CountCap(t *testing.T) {
+	t.Parallel()
+	rrsets := make([]models.RRSet, 0, 101)
+	for i := 0; i <= 100; i++ {
+		rrsets = append(rrsets, models.RRSet{
+			Name:    fmt.Sprintf("r%03d.example.com.", i),
+			Type:    "A",
+			TTL:     300,
+			Records: []models.RecordInfo{{Content: fmt.Sprintf("10.0.0.%d", i), Disabled: false}},
+		})
+	}
+
+	newValue, shown := rrsetsAfterImage(rrsets)
+	if shown != 100 {
+		t.Fatalf("shown = %d, want 100", shown)
+	}
+	assertAuditSnapshotJSON(t, newValue, 100)
+}
+
+// TestRRsetsAfterImage_ByteBudgetJustOver pins the byte budget on the
+// post-merge image: a single RRSet ~50 bytes over the budget fits nothing —
+// newValue is "" and shown is 0, so the caller reports the truncation.
+func TestRRsetsAfterImage_ByteBudgetJustOver(t *testing.T) {
+	t.Parallel()
+	rrsets := []models.RRSet{sizedSnapshotRRSet("a.example.com.", auditSnapshotMaxBytes+50)}
+
+	newValue, shown := rrsetsAfterImage(rrsets)
+	if shown != 0 {
+		t.Fatalf("shown = %d, want 0", shown)
+	}
+	if newValue != "" {
+		t.Errorf("nothing fits the budget: newValue must be empty, got %d bytes", len(newValue))
+	}
+}
+
+// TestRRsetsAfterImage_PrefixOnByteOverflow pins the stop-at-first-overflow
+// semantics: with three equal snapshots sized so two fit exactly under the
+// budget, the after-image is the two-entry prefix and stays valid JSON.
+func TestRRsetsAfterImage_PrefixOnByteOverflow(t *testing.T) {
+	t.Parallel()
+	perSnap := (auditSnapshotMaxBytes - 3) / 2 // two fit: 2 + 2*perSnap + 1 <= budget
+	rrsets := []models.RRSet{
+		sizedSnapshotRRSet("r1.example.com.", perSnap),
+		sizedSnapshotRRSet("r2.example.com.", perSnap),
+		sizedSnapshotRRSet("r3.example.com.", perSnap),
+	}
+	if 2+3*perSnap+2 <= auditSnapshotMaxBytes {
+		t.Fatalf("test construction: three snapshots of %d bytes would fit, want them to exceed %d", perSnap, auditSnapshotMaxBytes)
+	}
+
+	newValue, shown := rrsetsAfterImage(rrsets)
+	if shown != 2 {
+		t.Fatalf("shown = %d, want 2", shown)
+	}
+	snapshot := assertAuditSnapshotJSON(t, newValue, 2)
+	if len(snapshot) > 0 && snapshot[0]["name"] != "r1.example.com." {
+		t.Errorf("first included snapshot must be the first written RRSet, got %v", snapshot[0]["name"])
+	}
 }
 
 // (Key-matching coverage lives at handler level: mixed-case canonical keys in

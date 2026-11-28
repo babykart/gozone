@@ -106,6 +106,32 @@ func TestLogActivity_DetachedButBoundedAndValuePreserving(t *testing.T) {
 	}
 }
 
+// TestLogActivity_SystemActorWritesNullUser pins the system-actor
+// convention: UserID 0 (no authenticated user — background jobs and CLI
+// operator actions) is written as user_id NULL, never as the non-existent
+// user id 0.
+func TestLogActivity_SystemActorWritesNullUser(t *testing.T) {
+	db := testutil.NewTestDB(t)
+
+	if err := LogActivity(context.Background(), db, ActivityEntry{
+		ZoneID:  "gone.example.",
+		Action:  "revoke_group_zone_grant",
+		Details: "system actor",
+	}); err != nil {
+		t.Fatalf("LogActivity: %v", err)
+	}
+
+	var userID sql.NullInt64
+	if err := db.QueryRowContext(context.Background(),
+		"SELECT user_id FROM activity_logs WHERE action = 'revoke_group_zone_grant'",
+	).Scan(&userID); err != nil {
+		t.Fatalf("audit row not found: %v", err)
+	}
+	if userID.Valid {
+		t.Fatalf("system-actor entry must write user_id NULL, got %d", userID.Int64)
+	}
+}
+
 // TestLogActivity_DeadlineStillApplies proves the bound is real: with
 // auditWriteTimeout shaved to nothing the derived context is expired
 // synchronously, so the INSERT must fail with the deadline rather than hang.

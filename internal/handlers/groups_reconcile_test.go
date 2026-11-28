@@ -2,12 +2,16 @@ package handlers
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/babykart/gozone/internal/models"
 	"github.com/babykart/gozone/internal/testutil"
@@ -51,6 +55,39 @@ func groupZoneGrantCount(t *testing.T, h *Handler, zoneID string) int {
 		t.Fatalf("count grants: %v", err)
 	}
 	return n
+}
+
+// grantRevocationAudit is one activity_logs row written for a revoked
+// group-zone grant.
+type grantRevocationAudit struct {
+	zoneID  string
+	details string
+	userID  sql.NullInt64
+}
+
+// grantRevocationAudits returns every revoke_group_zone_grant activity row,
+// oldest first.
+func grantRevocationAudits(t *testing.T, h *Handler) []grantRevocationAudit {
+	t.Helper()
+	rows, err := h.DB.QueryContext(context.Background(),
+		"SELECT COALESCE(zone_id, ''), details, user_id FROM activity_logs WHERE action = 'revoke_group_zone_grant' ORDER BY id",
+	)
+	if err != nil {
+		t.Fatalf("query revoke audit rows: %v", err)
+	}
+	defer rows.Close()
+	var out []grantRevocationAudit
+	for rows.Next() {
+		var a grantRevocationAudit
+		if err := rows.Scan(&a.zoneID, &a.details, &a.userID); err != nil {
+			t.Fatalf("scan revoke audit row: %v", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate revoke audit rows: %v", err)
+	}
+	return out
 }
 
 func TestReconcileGroupZones_RemovesOrphanedGrants(t *testing.T) {
@@ -157,6 +194,122 @@ func TestReconcileGroupZones_MassOrphanRatioAborts(t *testing.T) {
 	if n := groupZoneGrantCount(t, h, "keep.example."); n != 1 {
 		t.Errorf("existing grant must survive, got %d rows", n)
 	}
+	if n := len(grantRevocationAudits(t, h)); n != 0 {
+		t.Errorf("an aborted pass must not journal any revocation, got %d audit rows", n)
+	}
+}
+
+// TestReconcileGroupZones_RevocationsAudited pins the audit trail for grant
+// revocations: every revoked (group, zone) grant must produce exactly one
+// revoke_group_zone_grant activity row naming the zone and the group, with a
+// NULL user_id (system actor — the reconciliation runs without an
+// authenticated user). Grants on zones that still exist must stay unaudited.
+// The final summary count is asserted through the returned deleted count
+// (the same value the summary log line carries; the test logger has no
+// capture hook).
+func TestReconcileGroupZones_RevocationsAudited(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("live.example."))
+	defer srv.Close()
+
+	gidOps := seedGroup(t, h, "ops", "")
+	gidDev := seedGroup(t, h, "dev", "")
+	seedGroupZoneGrant(t, h, gidOps, "live.example.")
+	// The same orphaned zone granted to two groups: revocation is per
+	// (zone, group) pair, so one audit row per revoked grant is expected,
+	// not one per reconciled zone.
+	seedGroupZoneGrant(t, h, gidOps, "gone.example.")
+	seedGroupZoneGrant(t, h, gidDev, "gone.example.")
+
+	deleted, err := h.ReconcileGroupZones(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileGroupZones: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 orphaned zone revoked, got %d", deleted)
+	}
+	if n := groupZoneGrantCount(t, h, "gone.example."); n != 0 {
+		t.Errorf("orphaned grants must be deleted, got %d rows", n)
+	}
+	if n := groupZoneGrantCount(t, h, "live.example."); n != 1 {
+		t.Errorf("grant for an existing zone must survive, got %d rows", n)
+	}
+
+	audits := grantRevocationAudits(t, h)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 revoke_group_zone_grant audit rows, got %d", len(audits))
+	}
+	wantGroups := map[int64]bool{gidOps: false, gidDev: false}
+	for _, a := range audits {
+		if a.zoneID != "gone.example." {
+			t.Errorf("audit row zone_id = %q, want %q", a.zoneID, "gone.example.")
+		}
+		if a.userID.Valid {
+			t.Errorf("system-actor audit row must have user_id NULL, got %d", a.userID.Int64)
+		}
+		if !strings.Contains(a.details, "gone.example.") {
+			t.Errorf("audit details must name the revoked zone, got %q", a.details)
+		}
+		matched := false
+		for gid := range wantGroups {
+			// The trailing " (" avoids matching a group id that is a
+			// prefix of another (e.g. "group id 1" inside "group id 12").
+			if strings.Contains(a.details, fmt.Sprintf("group id %d (", gid)) {
+				matched = true
+				wantGroups[gid] = true
+			}
+		}
+		if !matched {
+			t.Errorf("audit details must name the revoked group id, got %q", a.details)
+		}
+	}
+	for gid, seen := range wantGroups {
+		if !seen {
+			t.Errorf("no audit row named group id %d", gid)
+		}
+	}
+}
+
+// TestReconcileGroupZones_SmallSetWarnsAndAudits pins that a pass within the
+// small-set bound — always processed by the circuit breaker — still
+// journals every revoked grant. The pre-deletion warning is a logger.Warn
+// line and the test logger has no capture hook, so only the audit side is
+// asserted here.
+func TestReconcileGroupZones_SmallSetWarnsAndAudits(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("live.example."))
+	defer srv.Close()
+
+	gid := seedGroup(t, h, "ops", "")
+	seedGroupZoneGrant(t, h, gid, "live.example.")
+	seedGroupZoneGrant(t, h, gid, "gone-one.example.")
+	seedGroupZoneGrant(t, h, gid, "gone-two.example.")
+
+	deleted, err := h.ReconcileGroupZones(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileGroupZones: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("expected 2 orphaned zones revoked, got %d", deleted)
+	}
+
+	audits := grantRevocationAudits(t, h)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 revoke_group_zone_grant audit rows, got %d", len(audits))
+	}
+	zones := map[string]bool{}
+	for _, a := range audits {
+		if a.userID.Valid {
+			t.Errorf("system-actor audit row must have user_id NULL, got %d", a.userID.Int64)
+		}
+		zones[a.zoneID] = true
+	}
+	if !zones["gone-one.example."] || !zones["gone-two.example."] {
+		t.Errorf("audit rows must cover both revoked zones, got %v", zones)
+	}
+	if zones["live.example."] {
+		t.Error("the surviving grant must not be audited")
+	}
 }
 
 func TestReconcileGroupZones_NoGrantsIsNoop(t *testing.T) {
@@ -218,4 +371,206 @@ func TestEditGroupPage_PDNSUnreachableKeepsGrants(t *testing.T) {
 	if n := groupZoneGrantCount(t, h, "example.com."); n != 1 {
 		t.Errorf("grants must be untouched when PowerDNS is unreachable, got %d rows", n)
 	}
+}
+
+// TestReconcileGroupZones_LateGrantRevokedNextPass pins the second
+// interleaving the zone-wide DELETE had: a grant inserted after a pass's
+// enumeration must NOT be deleted unaudited by that pass — it survives and
+// is revoked (with its own audit row) by the next pass. It also pins that no
+// pass audits a revocation twice.
+func TestReconcileGroupZones_LateGrantRevokedNextPass(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("other.example."))
+	defer srv.Close()
+
+	gid := seedGroup(t, h, "ops", "")
+	seedGroupZoneGrant(t, h, gid, "gone.example.")
+
+	// Pass 1 revokes the grant and journals exactly one row.
+	deleted, err := h.ReconcileGroupZones(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile pass 1: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("pass 1: expected 1 orphaned zone reconciled, got %d", deleted)
+	}
+	if n := len(grantRevocationAudits(t, h)); n != 1 {
+		t.Fatalf("pass 1: expected 1 audit row, got %d", n)
+	}
+
+	// A grant lands after pass 1's enumeration (an admin re-added it while
+	// the zone was already gone upstream). Pass 1 must not have touched it:
+	// its zone-wide predecessor would have silently deleted it unaudited.
+	seedGroupZoneGrant(t, h, gid, "gone.example.")
+	if n := groupZoneGrantCount(t, h, "gone.example."); n != 1 {
+		t.Fatalf("late grant must survive the pass that did not enumerate it, got %d rows", n)
+	}
+
+	// Pass 2 revokes the late grant with its own audit row — no duplicate
+	// audit for the first revocation.
+	deleted, err = h.ReconcileGroupZones(context.Background())
+	if err != nil {
+		t.Fatalf("reconcile pass 2: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("pass 2: expected 1 orphaned zone reconciled, got %d", deleted)
+	}
+	audits := grantRevocationAudits(t, h)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audit rows total (one per revocation), got %d", len(audits))
+	}
+	if n := groupZoneGrantCount(t, h, "gone.example."); n != 0 {
+		t.Errorf("late grant must be revoked by pass 2, got %d rows", n)
+	}
+}
+
+// TestRevokeZoneGrant_Idempotent pins the per-grant delete gate: the first
+// call removes the row and reports true; a second call on the same pair
+// (another pass won the race between enumeration and delete) reports false
+// so the caller neither audits twice nor counts the zone as reconciled.
+func TestRevokeZoneGrant_Idempotent(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	gid := seedGroup(t, h, "ops", "")
+	seedGroupZoneGrant(t, h, gid, "gone.example.")
+
+	revoked, err := h.revokeZoneGrant(context.Background(), "gone.example.", gid)
+	if err != nil {
+		t.Fatalf("first revokeZoneGrant: %v", err)
+	}
+	if !revoked {
+		t.Fatal("first call on an existing grant must report revoked=true")
+	}
+	if n := groupZoneGrantCount(t, h, "gone.example."); n != 0 {
+		t.Fatalf("grant must be deleted after the first call, got %d rows", n)
+	}
+
+	revoked, err = h.revokeZoneGrant(context.Background(), "gone.example.", gid)
+	if err != nil {
+		t.Fatalf("second revokeZoneGrant: %v", err)
+	}
+	if revoked {
+		t.Error("second call on an already-revoked grant must report revoked=false")
+	}
+}
+
+// TestReconcileGroupZones_OverlappingPassesNoDoubleAudit stages the two
+// mid-pass interleavings at the exact race point (between grant enumeration
+// and the per-pair revocations) via the reconcileAfterEnumerationHook seam:
+//
+//  1. Pass A enumerates the orphaned zone's grants, then PAUSES. A second
+//     grant (another group) lands mid-pass, and pass B — sharing the same
+//     database — runs to completion: B enumerates BOTH grants, revokes and
+//     audits each once.
+//  2. Pass A resumes: every pair it enumerated is already gone, so its
+//     per-pair deletes yield RowsAffected==0, no audit row and a zero zone
+//     count — the loser of the race audits nothing.
+//
+// The zone-wide DELETE this replaced failed both properties: A would have
+// re-audited B's revocations, and the mid-pass grant would have been deleted
+// without any audit row.
+func TestReconcileGroupZones_OverlappingPassesNoDoubleAudit(t *testing.T) {
+	// Not t.Parallel: this test swaps the package-level test seam. The seam
+	// pointer is atomic, so parallel tests reading nil stay race-free.
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("other.example."))
+	defer srv.Close()
+
+	gidOps := seedGroup(t, h, "ops", "")
+	gidDev := seedGroup(t, h, "dev", "")
+	seedGroupZoneGrant(t, h, gidOps, "gone.example.")
+
+	var armed atomic.Bool
+	armed.Store(true)
+	paused := make(chan struct{})
+	release := make(chan struct{})
+	passADone := make(chan struct{})
+	var passBDeleted atomic.Int64
+	var passADeleted atomic.Int64
+
+	hook := func(ctx context.Context, zoneID string) {
+		// Fire once, for pass A only: pass B (run from inside this hook)
+		// must proceed without pausing again.
+		if !armed.CompareAndSwap(true, false) {
+			return
+		}
+		close(paused)
+		<-release
+
+		// Pass B shares pass A's database and PDNS mock — exactly what two
+		// overlapping reconciliations (hourly + admin page view) look like.
+		passB := &Handler{DB: h.DB, PDNS: h.PDNS}
+		n, err := passB.ReconcileGroupZones(ctx)
+		if err != nil {
+			t.Errorf("pass B: %v", err)
+		}
+		passBDeleted.Store(int64(n))
+	}
+	reconcileAfterEnumerationHook.Store(&hook)
+	defer reconcileAfterEnumerationHook.Store(nil)
+
+	go func() {
+		n, _ := h.ReconcileGroupZones(context.Background()) // #nosec G104 -- pass A; asserted below
+		passADeleted.Store(int64(n))
+		close(passADone)
+	}()
+
+	// Wait for pass A to reach the seam. No sleeps: the channel fires when
+	// pass A has enumerated the grant and is about to revoke it.
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("pass A never reached the post-enumeration seam")
+	}
+
+	// A grant for a second group lands while pass A is parked at the seam.
+	seedGroupZoneGrant(t, h, gidDev, "gone.example.")
+
+	// Release pass A: its hook runs pass B to completion first (B
+	// enumerates BOTH grants and revokes each with one audit row), then
+	// pass A resumes — every pair it enumerated is already gone.
+	close(release)
+
+	waitFor(t, func() bool {
+		select {
+		case <-passADone:
+			return groupZoneGrantCount(t, h, "gone.example.") == 0
+		default:
+			return false
+		}
+	}, "both overlapping passes to finish")
+
+	if n := passADeleted.Load(); n != 0 {
+		t.Errorf("pass A (race loser) must reconcile zero zones, got %d", n)
+	}
+	if n := passBDeleted.Load(); n != 1 {
+		t.Errorf("pass B (race winner) must count the zone reconciled once, got %d", n)
+	}
+
+	audits := grantRevocationAudits(t, h)
+	if len(audits) != 2 {
+		t.Fatalf("expected exactly 2 audit rows (one per revoked grant, all from pass B), got %d", len(audits))
+	}
+	for _, gid := range []int64{gidOps, gidDev} {
+		if !strings.Contains(audits[0].details, fmt.Sprintf("group id %d", gid)) &&
+			!strings.Contains(audits[1].details, fmt.Sprintf("group id %d", gid)) {
+			t.Errorf("audit rows must name revoked group id %d, got %+v", gid, audits)
+		}
+	}
+	if n := groupZoneGrantCount(t, h, "gone.example."); n != 0 {
+		t.Errorf("both grants must be revoked by pass B, got %d rows", n)
+	}
+}
+
+// waitFor polls cond until it holds or the deadline passes — a deterministic
+// bounded wait for goroutine completion without sleeps.
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
 }

@@ -520,16 +520,29 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 	// own implicit transaction, and a large batch serialized the whole
 	// application behind the loop on SQLite's single connection. The summary
 	// counts records after merge/dedup (what PowerDNS actually received)
-	// alongside the submitted row count.
+	// alongside the submitted row count. The before/after images are bounded
+	// snapshots of the touched RRSets: the pre-batch zone state for the
+	// submitted keys and the post-merge write payload.
 	batchRecordCount := 0
 	for _, rr := range merged {
 		batchRecordCount += len(rr.Records)
 	}
+	oldValue, oldAffected, oldShown := rrsetsBeforeImage(existing, rrsets)
+	newValue, newShown := rrsetsAfterImage(merged)
+	details := fmt.Sprintf("Created %d records across %d record sets (batch of %d rows)", batchRecordCount, len(merged), len(logEntries))
+	if oldShown < oldAffected {
+		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
+	}
+	if newShown < len(merged) {
+		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(merged))
+	}
 	if err := logActivity(r.Context(), h.DB, activityEntry{
-		UserID:  user.ID,
-		ZoneID:  zoneID,
-		Action:  "create_record",
-		Details: fmt.Sprintf("Created %d records across %d record sets (batch of %d rows)", batchRecordCount, len(merged), len(logEntries)),
+		UserID:   user.ID,
+		ZoneID:   zoneID,
+		Action:   "create_record",
+		Details:  details,
+		OldValue: oldValue,
+		NewValue: newValue,
 	}); err != nil {
 		logger.Error("failed to log create_record activity", "zone_id", zoneID, "error", err)
 	}
@@ -816,6 +829,108 @@ func finalizeBatchRRSets(merged map[string]*models.RRSet, pending map[string][]b
 // REST, web and MCP audits share one format.
 func rrsetSnapshot(rrset *models.RRSet) string {
 	return dnsops.RRSetSnapshot(rrset)
+}
+
+const (
+	// auditSnapshotMaxSets caps how many RRSets one audit before/after image
+	// snapshots into an activity_logs value column.
+	auditSnapshotMaxSets = 100
+	// auditSnapshotMaxBytes caps the serialized size of one audit
+	// before/after image so a huge write cannot blow up the activity_logs
+	// row.
+	auditSnapshotMaxBytes = 48 * 1024
+)
+
+// rrsetsBeforeImage builds the bounded audit snapshot of the pre-write zone
+// state: the JSON-array serialization (single-encoded) of the existing
+// RRSets whose canonical key matches an incoming key. It stops before
+// exceeding EITHER auditSnapshotMaxSets entries OR auditSnapshotMaxBytes
+// serialized bytes (accounting for the JSON array framing: 2 + sum(len) +
+// (n-1)), so the result is always valid JSON. It returns the snapshot (""
+// when nothing fits), the number of affected existing RRSets, and how many
+// were included.
+func rrsetsBeforeImage(existing, incoming []models.RRSet) (oldValue string, affected, shown int) {
+	incomingKeys := make(map[string]struct{}, len(incoming))
+	for i := range incoming {
+		incomingKeys[dnsops.RRSetKey(incoming[i].Name, incoming[i].Type)] = struct{}{}
+	}
+
+	var snaps []json.RawMessage
+	total := 2 // "[" + "]"
+	capped := false
+	for i := range existing {
+		key := dnsops.RRSetKey(existing[i].Name, existing[i].Type)
+		if _, ok := incomingKeys[key]; !ok {
+			continue
+		}
+		affected++
+		if capped || len(snaps) >= auditSnapshotMaxSets {
+			// A cap is reached: stop including snapshots but keep counting
+			// the affected RRSets, so the details can report the real total.
+			continue
+		}
+		snap := rrsetSnapshot(&existing[i])
+		if snap == "" {
+			continue // defensive: never place an invalid/empty element
+		}
+		size := len(snap)
+		if len(snaps) > 0 {
+			size++ // "," separator
+		}
+		if total+size > auditSnapshotMaxBytes {
+			capped = true
+			continue
+		}
+		snaps = append(snaps, json.RawMessage(snap))
+		total += size
+	}
+	if len(snaps) == 0 {
+		return "", affected, 0
+	}
+	data, err := json.Marshal(snaps)
+	if err != nil {
+		return "", affected, 0
+	}
+	return string(data), affected, len(snaps)
+}
+
+// rrsetsAfterImage builds the bounded audit snapshot of the post-merge write
+// payload: the JSON-array serialization of the RRSets sent to PowerDNS,
+// under the same entry/byte budget and framing math as the before-image (so
+// the result is always valid JSON). It returns the snapshot ("" when nothing
+// fits) and how many RRSets were included; the caller compares shown against
+// len(rrsets) to note the truncation in the activity details.
+func rrsetsAfterImage(rrsets []models.RRSet) (newValue string, shown int) {
+	var snaps []json.RawMessage
+	total := 2 // "[" + "]"
+	for i := range rrsets {
+		if len(snaps) >= auditSnapshotMaxSets {
+			break
+		}
+		snap := rrsetSnapshot(&rrsets[i])
+		if snap == "" {
+			continue // defensive: never place an invalid/empty element
+		}
+		size := len(snap)
+		if len(snaps) > 0 {
+			size++ // "," separator
+		}
+		if total+size > auditSnapshotMaxBytes {
+			// Stop at the first overflow: the snapshot stays a prefix of the
+			// written RRSets, deterministic like the before-image.
+			break
+		}
+		snaps = append(snaps, json.RawMessage(snap))
+		total += size
+	}
+	if len(snaps) == 0 {
+		return "", 0
+	}
+	data, err := json.Marshal(snaps)
+	if err != nil {
+		return "", 0
+	}
+	return string(data), len(snaps)
 }
 
 // prepareRecordContent normalises record content for the PDNS PATCH API,

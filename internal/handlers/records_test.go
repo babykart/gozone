@@ -124,11 +124,12 @@ func TestCreateRecord_Success(t *testing.T) {
 	}
 }
 
-// TestCreateRecord_RFC2317ZoneRedirectEscaped is the M7 regression on the web
-// create flow: both CreateRecord redirects (success → zone view, missing
-// fields → create page) must percent-encode an RFC 2317 zone id. A raw "/"
-// in the Location would split the zone id into two path segments, so the
-// follow-up GET would match {zone_id} with a truncated id and 404.
+// TestCreateRecord_RFC2317ZoneRedirectEscaped is the RFC 2317 redirect
+// regression on the web create flow: both CreateRecord redirects (success →
+// zone view, missing fields → create page) must percent-encode an RFC 2317
+// zone id. A raw "/" in the Location would split the zone id into two path
+// segments, so the follow-up GET would match {zone_id} with a truncated id
+// and 404.
 func TestCreateRecord_RFC2317ZoneRedirectEscaped(t *testing.T) {
 	t.Parallel()
 	const zoneID = "0/25.2.0.192.in-addr.arpa."
@@ -1849,13 +1850,15 @@ func TestBatchCreateRecords_Success(t *testing.T) {
 		t.Errorf("expected the summary details to count records, record sets and rows, got %q", details)
 	}
 
-	// The summary entry carries no per-RRSet snapshot (a multi-RRSet state is
-	// not representable in the single new_value column); the per-record
-	// snapshot remains on the single-record CreateRecord path.
-	var emptyNew int
-	h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_record' AND new_value = ''").Scan(&emptyNew)
-	if emptyNew != 1 {
-		t.Errorf("expected the batch summary to have an empty new_value, got %d", emptyNew)
+	// The summary entry carries the bounded post-merge image in new_value;
+	// both submitted RRSets are brand-new, so the before-image is empty.
+	var oldValue, newValue string
+	h.DB.QueryRow("SELECT old_value, new_value FROM activity_logs WHERE action='create_record' LIMIT 1").Scan(&oldValue, &newValue)
+	if oldValue != "" {
+		t.Errorf("expected an empty old_value for a batch of brand-new RRSets, got %q", oldValue)
+	}
+	if !strings.Contains(newValue, "10.0.0.1") || !strings.Contains(newValue, "10.0.0.2") {
+		t.Errorf("expected new_value to carry the post-merge image of both submitted RRSets, got %q", newValue)
 	}
 }
 
@@ -2370,6 +2373,79 @@ func TestBatchCreateRecords_MergesWithExistingRRSet(t *testing.T) {
 	}
 	if !found50 {
 		t.Error("new MX 50 record not found in PATCH body")
+	}
+}
+
+// TestBatchCreateRecords_AuditSnapshotsBeforeAfter pins the batch audit
+// enrichment: the single summary entry carries a bounded before-image of the
+// RRSets the batch touches (old_value) and the post-merge image of the
+// written RRSets (new_value); an RRSet the batch does not touch must leak
+// into neither.
+func TestBatchCreateRecords_AuditSnapshotsBeforeAfter(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/zones/") {
+			json.NewEncoder(w).Encode(struct {
+				models.Zone
+				RRSets []models.RRSet `json:"rrsets"`
+			}{
+				Zone: models.Zone{ID: "example.com", Name: "example.com", Kind: "Native"},
+				RRSets: []models.RRSet{
+					{
+						Name:    "www.example.com.",
+						Type:    "A",
+						TTL:     300,
+						Records: []models.RecordInfo{{Content: "1.2.3.4", Disabled: false}},
+					},
+					{
+						Name:    "untouched.example.com.",
+						Type:    "A",
+						TTL:     300,
+						Records: []models.RecordInfo{{Content: "9.9.9.9", Disabled: false}},
+					},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	defer pdnsSrv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	body := "name=www&type=A&content=5.6.7.8&ttl=300"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/example.com/records/batch-create", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.SetPathValue("zone_id", "example.com")
+	r = r.WithContext(ctx)
+	h.BatchCreateRecords(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var details, oldValue, newValue string
+	h.DB.QueryRow("SELECT details, old_value, new_value FROM activity_logs WHERE action='create_record' LIMIT 1").Scan(&details, &oldValue, &newValue)
+
+	if !strings.Contains(oldValue, "1.2.3.4") {
+		t.Errorf("old_value must snapshot the pre-existing www/A record, got %q", oldValue)
+	}
+	if strings.Contains(oldValue, "9.9.9.9") || strings.Contains(oldValue, "untouched") {
+		t.Errorf("old_value must not leak the untouched RRSet, got %q", oldValue)
+	}
+	if !strings.Contains(newValue, "5.6.7.8") || !strings.Contains(newValue, "1.2.3.4") {
+		t.Errorf("new_value must carry the merged www/A image (existing + submitted), got %q", newValue)
+	}
+	if strings.Contains(newValue, "9.9.9.9") || strings.Contains(newValue, "untouched") {
+		t.Errorf("new_value must not leak the untouched RRSet, got %q", newValue)
+	}
+	if !strings.Contains(details, "Created 2 records across 1 record sets (batch of 1 rows)") {
+		t.Errorf("details must keep the batch summary line, got %q", details)
 	}
 }
 
