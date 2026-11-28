@@ -94,7 +94,7 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		for _, s := range skipped {
 			logger.Warn("Zone import rejected invalid input", "zone", zoneID, "line", s.Line, "reason", s.Reason)
 		}
-		h.renderError(w, r, fmt.Sprintf("Import file contains %d invalid or unsupported line(s) or directive(s). Fix the file and retry; no records were imported.", len(skipped)))
+		h.renderError(w, r, importRejectionMessage(skipped))
 		return
 	}
 
@@ -254,6 +254,49 @@ type skippedLine struct {
 	Reason string
 }
 
+// importRejectionMaxFragments caps how many skipped lines the user-facing
+// rejection message quotes; the rest is summarised as "(+N more)". The full
+// per-line detail stays in the server Warn logs.
+const importRejectionMaxFragments = 5
+
+// importLineTextMax caps the line text quoted per message fragment (in
+// runes) so a pathological line cannot blow up the error page.
+const importLineTextMax = 60
+
+// importRejectionMessage builds the user-facing error for a rejected import:
+// the total number of skipped lines plus the first few as `"<line>" (<reason>)`
+// fragments, with a "(+N more)" marker when the list is truncated. One string
+// — renderError renders it as-is.
+func importRejectionMessage(skipped []skippedLine) string {
+	shown := skipped
+	if len(shown) > importRejectionMaxFragments {
+		shown = shown[:importRejectionMaxFragments]
+	}
+	fragments := make([]string, 0, len(shown))
+	for _, s := range shown {
+		// The reason is bounded too: several parser reasons interpolate
+		// upload data verbatim (invalid $TTL values, resolved owner names),
+		// so an oversized invalid value must not turn the rejection response
+		// into a near-10 MiB echo of the input.
+		fragments = append(fragments, fmt.Sprintf("%q (%s)", truncateImportLine(s.Line), truncateImportLine(s.Reason)))
+	}
+	msg := fmt.Sprintf("Import file contains %d invalid or unsupported line(s) or directive(s): %s", len(skipped), strings.Join(fragments, "; "))
+	if len(skipped) > importRejectionMaxFragments {
+		msg += fmt.Sprintf(" (+%d more)", len(skipped)-importRejectionMaxFragments)
+	}
+	return msg + ". Fix the file and retry; no records were imported."
+}
+
+// truncateImportLine shortens a skipped line's text to importLineTextMax
+// runes for the rejection message, marking the cut with an ellipsis.
+func truncateImportLine(s string) string {
+	runes := []rune(s)
+	if len(runes) <= importLineTextMax {
+		return s
+	}
+	return string(runes[:importLineTextMax]) + "..."
+}
+
 // validateParsedRecord validates a parsed record's type, name, content,
 // priority and effective TTL (the explicit or $TTL/default-resolved value, so
 // an over-bound TTL is rejected here even when it came from a directive rather
@@ -290,6 +333,10 @@ func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, e
 	// import must not depend on the caller: fold at the source so every
 	// derived name and every relative-name resolution keys on one spelling.
 	origin = dnsops.FoldName(origin)
+	// zoneFold is the folded zone apex: every accepted record owner must be
+	// the apex itself or a name under it. $ORIGIN directives may move
+	// `origin` outside the zone; they cannot move the zone.
+	zoneFold := origin
 	defaultTTL := 3600
 
 	lines := normalizeBindLines(string(data))
@@ -352,6 +399,7 @@ func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, e
 		// against the current origin.
 		if bl.inheritsOwner {
 			if lastOwner == "" {
+				skipped = append(skipped, skippedLine{Line: bl.text, Reason: "continuation line with no preceding owner line to inherit from"})
 				continue
 			}
 			line = lastOwner + " " + line
@@ -364,6 +412,17 @@ func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, e
 		}
 		if !bl.inheritsOwner {
 			lastOwner = rec.name
+		}
+		// In-zone enforcement: the resolved owner must be the zone apex or a
+		// name under it — an out-of-zone $ORIGIN or an absolute out-of-zone
+		// owner would otherwise send RRSets PowerDNS does not serve for this
+		// zone. lastOwner deliberately keeps the out-of-zone name (set above):
+		// continuation lines inherit it and are reported out-of-zone too,
+		// instead of being silently re-attributed to the previous in-zone
+		// owner.
+		if rec.name != zoneFold && !strings.HasSuffix(rec.name, "."+zoneFold) {
+			skipped = append(skipped, skippedLine{Line: bl.text, Reason: fmt.Sprintf("owner name %s is outside the zone %s", rec.name, zoneID)})
+			continue
 		}
 		// Resolve the RDATA domain-name fields against the current origin
 		// before validation: per RFC 1035 §5.1 a name that does not end with
@@ -810,6 +869,16 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 		return nil, nil, nil
 	}
 
+	// zoneFold is the canonical zone apex every accepted record name must
+	// equal or sit under. normalizeRecordName keeps already-absolute names
+	// verbatim, so the in-zone check below is what stops an out-of-zone
+	// absolute name in the name column from reaching PowerDNS. The fold
+	// matches NormalizeRecordName's lowercasing.
+	zoneFold := strings.ToLower(zoneID)
+	if !strings.HasSuffix(zoneFold, ".") {
+		zoneFold += "."
+	}
+
 	headers := make(map[string]int)
 	for i, h := range rows[0] {
 		headers[strings.ToLower(strings.TrimSpace(h))] = i
@@ -896,6 +965,14 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 		// turned "www" into the TLD "www." and "@" into "@.", which
 		// PowerDNS rejects — failing the whole PATCH.
 		name = normalizeRecordName(name, zoneID)
+
+		// In-zone enforcement, same contract as the BIND path: an absolute
+		// name outside the zone is skipped with an out-of-zone reason rather
+		// than sent to PowerDNS.
+		if name != zoneFold && !strings.HasSuffix(name, "."+zoneFold) {
+			skipped = append(skipped, skippedLine{Line: strings.Join(row, ","), Reason: fmt.Sprintf("owner name %s is outside the zone %s", name, zoneID)})
+			continue
+		}
 
 		// Route through the same normalization pipeline as the web/API paths
 		// so FQDN-target (CNAME/NS/PTR/…) and multi-FQDN-field (SOA/RP/…)

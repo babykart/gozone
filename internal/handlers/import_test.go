@@ -79,6 +79,10 @@ www IN A 192.0.2.1
 // regression on the import flow: the success redirect back to the zone view
 // must percent-encode an RFC 2317 zone id — a raw "/" in the Location would
 // split the zone id into two path segments and 404 the follow-up GET.
+//
+// The upload is CSV, not BIND: a BIND owner under an RFC 2317 apex carries
+// the "/" label, which the record-name validator rejects, while the CSV apex
+// shorthand "@" validates in its raw form and resolves in-zone.
 func TestImportZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, importPDNS())
@@ -86,13 +90,9 @@ func TestImportZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
 
 	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
 
-	bindContent := `$ORIGIN example.com.
-$TTL 3600
-@ IN SOA ns1.example.com. hostmaster.example.com. 2024010100 3600 900 1209600 3600
-@ IN NS ns1.example.com.
-www IN A 192.0.2.1`
+	csvContent := "name,type,content,ttl,priority,disabled\n@,NS,ns1.example.com.,3600,0,false"
 
-	body := fmt.Sprintf("--boundary\r\nContent-Disposition: form-data; name=\"zonefile\"; filename=\"test.zone\"\r\nContent-Type: text/plain\r\n\r\n%s\r\n--boundary--\r\n", bindContent)
+	body := fmt.Sprintf("--boundary\r\nContent-Disposition: form-data; name=\"zonefile\"; filename=\"test.csv\"\r\nContent-Type: text/csv\r\n\r\n%s\r\n--boundary--\r\n", csvContent)
 	r := httptest.NewRequest(http.MethodPost, "/zones/x/import", strings.NewReader(body))
 	r.SetPathValue("zone_id", "0/25.2.0.192.in-addr.arpa.")
 	r.Header.Set("Content-Type", "multipart/form-data; boundary=boundary")
@@ -394,6 +394,118 @@ www,A,not-an-ip,3600,0,false`,
 			}
 		})
 	}
+}
+
+// TestImportZone_RejectionMessageListsReasons pins the user-facing feedback
+// contract for a rejected import: the error message carries the total number
+// of invalid lines AND the first few as `"<line>" (<reason>)` fragments —
+// capped at five with a "(+N more)" marker when truncated — so the operator
+// can fix the file without reading the server logs.
+func TestImportZone_RejectionMessageListsReasons(t *testing.T) {
+	t.Parallel()
+
+	post := func(t *testing.T, content string) (code int, respBody string, patched bool) {
+		h, srv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPatch {
+				patched = true
+			}
+			importPDNS()(w, r)
+		})
+		defer srv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+		body := fmt.Sprintf("--boundary\r\nContent-Disposition: form-data; name=\"zonefile\"; filename=\"test.zone\"\r\nContent-Type: text/plain\r\n\r\n%s\r\n--boundary--\r\n", content)
+		r := httptest.NewRequest(http.MethodPost, "/zones/example.com./import", strings.NewReader(body))
+		r.SetPathValue("zone_id", "example.com.")
+		r.Header.Set("Content-Type", "multipart/form-data; boundary=boundary")
+		r = withUserContext(r, &models.User{ID: 1, Username: "test", Role: "admin"})
+
+		w := httptest.NewRecorder()
+		h.ImportZone(w, r)
+		return w.Code, w.Body.String(), patched
+	}
+
+	t.Run("six_invalid_lines_truncated_at_five", func(t *testing.T) {
+		content := "$ORIGIN example.com.\n$TTL bogus\nbadline1\nbadline2\nbadline3\nbadline4\nbadline5"
+		code, respBody, patched := post(t, content)
+
+		if code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d body=%s", code, respBody)
+		}
+		if patched {
+			t.Error("a rejected import must not reach PowerDNS")
+		}
+		// The stub error template HTML-escapes the message: the %q quotes
+		// around each line text render as &#34; and the "+" of the
+		// truncation marker renders as &#43;.
+		for _, needle := range []string{
+			"Import file contains 6 invalid or unsupported line(s)",
+			"&#34;$TTL bogus&#34;", // first fragment: line text
+			"invalid $TTL value",   // first fragment: reason
+			"&#34;badline4&#34;",   // fifth fragment still shown
+			"(&#43;1 more)",        // truncation marker
+			"no records were imported",
+		} {
+			if !strings.Contains(respBody, needle) {
+				t.Errorf("response body missing %q: %s", needle, respBody)
+			}
+		}
+		if strings.Contains(respBody, "badline5") {
+			t.Errorf("the sixth invalid line must be truncated from the message: %s", respBody)
+		}
+	})
+
+	t.Run("two_invalid_lines_no_truncation", func(t *testing.T) {
+		content := "$ORIGIN example.com.\n$TTL bogus\nbrokenline"
+		code, respBody, _ := post(t, content)
+
+		if code != http.StatusBadRequest {
+			t.Fatalf("expected 400, got %d body=%s", code, respBody)
+		}
+		for _, needle := range []string{
+			"Import file contains 2 invalid or unsupported line(s)",
+			"&#34;$TTL bogus&#34;",
+			"&#34;brokenline&#34;",
+			"no records were imported",
+		} {
+			if !strings.Contains(respBody, needle) {
+				t.Errorf("response body missing %q: %s", needle, respBody)
+			}
+		}
+		if strings.Contains(respBody, "&#43;") {
+			t.Errorf("two fragments need no truncation marker: %s", respBody)
+		}
+	})
+
+	t.Run("oversized_reason_stays_bounded", func(t *testing.T) {
+		// Reasons interpolate upload data verbatim (invalid $TTL values,
+		// resolved owner names): the rejection message must stay bounded even
+		// when a single invalid value dwarfs the line-text cap.
+		huge := strings.Repeat("9", 100000)
+		skipped := []skippedLine{
+			{Line: "$TTL " + huge, Reason: fmt.Sprintf("invalid $TTL value %q", huge)},
+			{Line: "host1 IN A 192.0.2.1", Reason: fmt.Sprintf("owner name %s.example.com. is outside the zone example.com.", huge)},
+		}
+		msg := importRejectionMessage(skipped)
+
+		const bound = 2000
+		if len(msg) > bound {
+			t.Errorf("rejection message must stay bounded (≤%d bytes), got %d", bound, len(msg))
+		}
+		if !strings.Contains(msg, "Import file contains 2 invalid or unsupported line(s)") {
+			t.Errorf("bounded message lost the total count: %s", msg)
+		}
+		if !strings.Contains(msg, "invalid $TTL value \"999") && !strings.Contains(msg, "invalid $TTL value") {
+			t.Errorf("bounded message lost the reason prefix: %s", msg)
+		}
+		if strings.Contains(msg, huge) {
+			t.Errorf("the oversized upload data leaked into the message verbatim")
+		}
+		if !strings.Contains(msg, "...") {
+			t.Errorf("truncated fragments must carry the ellipsis marker: %s", msg)
+		}
+	})
 }
 
 // TestImportZone_ConcurrentCreateSerialized est la régression lost-update
@@ -766,9 +878,9 @@ func TestParseBindZone_InheritedOwnerSurvivesOriginSwitch(t *testing.T) {
 		assertRecordContents(t, www, []string{"192.0.2.1", "192.0.2.2"})
 	})
 
-	// Case 5 (regression): an indented FIRST line has no previous owner and
-	// is dropped by the unchanged empty-lastOwner guard (silently — the guard
-	// is a bare continue, no skipped entry).
+	// Case 5: an indented FIRST line has no previous owner to inherit from:
+	// it must be reported as a skipped line naming the missing owner, not
+	// silently dropped.
 	t.Run("indented_first_line_skipped", func(t *testing.T) {
 		data := []byte("$ORIGIN example.com.\n    300 IN A 192.0.2.1")
 
@@ -779,8 +891,11 @@ func TestParseBindZone_InheritedOwnerSurvivesOriginSwitch(t *testing.T) {
 		if len(rrsets) != 0 {
 			t.Fatalf("expected no rrsets, got %+v", rrsets)
 		}
-		if len(skipped) != 0 {
-			t.Fatalf("the empty-lastOwner guard silently drops the line, got skipped %+v", skipped)
+		if len(skipped) != 1 {
+			t.Fatalf("the orphan continuation line must be reported as skipped, got %+v", skipped)
+		}
+		if !strings.Contains(skipped[0].Reason, "no preceding owner") {
+			t.Errorf("skip reason must name the missing owner, got %q", skipped[0].Reason)
 		}
 	})
 
@@ -788,6 +903,50 @@ func TestParseBindZone_InheritedOwnerSurvivesOriginSwitch(t *testing.T) {
 	// inheritance — directive lines never touch lastOwner.
 	t.Run("ttl_directive_between_records", func(t *testing.T) {
 		data := []byte("$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n$TTL 900\n    300 IN A 192.0.2.2")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(skipped) != 0 {
+			t.Fatalf("no line should be skipped, got %+v", skipped)
+		}
+		www := findRRSetByName(rrsets, "www.example.com.", "A")
+		if www == nil {
+			t.Fatalf("expected an RRSet www.example.com./A, got %+v", rrsets)
+		}
+		assertRecordContents(t, www, []string{"192.0.2.1", "192.0.2.2"})
+	})
+}
+
+// TestParseBindZone_OrphanContinuationReported pins the no-silent-drop
+// contract for RFC 1035 owner inheritance: an indented line with NO preceding
+// owner line cannot inherit anything and must be reported as skipped (with a
+// reason naming the missing owner), not silently dropped. An indented line
+// after a valid owner line keeps inheriting it (regression guard).
+func TestParseBindZone_OrphanContinuationReported(t *testing.T) {
+	t.Parallel()
+
+	t.Run("orphan_first_line_reported", func(t *testing.T) {
+		data := []byte("$ORIGIN example.com.\n\t300 IN A 192.0.2.1")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(rrsets) != 0 {
+			t.Fatalf("expected no rrsets, got %+v", rrsets)
+		}
+		if len(skipped) != 1 {
+			t.Fatalf("the orphan continuation line must be reported, got skipped %+v", skipped)
+		}
+		if skipped[0].Line == "" || !strings.Contains(skipped[0].Reason, "no preceding owner") {
+			t.Errorf("skip must carry the line text and a reason naming the missing owner, got %+v", skipped[0])
+		}
+	})
+
+	t.Run("indented_line_after_owner_still_inherits", func(t *testing.T) {
+		data := []byte("$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n\t300 IN A 192.0.2.2")
 
 		rrsets, skipped, err := parseBindZone(data, "example.com.")
 		if err != nil {
@@ -1895,6 +2054,126 @@ func TestParseBindZone_DirectiveSpaceSeparators(t *testing.T) {
 	}
 	if len(skipped) != 1 || skipped[0].Line != "brokenline" {
 		t.Errorf("expected only 'brokenline' to be skipped, got %+v", skipped)
+	}
+}
+
+// TestParseBindZone_RejectsOutOfZoneOwners pins the in-zone contract: a
+// record whose resolved owner is neither the zone apex nor a subdomain of it
+// — via an out-of-zone $ORIGIN or an absolute out-of-zone owner — is reported
+// as skipped instead of being sent to PowerDNS. In-zone sub-origins and
+// wildcards still import.
+func TestParseBindZone_RejectsOutOfZoneOwners(t *testing.T) {
+	t.Parallel()
+
+	t.Run("origin_outside_the_zone", func(t *testing.T) {
+		data := []byte("$ORIGIN other.org.\nwww IN A 192.0.2.1")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(rrsets) != 0 {
+			t.Fatalf("an out-of-zone $ORIGIN must not import records, got %+v", rrsets)
+		}
+		if len(skipped) != 1 {
+			t.Fatalf("expected 1 skipped line, got %+v", skipped)
+		}
+		if !strings.Contains(skipped[0].Reason, "outside the zone") {
+			t.Errorf("skip reason must name the out-of-zone owner, got %q", skipped[0].Reason)
+		}
+	})
+
+	t.Run("absolute_out_of_zone_owner", func(t *testing.T) {
+		data := []byte("$ORIGIN example.com.\nother.org. IN A 192.0.2.1\nwww IN A 192.0.2.2")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(rrsets) != 1 || rrsets[0].Name != "www.example.com." {
+			t.Fatalf("the in-zone line must still import, got %+v", rrsets)
+		}
+		if len(skipped) != 1 || !strings.Contains(skipped[0].Reason, "outside the zone") {
+			t.Fatalf("the absolute out-of-zone owner must be skipped with an out-of-zone reason, got %+v", skipped)
+		}
+	})
+
+	t.Run("continuation_after_out_of_zone_owner_also_reported", func(t *testing.T) {
+		// The out-of-zone owner becomes the inheritance source: the indented
+		// line inherits it and is reported out-of-zone too, rather than being
+		// silently re-attributed to the previous in-zone owner.
+		data := []byte("$ORIGIN example.com.\nwww IN A 192.0.2.1\n$ORIGIN other.org.\nmail IN A 192.0.2.2\n    IN A 192.0.2.3")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(rrsets) != 1 || rrsets[0].Name != "www.example.com." {
+			t.Fatalf("only the in-zone line may import, got %+v", rrsets)
+		}
+		if len(skipped) != 2 {
+			t.Fatalf("both out-of-zone lines must be reported, got %+v", skipped)
+		}
+		for _, s := range skipped {
+			if !strings.Contains(s.Reason, "outside the zone") {
+				t.Errorf("every out-of-zone line must carry the out-of-zone reason, got %+v", s)
+			}
+		}
+	})
+
+	t.Run("in_zone_sub_origin_still_imports", func(t *testing.T) {
+		data := []byte("$ORIGIN sub.example.com.\nwww IN A 192.0.2.1")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(skipped) != 0 {
+			t.Fatalf("no line should be skipped, got %+v", skipped)
+		}
+		if len(rrsets) != 1 || rrsets[0].Name != "www.sub.example.com." {
+			t.Fatalf("an in-zone sub-origin must import, got %+v", rrsets)
+		}
+	})
+
+	t.Run("wildcard_subdomain_still_imports", func(t *testing.T) {
+		data := []byte("$ORIGIN example.com.\n*.sub IN A 192.0.2.1")
+
+		rrsets, skipped, err := parseBindZone(data, "example.com.")
+		if err != nil {
+			t.Fatalf("parseBindZone: %v", err)
+		}
+		if len(skipped) != 0 {
+			t.Fatalf("no line should be skipped, got %+v", skipped)
+		}
+		if len(rrsets) != 1 || rrsets[0].Name != "*.sub.example.com." {
+			t.Fatalf("a wildcard under the zone must import, got %+v", rrsets)
+		}
+	})
+}
+
+// TestParseCSVZone_RejectsOutOfZoneNames is the CSV counterpart of the BIND
+// in-zone contract: an absolute name outside the zone in the name column is
+// skipped with an out-of-zone reason (relative names and the apex shorthand
+// resolve in-zone and are unaffected).
+func TestParseCSVZone_RejectsOutOfZoneNames(t *testing.T) {
+	t.Parallel()
+	input := `name,type,content,ttl,priority,disabled
+other.org.,A,192.0.2.1,3600,0,false
+www,A,192.0.2.2,3600,0,false`
+
+	rrsets, skipped, err := parseCSVZone(csv.NewReader(strings.NewReader(input)), "example.com.")
+	if err != nil {
+		t.Fatalf("parseCSVZone: %v", err)
+	}
+	if len(rrsets) != 1 || rrsets[0].Name != "www.example.com." {
+		t.Fatalf("the in-zone row must still import, got %+v", rrsets)
+	}
+	if len(skipped) != 1 {
+		t.Fatalf("expected 1 skipped row, got %+v", skipped)
+	}
+	if !strings.Contains(skipped[0].Line, "other.org.") || !strings.Contains(skipped[0].Reason, "outside the zone") {
+		t.Errorf("skipped row must carry the row text and an out-of-zone reason, got %+v", skipped[0])
 	}
 }
 
