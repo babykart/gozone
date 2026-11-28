@@ -54,9 +54,12 @@ func TestActivityLogSearch_LiteralWildcardMatch(t *testing.T) {
 
 // TestActivityVisibility_ByRole pins the three-way visibility split of the
 // global activity log: admins see the full trail (zone-scoped and account
-// entries alike), operators manage DNS rather than accounts so they only see
-// zone-scoped entries, and regular users keep the historical scope (their own
-// non-zone entries plus zone-scoped entries for zones in their groups). The
+// entries alike), operators manage DNS rather than accounts so they see
+// zone-scoped entries plus their OWN non-zone DNS-management writes (TSIG
+// keys, templates — actions that carry no zone_id), and regular users keep
+// the historical scope (their own non-zone entries plus zone-scoped entries
+// for zones in their groups). Other users' non-zone entries (logins, account
+// creation, SSO bindings, CLI writes) stay invisible to operators. The
 // distinct-action dropdown must reflect the same split.
 func TestActivityVisibility_ByRole(t *testing.T) {
 	t.Parallel()
@@ -79,6 +82,7 @@ func TestActivityVisibility_ByRole(t *testing.T) {
 		}
 	}
 	seed(operatorID, "example.com.", "import_zone", "zone op")
+	seed(operatorID, "", "create_tsigkey", "TSIG key created")
 	seed(regularID, "", "login", "someone logged in")
 	seed(admin.ID, "", "create_user", "account created")
 
@@ -91,7 +95,7 @@ func TestActivityVisibility_ByRole(t *testing.T) {
 		if err != nil {
 			t.Fatalf("getDistinctActivityActions(%s): %v", user.Role, err)
 		}
-		for _, action := range []string{"import_zone", "login", "create_user"} {
+		for _, action := range []string{"import_zone", "create_tsigkey", "login", "create_user"} {
 			if got := want[action]; containsString(actions, action) != got {
 				t.Errorf("role %s: distinct actions %v, want %q present=%v", user.Role, actions, action, got)
 			}
@@ -100,24 +104,33 @@ func TestActivityVisibility_ByRole(t *testing.T) {
 
 	// Admin: full visibility.
 	logs, total := h.getActivityLogs(context.Background(), admin, "", "", "", "", 1, 0)
-	if total != 3 || len(logs) != 3 {
-		t.Errorf("admin must see all 3 seeded entries, got total=%d rows=%d", total, len(logs))
+	if total != 4 || len(logs) != 4 {
+		t.Errorf("admin must see all 4 seeded entries, got total=%d rows=%d", total, len(logs))
 	}
-	assertActions(admin, map[string]bool{"import_zone": true, "login": true, "create_user": true})
+	assertActions(admin, map[string]bool{"import_zone": true, "create_tsigkey": true, "login": true, "create_user": true})
 
-	// Operator: zone-scoped entries only; account/log entries are out of role.
+	// Operator: zone-scoped entries plus their own non-zone DNS-management
+	// writes (TSIG keys, templates); other users' account/log entries stay
+	// out of role.
 	logs, total = h.getActivityLogs(context.Background(), operator, "", "", "", "", 1, 0)
-	if total != 1 || len(logs) != 1 || logs[0].Action != "import_zone" {
-		t.Errorf("operator must see only the zone-scoped entry, got total=%d rows=%v", total, logs)
+	if total != 2 || len(logs) != 2 {
+		t.Errorf("operator must see the zone-scoped entry and their own TSIG-key entry, got total=%d rows=%v", total, logs)
 	}
-	assertActions(operator, map[string]bool{"import_zone": true, "login": false, "create_user": false})
+	operatorActions := map[string]bool{}
+	for _, l := range logs {
+		operatorActions[l.Action] = true
+	}
+	if !operatorActions["import_zone"] || !operatorActions["create_tsigkey"] {
+		t.Errorf("operator must see import_zone and create_tsigkey, got rows=%v", logs)
+	}
+	assertActions(operator, map[string]bool{"import_zone": true, "create_tsigkey": true, "login": false, "create_user": false})
 
 	// Regular user: own non-zone entries plus group zones (none seeded).
 	logs, total = h.getActivityLogs(context.Background(), regular, "", "", "", "", 1, 0)
 	if total != 1 || len(logs) != 1 || logs[0].Action != "login" {
 		t.Errorf("regular user must see only their own login entry, got total=%d rows=%v", total, logs)
 	}
-	assertActions(regular, map[string]bool{"import_zone": false, "login": true, "create_user": false})
+	assertActions(regular, map[string]bool{"import_zone": false, "create_tsigkey": false, "login": true, "create_user": false})
 }
 
 func containsString(list []string, s string) bool {
@@ -127,6 +140,46 @@ func containsString(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// TestActivityVisibility_OperatorFilteredAction pins the operator clause's
+// precedence: the operator branch is OR-shaped and is AND-combined with the
+// caller's action filter, so it must stay parenthesised — an unparenthesised
+// `... OR al.user_id = ?` binds as `search AND zone-clause OR user-clause`
+// and the operator's own rows would bypass the filter entirely (here: an
+// action=login filter must return zero rows even though the operator owns
+// visible rows).
+func TestActivityVisibility_OperatorFilteredAction(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	operatorID := seedUserWithHash(t, h, "filtop", "pass", "operator")
+
+	for _, action := range []string{"import_zone", "create_tsigkey"} {
+		if _, err := h.DB.Exec(
+			`INSERT INTO activity_logs (user_id, zone_id, action, details, created_at) VALUES (?, 'example.com.', ?, 'x', CURRENT_TIMESTAMP)`,
+			operatorID, action,
+		); err != nil {
+			t.Fatalf("seed %s: %v", action, err)
+		}
+	}
+	operator := &models.User{ID: operatorID, Username: "filtop", Role: "operator"}
+
+	// Unfiltered: both owned rows visible (zone-scoped branch).
+	logs, total := h.getActivityLogs(context.Background(), operator, "", "", "", "", 1, 0)
+	if total != 2 || len(logs) != 2 {
+		t.Fatalf("unfiltered operator view must show both rows, got total=%d rows=%d", total, len(logs))
+	}
+
+	// action filter combined with visibility: the filter must apply to the
+	// operator's own rows too — no row leaks through the OR arm.
+	logs, total = h.getActivityLogs(context.Background(), operator, "", "login", "", "", 1, 0)
+	if total != 0 || len(logs) != 0 {
+		t.Errorf("action=login filter must return zero rows for the operator, got total=%d rows=%d", total, len(logs))
+	}
+	logs, total = h.getActivityLogs(context.Background(), operator, "", "import_zone", "", "", 1, 0)
+	if total != 1 || len(logs) != 1 || logs[0].Action != "import_zone" {
+		t.Errorf("action=import_zone filter must return exactly that row, got total=%d rows=%v", total, logs)
+	}
 }
 
 // TestActivityLogs_AllViewCapped pins the "All" (perPage = 0) bound: without

@@ -64,11 +64,12 @@ func TestOperator_CanListTSIGKeys(t *testing.T) {
 	}
 }
 
-// TestOperator_ActivityPage_ScopedToZoneEntries is the operator-role
+// TestOperator_ActivityPage_OwnAndZoneEntries is the operator-role
 // visibility test: an operator (a DNS-management role, not admin) sees the
-// global activity log restricted to zone-scoped rows — non-zone rows
-// (accounts, logins) are outside the role.
-func TestOperator_ActivityPage_ScopedToZoneEntries(t *testing.T) {
+// global activity log restricted to zone-scoped rows plus their OWN non-zone
+// DNS-management writes (TSIG keys, templates — actions that carry no
+// zone_id); other users' non-zone rows (accounts, logins) stay hidden.
+func TestOperator_ActivityPage_OwnAndZoneEntries(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
 	operator := seedOperatorUser(t, h)
@@ -89,6 +90,7 @@ func TestOperator_ActivityPage_ScopedToZoneEntries(t *testing.T) {
 	}
 	seedActivity(otherID, "example.com.", "zone_op_action")
 	seedActivity(operator.ID, "", "operator_own_action")
+	seedActivity(otherID, "", "other_user_login")
 
 	ctx := context.WithValue(context.Background(), middleware.UserContextKey, operator)
 	w := httptest.NewRecorder()
@@ -103,7 +105,10 @@ func TestOperator_ActivityPage_ScopedToZoneEntries(t *testing.T) {
 	if !strings.Contains(body, "zone_op_action") {
 		t.Errorf("operator must see zone-scoped activity entries, body: %s", body)
 	}
-	if strings.Contains(body, "operator_own_action") {
-		t.Errorf("operator must not see non-zone activity entries (accounts and logins are outside the role), body: %s", body)
+	if !strings.Contains(body, "operator_own_action") {
+		t.Errorf("operator must see their own non-zone activity entries (TSIG-key/template writes carry no zone), body: %s", body)
+	}
+	if strings.Contains(body, "other_user_login") {
+		t.Errorf("operator must not see other users' non-zone activity entries (accounts and logins are outside the role), body: %s", body)
 	}
 }
