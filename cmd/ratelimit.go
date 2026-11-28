@@ -1,7 +1,8 @@
-// Rate-limit key functions and ceilings wired by runServer. The limiters
-// themselves live in internal/middleware; this file holds the cmd-level keys
-// (which know about form fields, client IP resolution and username validation
-// bounds) and the readiness ceiling the wiring test locks onto.
+// Rate-limit key functions wired by runServer. The limiters themselves live
+// in internal/middleware; this file holds the cmd-level keys (which know
+// about form fields, client IP resolution and username validation bounds).
+// The ceilings live in config (rate_limits.*, see RateLimitsConfig) and are
+// wired by buildRouter.
 //
 // The login limiters use three key families, every key namespaced by a
 // family prefix (see below): the per-IP family ("login:ip:"), the
@@ -17,12 +18,6 @@ import (
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/validators"
 )
-
-// healthReadyRateLimitPerMinute bounds unauthenticated /health/ready requests
-// per source IP (see healthLimiter in runServer for the rationale). Exported
-// scope: package-level so the wiring test references the same value the
-// server uses instead of duplicating the number.
-const healthReadyRateLimitPerMinute = 120
 
 // emptyUsernameRateLimitKey is the shared rate-limit bucket for login attempts
 // that carry no username, or one that is too long to be a valid username. It

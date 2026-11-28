@@ -544,3 +544,431 @@ func TestRFC2317ZoneExport_RouterLevel(t *testing.T) {
 		assertSingleEscaped(t, paths)
 	})
 }
+
+// rateLimitsRig bundles the production router (buildRouter) with the pieces
+// the rate_limits wiring tests need: the in-memory DB (user/API-key seeding
+// and cluster-wide bucket pre-exhaustion), the bootstrapped CSRF cookie+form
+// token, and the mutated config (for minting session JWTs).
+type rateLimitsRig struct {
+	router     http.Handler
+	db         *database.DB
+	cfg        *config.Config
+	csrfCookie *http.Cookie
+	csrfToken  string
+}
+
+// setupRateLimitsRig builds the production router over an in-memory DB with
+// cfg mutated by mutate (applied on top of DefaultConfig, after the test key
+// pair is set) and bootstraps the CSRF cookie+token from GET /login exactly
+// like a browser. The mock PowerDNS answers the zone list with [] and every
+// other path (the readiness server probe) with a minimal server object, so
+// authenticated API calls and /health/ready succeed for real.
+func setupRateLimitsRig(t *testing.T, mutate func(cfg *config.Config)) *rateLimitsRig {
+	t.Helper()
+
+	db := testutil.NewTestDB(t)
+	cfg := config.DefaultConfig()
+	// csrf.Protect requires a 32-byte key at construction time (Load() would
+	// derive these from the secret key).
+	cfg.Server.JWTKey = make([]byte, 32)
+	cfg.Server.CSRFKey = make([]byte, 32)
+	mutate(cfg)
+
+	_, pdnsClient := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/zones") {
+			w.Write([]byte(`[]`)) // #nosec G104 -- test helper
+			return
+		}
+		w.Write([]byte(`{"id":"localhost"}`)) // #nosec G104 -- test helper
+	})
+
+	h := handlers.New(db, pdnsClient, cfg, changePasswordTestTemplates())
+	router, cleanup := buildRouter(cfg, db, h, nil)
+	t.Cleanup(cleanup)
+
+	rig := &rateLimitsRig{router: router, db: db, cfg: cfg}
+
+	// CSRF bootstrap from the public login page (same path a browser takes).
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /login: got %d, want 200 (CSRF bootstrap failed)", w.Code)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			rig.csrfCookie = c
+		}
+	}
+	if rig.csrfCookie == nil {
+		t.Fatal("GET /login did not set the CSRF cookie (_gorilla_csrf)")
+	}
+	m := csrfTokenInputRe.FindSubmatch(w.Body.Bytes())
+	if m == nil {
+		t.Fatal("stub login page did not render the gorilla.csrf.Token input")
+	}
+	rig.csrfToken = html.UnescapeString(string(m[1]))
+	return rig
+}
+
+// sessionCookie mints a real session JWT for the given user (the Auth
+// middleware's revocation/credential-version checks run against the DB).
+func (rig *rateLimitsRig) sessionCookie(t *testing.T, userID int64, username, role string) *http.Cookie {
+	t.Helper()
+	jwt, err := middleware.GenerateToken(&models.User{ID: userID, Username: username, Role: role},
+		rig.cfg.Server.JWTKey, time.Duration(rig.cfg.Auth.SessionDurationHours)*time.Hour)
+	if err != nil {
+		t.Fatalf("mint session token for %s: %v", username, err)
+	}
+	return &http.Cookie{Name: constants.SessionCookieName, Value: jwt}
+}
+
+// postChangePassword drives one POST /change-password through the production
+// router with the given session and source address. The wrong current
+// password makes the handler answer 400 AFTER the limiters without bumping
+// credential_version, so the session stays valid.
+func (rig *rateLimitsRig) postChangePassword(session *http.Cookie, remoteAddr string) int {
+	form := url.Values{
+		"gorilla.csrf.Token": {rig.csrfToken},
+		"current_password":   {"WrongPass1!"},
+		"new_password":       {"NewPass1!x"},
+		"confirm_password":   {"NewPass1!x"},
+	}
+	r := httptest.NewRequest(http.MethodPost, "/change-password", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.RemoteAddr = remoteAddr
+	r.AddCookie(session)
+	r.AddCookie(rig.csrfCookie)
+	w := httptest.NewRecorder()
+	rig.router.ServeHTTP(w, r)
+	return w.Code
+}
+
+// preExhaustDBBucket seeds the cluster-wide rate_limit_counters bucket for
+// key up to limit in BOTH the current and the next fixed minute window (the
+// DB limiter derives its window from the clock on every request, so seeding
+// both keeps the very next hit over the limit no matter where the wall clock
+// falls — the same determinism pattern as
+// TestLoginPairRateLimit_CrossIPIsolation).
+func preExhaustDBBucket(t *testing.T, db *database.DB, key string, limit int) {
+	t.Helper()
+	window := time.Now().UTC().Truncate(time.Minute)
+	for _, start := range []time.Time{window, window.Add(time.Minute)} {
+		for i := 0; i < limit; i++ {
+			ok, err := db.HitRateLimit(context.Background(), key, start, limit)
+			if err != nil {
+				t.Fatalf("seeding bucket %q: %v", key, err)
+			}
+			if !ok {
+				t.Fatalf("seeding bucket %q: hit %d rejected within limit %d", key, i+1, limit)
+			}
+		}
+	}
+}
+
+// assertBucketSum pins the cluster-wide counter total for one canonical
+// bucket key, summed across ALL windows (the DB limiter derives its window
+// from the wall clock, so a run straddling a minute boundary splits the hits
+// over two rows — the total is what matters). With the in-process limiter
+// honouring the configured ceiling, the over-limit request never reaches the
+// DB mirror and the sum stays at the number of admitted requests; a
+// mirror-only wiring lets that request through to the DB — which increments
+// the counter BEFORE rejecting — and the sum comes out one higher. The
+// status code alone cannot tell the two apart (both answer 429), so the
+// in-process wiring tests assert this sum.
+func assertBucketSum(t *testing.T, db *database.DB, key string, want int) {
+	t.Helper()
+	var sum int
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT COALESCE(SUM(hits), 0) FROM rate_limit_counters WHERE bucket_key = ?`, key,
+	).Scan(&sum); err != nil {
+		t.Fatalf("sum rate_limit_counters for %q: %v", key, err)
+	}
+	if sum != want {
+		t.Errorf("rate_limit_counters sum for %q = %d, want exactly %d (the in-process limiter must stop the over-limit request BEFORE the DB mirror increments it)",
+			key, sum, want)
+	}
+}
+
+// TestBuildRouter_RateLimitsCustom locks the wiring of the rate_limits
+// config section into the production router: every limiter family must draw
+// its ceiling from cfg.RateLimits — the in-process limiters AND their
+// cluster-wide DB mirrors — not from the pre-feature hardcoded literals.
+// Each subtest lowers ONE field and drives the real router, and each
+// mirrored family gets a PAIR of subtests because neither half alone
+// isolates both constructors:
+//   - the DB-mirror subtest pre-exhausts the canonical rate_limit_counters
+//     bucket BEFORE any HTTP request: an in-process limiter with a fresh
+//     budget lets that first request through to the mirror, and a mirror
+//     still wired to the old default (5/30) lets it through too — only a
+//     mirror honouring the configured value answers 429.
+//   - the in-process subtest pre-seeds nothing: requests 1-2 reach the
+//     handler and request 3 must 429, with the cluster-wide bucket sum
+//     pinned at EXACTLY 2 — a mirror-only wiring (in-process left at the
+//     old default) also answers 429 on request 3, but only because the
+//     request reached the DB mirror and incremented it to 3 first.
+//
+// Fresh source IPs per subtest keep the buckets independent.
+func TestBuildRouter_RateLimitsCustom(t *testing.T) {
+	// Per-key API ceiling: the post-auth apiLimiter must honour
+	// rate_limits.api_per_key_per_minute. Only the per-key field is lowered,
+	// so the per-IP pre-auth gate (default 300) cannot be what trips.
+	t.Run("api per-key ceiling", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.APIPerKeyPerMinute = 2
+		})
+		adminID := testutil.SeedTestUser(t, rig.db, "ratelimitadmin", "CorrectPass1!", "admin", true)
+		testutil.SeedTestAPIKey(t, rig.db, adminID, "rate-limits-custom-key", nil)
+
+		get := func() int {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+			r.RemoteAddr = "203.0.113.30:1234"
+			r.Header.Set("X-API-Key", "rate-limits-custom-key")
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, r)
+			return w.Code
+		}
+		for i := 0; i < 2; i++ {
+			if code := get(); code != http.StatusOK {
+				t.Fatalf("authenticated request %d: got %d, want 200 (within the configured per-key budget)", i+1, code)
+			}
+		}
+		if code := get(); code != http.StatusTooManyRequests {
+			t.Fatalf("request 3 with api_per_key_per_minute=2: got %d, want 429 (apiLimiter not wired to rate_limits.api_per_key_per_minute)", code)
+		}
+	})
+
+	// Per-IP API ceiling: the pre-auth apiIPLimiter must honour
+	// rate_limits.api_per_ip_per_minute and trip BEFORE APIKeyAuth — the
+	// third keyless request gets 429, not the 401 an auth-stage refusal
+	// produces.
+	t.Run("api per-IP pre-auth gate", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.APIPerIPPerMinute = 2
+		})
+		get := func() int {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+			r.RemoteAddr = "203.0.113.40:1234"
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, r)
+			return w.Code
+		}
+		for i := 0; i < 2; i++ {
+			if code := get(); code != http.StatusUnauthorized {
+				t.Fatalf("keyless request %d: got %d, want 401 (past the IP gate, refused by APIKeyAuth)", i+1, code)
+			}
+		}
+		if code := get(); code != http.StatusTooManyRequests {
+			t.Fatalf("keyless request 3 with api_per_ip_per_minute=2: got %d, want 429 (apiIPLimiter not wired to rate_limits.api_per_ip_per_minute, or wired after auth)", code)
+		}
+	})
+
+	// Readiness ceiling: /health/ready must honour
+	// rate_limits.health_ready_per_minute (the removed
+	// healthReadyRateLimitPerMinute const's replacement), driven through
+	// buildRouter rather than a standalone limiter.
+	t.Run("health ready ceiling", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.HealthReadyPerMinute = 1
+		})
+		get := func() int {
+			r := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
+			r.RemoteAddr = "203.0.113.50:1234"
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, r)
+			return w.Code
+		}
+		if code := get(); code != http.StatusOK {
+			t.Fatalf("first /health/ready: got %d, want 200 (DB ping + mock PDNS probe are healthy)", code)
+		}
+		if code := get(); code != http.StatusTooManyRequests {
+			t.Fatalf("second /health/ready with health_ready_per_minute=1: got %d, want 429 (healthLimiter not wired to rate_limits.health_ready_per_minute)", code)
+		}
+	})
+
+	// DB mirror, login per-IP family: canonical bucket "login:ip:<ip>" (see
+	// loginIPKey), pre-exhausted at the configured limit of 2.
+	t.Run("login per-IP DB mirror", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.LoginPerIPPerMinute = 2
+		})
+		testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		const ip = "203.0.113.60:4444"
+		form := url.Values{
+			"gorilla.csrf.Token": {rig.csrfToken},
+			"username":           {"alice"},
+			"password":           {"WrongPass1!"},
+		}
+		r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.RemoteAddr = ip
+		r.AddCookie(rig.csrfCookie)
+		preExhaustDBBucket(t, rig.db, loginIPKey(r), 2)
+
+		w := httptest.NewRecorder()
+		rig.router.ServeHTTP(w, r)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("first POST /login with pre-exhausted cluster bucket: got %d, want 429 (dbLoginIPLimiter not wired to rate_limits.login_per_ip_per_minute)", w.Code)
+		}
+	})
+
+	// In-process, login per-IP family: nothing is pre-seeded, so attempts
+	// 1-2 must reach the handler (303 on the failed login) and attempt 3
+	// must die at the in-process loginLimiter. The 429 alone cannot prove
+	// that — a mirror-only wiring also answers 429 on attempt 3 — so the
+	// cluster-wide bucket sum must stay at EXACTLY 2: attempt 3 dying before
+	// the DB mirror is the only way the sum does not become 3.
+	t.Run("login per-IP in-process", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.LoginPerIPPerMinute = 2
+		})
+		testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		const ip = "203.0.113.61:4444"
+		post := func() int {
+			form := url.Values{
+				"gorilla.csrf.Token": {rig.csrfToken},
+				"username":           {"alice"},
+				"password":           {"WrongPass1!"},
+			}
+			r := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.RemoteAddr = ip
+			r.AddCookie(rig.csrfCookie)
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, r)
+			return w.Code
+		}
+		for i := 0; i < 2; i++ {
+			if code := post(); code != http.StatusSeeOther {
+				t.Fatalf("login attempt %d: got %d, want 303 (failed login reaches the handler while the configured budget lasts)", i+1, code)
+			}
+		}
+		if code := post(); code != http.StatusTooManyRequests {
+			t.Fatalf("login attempt 3 with login_per_ip_per_minute=2: got %d, want 429 (loginLimiter not wired to rate_limits.login_per_ip_per_minute)", code)
+		}
+		assertBucketSum(t, rig.db, loginIPKey(newLoginRequest("", ip)), 2)
+	})
+
+	// DB mirror, change-password pair family: canonical bucket
+	// "chpw:pair:<len>:<user>|<ip>" (see changePasswordUserIPKey; the user
+	// half comes from the session context at request time).
+	t.Run("change-password pair DB mirror", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.ChangePasswordPairPerMinute = 2
+		})
+		aliceID := testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		session := rig.sessionCookie(t, aliceID, "alice", "user")
+		const ip = "203.0.113.70:4444"
+		key := changePasswordUserIPKey(newChangePasswordRequest(&models.User{Username: "alice"}, ip))
+		preExhaustDBBucket(t, rig.db, key, 2)
+
+		if code := rig.postChangePassword(session, ip); code != http.StatusTooManyRequests {
+			t.Fatalf("first POST /change-password with pre-exhausted pair bucket: got %d, want 429 (dbChpwPairLimiter not wired to rate_limits.change_password_pair_per_minute)", code)
+		}
+	})
+
+	// In-process, change-password pair family: attempts 1-2 reach the
+	// handler (400 on the wrong current password), attempt 3 must die at the
+	// in-process chpwPairLimiter — proven by the pair bucket sum staying at
+	// EXACTLY 2 (see the login per-IP in-process subtest for the rationale).
+	t.Run("change-password pair in-process", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.ChangePasswordPairPerMinute = 2
+		})
+		aliceID := testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		session := rig.sessionCookie(t, aliceID, "alice", "user")
+		const ip = "203.0.113.71:4444"
+		for i := 0; i < 2; i++ {
+			if code := rig.postChangePassword(session, ip); code != http.StatusBadRequest {
+				t.Fatalf("change-password attempt %d: got %d, want 400 (wrong current password reaches the handler while the configured budget lasts)", i+1, code)
+			}
+		}
+		if code := rig.postChangePassword(session, ip); code != http.StatusTooManyRequests {
+			t.Fatalf("change-password attempt 3 with change_password_pair_per_minute=2: got %d, want 429 (chpwPairLimiter not wired to rate_limits.change_password_pair_per_minute)", code)
+		}
+		assertBucketSum(t, rig.db, changePasswordUserIPKey(newChangePasswordRequest(&models.User{Username: "alice"}, ip)), 2)
+	})
+
+	// DB mirror, change-password global user family: canonical bucket
+	// "chpw:user:<user>" (see changePasswordUserGlobalKey). The pair limiters
+	// keep their default (5) here, so the request reaches the user family.
+	t.Run("change-password user DB mirror", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.ChangePasswordUserPerMinute = 2
+		})
+		aliceID := testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		session := rig.sessionCookie(t, aliceID, "alice", "user")
+		const ip = "203.0.113.80:4444"
+		key := changePasswordUserGlobalKey(newChangePasswordRequest(&models.User{Username: "alice"}, ip))
+		preExhaustDBBucket(t, rig.db, key, 2)
+
+		if code := rig.postChangePassword(session, ip); code != http.StatusTooManyRequests {
+			t.Fatalf("first POST /change-password with pre-exhausted global user bucket: got %d, want 429 (dbChpwUserLimiter not wired to rate_limits.change_password_user_per_minute)", code)
+		}
+	})
+
+	// In-process, change-password global user family: attempts 1-2 reach the
+	// handler (400), attempt 3 must die at the in-process chpwUserLimiter —
+	// proven by the global user bucket sum staying at EXACTLY 2. The pair
+	// limiters keep their default (5), so they admit all three attempts and
+	// cannot be what trips.
+	t.Run("change-password user in-process", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.ChangePasswordUserPerMinute = 2
+		})
+		aliceID := testutil.SeedTestUser(t, rig.db, "alice", "CorrectPass1!", "user", true)
+		session := rig.sessionCookie(t, aliceID, "alice", "user")
+		const ip = "203.0.113.81:4444"
+		for i := 0; i < 2; i++ {
+			if code := rig.postChangePassword(session, ip); code != http.StatusBadRequest {
+				t.Fatalf("change-password attempt %d: got %d, want 400 (wrong current password reaches the handler while the configured budget lasts)", i+1, code)
+			}
+		}
+		if code := rig.postChangePassword(session, ip); code != http.StatusTooManyRequests {
+			t.Fatalf("change-password attempt 3 with change_password_user_per_minute=2: got %d, want 429 (chpwUserLimiter not wired to rate_limits.change_password_user_per_minute)", code)
+		}
+		assertBucketSum(t, rig.db, changePasswordUserGlobalKey(newChangePasswordRequest(&models.User{Username: "alice"}, ip)), 2)
+	})
+
+	// DB mirror, SSO per-IP family: canonical bucket "sso:ip:<ip>" (see
+	// ssoIPKey). OIDC is unconfigured, so the handler's disabled no-op (303)
+	// is the "mirror let it through" signal; only 429 proves the wiring.
+	t.Run("sso per-IP DB mirror", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.SSOPerIPPerMinute = 2
+		})
+		const ip = "203.0.113.90:4444"
+		preExhaustDBBucket(t, rig.db, ssoIPKey(newSSORequest(ip)), 2)
+
+		w := httptest.NewRecorder()
+		rig.router.ServeHTTP(w, newSSORequest(ip))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("first GET /auth/oidc/{provider}/login with pre-exhausted cluster bucket: got %d, want 429 (dbSsoIPLimiter not wired to rate_limits.sso_per_ip_per_minute)", w.Code)
+		}
+	})
+
+	// In-process, SSO per-IP family: hits 1-2 reach the handler (303, the
+	// disabled-OIDC no-op), hit 3 must die at the in-process ssoIPLimiter —
+	// proven by the SSO bucket sum staying at EXACTLY 2 (see the login
+	// per-IP in-process subtest for the rationale).
+	t.Run("sso per-IP in-process", func(t *testing.T) {
+		rig := setupRateLimitsRig(t, func(cfg *config.Config) {
+			cfg.RateLimits.SSOPerIPPerMinute = 2
+		})
+		const ip = "203.0.113.91:4444"
+		get := func() int {
+			w := httptest.NewRecorder()
+			rig.router.ServeHTTP(w, newSSORequest(ip))
+			return w.Code
+		}
+		for i := 0; i < 2; i++ {
+			if code := get(); code != http.StatusSeeOther {
+				t.Fatalf("SSO login hit %d: got %d, want 303 (disabled-OIDC no-op reaches the handler while the configured budget lasts)", i+1, code)
+			}
+		}
+		if code := get(); code != http.StatusTooManyRequests {
+			t.Fatalf("SSO login hit 3 with sso_per_ip_per_minute=2: got %d, want 429 (ssoIPLimiter not wired to rate_limits.sso_per_ip_per_minute)", code)
+		}
+		assertBucketSum(t, rig.db, ssoIPKey(newSSORequest(ip)), 2)
+	})
+}

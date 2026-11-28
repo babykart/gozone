@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/babykart/gozone/internal/config"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
 	"github.com/babykart/gozone/internal/testutil"
@@ -174,7 +175,11 @@ func TestLoginUsernameRateLimit_EmptyUsernameNotBypassed(t *testing.T) {
 // amplification surface) and leaked dependency status to unauthenticated
 // callers.
 func TestHealthReadyRateLimit_BlocksBeforeOutboundWork(t *testing.T) {
-	limiter := middleware.NewRateLimiter(healthReadyRateLimitPerMinute)
+	// The readiness ceiling now lives in config (rate_limits.
+	// health_ready_per_minute, wired by buildRouter); the test locks onto the
+	// same default the router wires instead of duplicating the number.
+	limit := config.DefaultConfig().RateLimits.HealthReadyPerMinute
+	limiter := middleware.NewRateLimiter(limit)
 	t.Cleanup(limiter.Close)
 
 	var handlerCalls int32
@@ -188,7 +193,7 @@ func TestHealthReadyRateLimit_BlocksBeforeOutboundWork(t *testing.T) {
 	// httptest pins RemoteAddr to "192.0.2.1:1234", so every request draws
 	// from the same per-IP bucket.
 	var lastCode int
-	for i := 0; i < healthReadyRateLimitPerMinute+5; i++ {
+	for i := 0; i < limit+5; i++ {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodGet, "/health/ready", nil)
 		stack.ServeHTTP(w, r)
@@ -198,9 +203,9 @@ func TestHealthReadyRateLimit_BlocksBeforeOutboundWork(t *testing.T) {
 	if lastCode != http.StatusTooManyRequests {
 		t.Errorf("request past the bucket must return 429, got %d", lastCode)
 	}
-	if got := atomic.LoadInt32(&handlerCalls); got != healthReadyRateLimitPerMinute {
+	if got := atomic.LoadInt32(&handlerCalls); got != int32(limit) {
 		t.Errorf("handler invoked %d times, want exactly %d (the limiter must gate the outbound DB/PowerDNS work)",
-			got, healthReadyRateLimitPerMinute)
+			got, limit)
 	}
 	if ra := lastRetryAfter(stack); ra == "" {
 		t.Error("expected a Retry-After header on the 429 response")

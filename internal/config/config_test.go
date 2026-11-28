@@ -1647,6 +1647,201 @@ func TestLoadDocListsEveryEnvOverride(t *testing.T) {
 			t.Errorf("%s is documented in Load's comment but no code handles it — remove it from the list", v)
 		}
 	}
+
+	// The rate_limits group is pinned variable-by-variable on top of the
+	// mechanical check: those loops only catch drift once an override exists
+	// in the table, so the seven GOZONE_RATE_LIMITS_* names are required up
+	// front — this block fails until the overrides AND their doc entries land.
+	rateLimitsVars := []string{
+		"GOZONE_RATE_LIMITS_API_PER_KEY_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_API_PER_IP_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_LOGIN_PER_IP_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_CHANGE_PASSWORD_PAIR_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_CHANGE_PASSWORD_USER_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_SSO_PER_IP_PER_MINUTE",
+		"GOZONE_RATE_LIMITS_HEALTH_READY_PER_MINUTE",
+	}
+	for _, v := range rateLimitsVars {
+		if !handled[v] {
+			t.Errorf("%s is not handled by the override tables — the rate_limits section must wire it", v)
+		}
+		if !documented[v] {
+			t.Errorf("%s is missing from Load's doc comment — document it in the rate_limits group", v)
+		}
+	}
+}
+
+// TestRateLimitsDefaults pins the out-of-the-box rate_limits ceilings to the
+// exact literals the router hardcoded before the section existed (100
+// per-key API, 300 per-IP API, 5 login per-IP, 5 change-password pair, 30
+// change-password user, 30 SSO per-IP, 120 health/ready). A drift in any
+// default silently re-tunes every deployment that never set the section.
+func TestRateLimitsDefaults(t *testing.T) {
+	want := RateLimitsConfig{
+		APIPerKeyPerMinute:          100,
+		APIPerIPPerMinute:           300,
+		LoginPerIPPerMinute:         5,
+		ChangePasswordPairPerMinute: 5,
+		ChangePasswordUserPerMinute: 30,
+		SSOPerIPPerMinute:           30,
+		HealthReadyPerMinute:        120,
+	}
+	if got := DefaultConfig().RateLimits; got != want {
+		t.Errorf("DefaultConfig().RateLimits = %+v, want %+v", got, want)
+	}
+	// Load("") starts from DefaultConfig, so the merged result must carry the
+	// same ceilings when neither YAML nor env overrides anything.
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RateLimits != want {
+		t.Errorf("Load RateLimits = %+v, want %+v", cfg.RateLimits, want)
+	}
+}
+
+// TestRateLimitsYAMLOverride covers the rate_limits YAML section: all seven
+// keys must map onto their RateLimitsConfig fields, and unrelated sections
+// must keep their defaults.
+func TestRateLimitsYAMLOverride(t *testing.T) {
+	content := `
+rate_limits:
+  api_per_key_per_minute: 11
+  api_per_ip_per_minute: 22
+  login_per_ip_per_minute: 3
+  change_password_pair_per_minute: 4
+  change_password_user_per_minute: 6
+  sso_per_ip_per_minute: 7
+  health_ready_per_minute: 8
+`
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := RateLimitsConfig{
+		APIPerKeyPerMinute:          11,
+		APIPerIPPerMinute:           22,
+		LoginPerIPPerMinute:         3,
+		ChangePasswordPairPerMinute: 4,
+		ChangePasswordUserPerMinute: 6,
+		SSOPerIPPerMinute:           7,
+		HealthReadyPerMinute:        8,
+	}
+	if cfg.RateLimits != want {
+		t.Errorf("RateLimits = %+v, want %+v", cfg.RateLimits, want)
+	}
+	// A section the file does not mention is untouched by the new one.
+	if cfg.Server.Port != 8080 {
+		t.Errorf("server.port must keep its default 8080, got %d", cfg.Server.Port)
+	}
+}
+
+// TestRateLimitsEnvOverride pins the GOZONE_RATE_LIMITS_* mapping: every one
+// of the seven ceilings has an env override, and env beats the YAML value.
+func TestRateLimitsEnvOverride(t *testing.T) {
+	// The file carries different values so the test proves precedence (env
+	// wins over YAML), not just application.
+	content := `
+rate_limits:
+  api_per_key_per_minute: 11
+  api_per_ip_per_minute: 22
+  login_per_ip_per_minute: 3
+  change_password_pair_per_minute: 4
+  change_password_user_per_minute: 6
+  sso_per_ip_per_minute: 7
+  health_ready_per_minute: 8
+`
+	t.Setenv("GOZONE_RATE_LIMITS_API_PER_KEY_PER_MINUTE", "111")
+	t.Setenv("GOZONE_RATE_LIMITS_API_PER_IP_PER_MINUTE", "222")
+	t.Setenv("GOZONE_RATE_LIMITS_LOGIN_PER_IP_PER_MINUTE", "13")
+	t.Setenv("GOZONE_RATE_LIMITS_CHANGE_PASSWORD_PAIR_PER_MINUTE", "14")
+	t.Setenv("GOZONE_RATE_LIMITS_CHANGE_PASSWORD_USER_PER_MINUTE", "16")
+	t.Setenv("GOZONE_RATE_LIMITS_SSO_PER_IP_PER_MINUTE", "17")
+	t.Setenv("GOZONE_RATE_LIMITS_HEALTH_READY_PER_MINUTE", "18")
+
+	cfg, err := Load(writeTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := RateLimitsConfig{
+		APIPerKeyPerMinute:          111,
+		APIPerIPPerMinute:           222,
+		LoginPerIPPerMinute:         13,
+		ChangePasswordPairPerMinute: 14,
+		ChangePasswordUserPerMinute: 16,
+		SSOPerIPPerMinute:           17,
+		HealthReadyPerMinute:        18,
+	}
+	if cfg.RateLimits != want {
+		t.Errorf("RateLimits = %+v, want %+v (env must override the YAML values)", cfg.RateLimits, want)
+	}
+}
+
+// TestRateLimitsValidation pins the floor: every rate_limits field must be
+// >= 1. A zero or negative ceiling would silently disable (or invert) the
+// limiter it feeds, so a typo must fail startup with an error naming the
+// dotted key, exactly like every other validated section.
+func TestRateLimitsValidation(t *testing.T) {
+	fields := []struct {
+		yamlKey string
+		set     func(cfg *Config, n int)
+	}{
+		{"api_per_key_per_minute", func(cfg *Config, n int) { cfg.RateLimits.APIPerKeyPerMinute = n }},
+		{"api_per_ip_per_minute", func(cfg *Config, n int) { cfg.RateLimits.APIPerIPPerMinute = n }},
+		{"login_per_ip_per_minute", func(cfg *Config, n int) { cfg.RateLimits.LoginPerIPPerMinute = n }},
+		{"change_password_pair_per_minute", func(cfg *Config, n int) { cfg.RateLimits.ChangePasswordPairPerMinute = n }},
+		{"change_password_user_per_minute", func(cfg *Config, n int) { cfg.RateLimits.ChangePasswordUserPerMinute = n }},
+		{"sso_per_ip_per_minute", func(cfg *Config, n int) { cfg.RateLimits.SSOPerIPPerMinute = n }},
+		{"health_ready_per_minute", func(cfg *Config, n int) { cfg.RateLimits.HealthReadyPerMinute = n }},
+	}
+	for _, f := range fields {
+		for _, bad := range []int{0, -1} {
+			t.Run(fmt.Sprintf("%s=%d", f.yamlKey, bad), func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.Server.SecretKey = strings.Repeat("k", 64)
+				f.set(cfg, bad)
+				err := cfg.validate()
+				if err == nil {
+					t.Fatalf("expected error for rate_limits.%s = %d, got nil", f.yamlKey, bad)
+				}
+				if !strings.Contains(err.Error(), "rate_limits."+f.yamlKey) {
+					t.Errorf("error must name rate_limits.%s, got %v", f.yamlKey, err)
+				}
+				if !strings.Contains(err.Error(), "must be at least 1") {
+					t.Errorf("error must contain %q, got %v", "must be at least 1", err)
+				}
+			})
+		}
+	}
+
+	t.Run("all fields at 1 validate", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		cfg.RateLimits = RateLimitsConfig{
+			APIPerKeyPerMinute:          1,
+			APIPerIPPerMinute:           1,
+			LoginPerIPPerMinute:         1,
+			ChangePasswordPairPerMinute: 1,
+			ChangePasswordUserPerMinute: 1,
+			SSOPerIPPerMinute:           1,
+			HealthReadyPerMinute:        1,
+		}
+		if err := cfg.validate(); err != nil {
+			t.Errorf("all-1 rate_limits must be accepted, got %v", err)
+		}
+	})
+
+	// The same floor must hold when the value arrives through a YAML file
+	// (the operator path), not only through direct struct mutation.
+	t.Run("yaml zero fails Load", func(t *testing.T) {
+		_, err := Load(writeTempConfig(t, "rate_limits:\n  health_ready_per_minute: 0\n"))
+		if err == nil {
+			t.Fatal("expected Load to reject rate_limits.health_ready_per_minute: 0, got nil")
+		}
+		if !strings.Contains(err.Error(), "rate_limits.health_ready_per_minute") {
+			t.Errorf("Load error must name rate_limits.health_ready_per_minute, got %v", err)
+		}
+	})
 }
 
 // TestMCPDefaults pins the out-of-the-box MCP posture: disabled, read-only

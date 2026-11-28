@@ -45,17 +45,18 @@ func ParseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 
 // Config holds all configuration for the application.
 type Config struct {
-	Server    ServerConfig    `yaml:"server"`
-	Database  DatabaseConfig  `yaml:"database"`
-	PowerDNS  PowerDNSConfig  `yaml:"powerdns"`
-	Auth      AuthConfig      `yaml:"auth"`
-	Logging   LoggingConfig   `yaml:"logging"`
-	Admin     AdminConfig     `yaml:"admin"`
-	Activity  ActivityConfig  `yaml:"activity"`
-	LoginLock LoginLockConfig `yaml:"login_lock"`
-	Password  PasswordConfig  `yaml:"password"`
-	OIDC      OIDCConfig      `yaml:"oidc"`
-	MCP       MCPConfig       `yaml:"mcp"`
+	Server     ServerConfig     `yaml:"server"`
+	Database   DatabaseConfig   `yaml:"database"`
+	PowerDNS   PowerDNSConfig   `yaml:"powerdns"`
+	Auth       AuthConfig       `yaml:"auth"`
+	Logging    LoggingConfig    `yaml:"logging"`
+	Admin      AdminConfig      `yaml:"admin"`
+	Activity   ActivityConfig   `yaml:"activity"`
+	LoginLock  LoginLockConfig  `yaml:"login_lock"`
+	RateLimits RateLimitsConfig `yaml:"rate_limits"`
+	Password   PasswordConfig   `yaml:"password"`
+	OIDC       OIDCConfig       `yaml:"oidc"`
+	MCP        MCPConfig        `yaml:"mcp"`
 }
 
 // MCPConfig configures the MCP (Model Context Protocol) server that exposes
@@ -133,6 +134,42 @@ type LoginLockConfig struct {
 	// the login_attempts table before being purged. Should be greater than
 	// LockoutDurationMinutes so the lockout window can be reliably enforced.
 	AttemptsRetentionHours int `yaml:"attempts_retention_hours"`
+}
+
+// RateLimitsConfig holds the per-minute rate-limit ceilings wired into the
+// HTTP router (see buildRouter). The login, change-password and SSO
+// ceilings are enforced twice — an in-process limiter in front as a cheap
+// flood gate, plus a cluster-wide DBRateLimiter mirror on the shared
+// rate_limit_counters table — while the API and readiness ceilings are
+// per-instance anti-flood throttles (the readiness limiter must never
+// depend on the database it probes). Every value must be at least 1: a
+// zero or negative ceiling would silently disable (or invert) the limiter
+// it feeds, so validate() rejects it at startup.
+type RateLimitsConfig struct {
+	// APIPerKeyPerMinute caps authenticated API requests per API key (the
+	// post-auth limiter). REST and MCP share the same limiter instances.
+	APIPerKeyPerMinute int `yaml:"api_per_key_per_minute"`
+	// APIPerIPPerMinute caps API requests per source IP, counted BEFORE
+	// authentication so a key-rotation flood is refused before any API-key
+	// database lookup.
+	APIPerIPPerMinute int `yaml:"api_per_ip_per_minute"`
+	// LoginPerIPPerMinute caps login attempts per source IP.
+	LoginPerIPPerMinute int `yaml:"login_per_ip_per_minute"`
+	// ChangePasswordPairPerMinute caps change-password attempts per
+	// (user, IP) pair, so one user's retry burst cannot 429 another user
+	// behind the same NAT address.
+	ChangePasswordPairPerMinute int `yaml:"change_password_pair_per_minute"`
+	// ChangePasswordUserPerMinute caps change-password attempts per user
+	// across ALL source IPs — the distributed current-password-guessing cap.
+	ChangePasswordUserPerMinute int `yaml:"change_password_user_per_minute"`
+	// SSOPerIPPerMinute caps OIDC login/callback hits per source IP. One
+	// SSO sign-in costs two route hits (redirect + callback), so values
+	// below 2 break the sign-in pair.
+	SSOPerIPPerMinute int `yaml:"sso_per_ip_per_minute"`
+	// HealthReadyPerMinute caps unauthenticated /health/ready probes per
+	// source IP. Keep it at or above the deployment's probe traffic: a
+	// value below it can mark healthy pods unhealthy.
+	HealthReadyPerMinute int `yaml:"health_ready_per_minute"`
 }
 
 // ServerConfig holds HTTP server settings.
@@ -512,6 +549,18 @@ func DefaultConfig() *Config {
 			UsernameGlobalRateLimitPerMinute: 60,
 			AttemptsRetentionHours:           24,
 		},
+		RateLimits: RateLimitsConfig{
+			// The historical hardcoded ceilings — the exact literals the
+			// router hardwired before this section existed. Keep config.yaml
+			// in sync.
+			APIPerKeyPerMinute:          100,
+			APIPerIPPerMinute:           300,
+			LoginPerIPPerMinute:         5,
+			ChangePasswordPairPerMinute: 5,
+			ChangePasswordUserPerMinute: 30,
+			SSOPerIPPerMinute:           30,
+			HealthReadyPerMinute:        120,
+		},
 		Password: PasswordConfig{
 			MinLength:        8,
 			MaxLength:        72,
@@ -564,6 +613,13 @@ func DefaultConfig() *Config {
 //	            GOZONE_LOGIN_USERNAME_RATE_PER_MINUTE,
 //	            GOZONE_LOGIN_USERNAME_GLOBAL_RATE_PER_MINUTE,
 //	            GOZONE_LOGIN_ATTEMPTS_RETENTION_HOURS
+//	rate limits: GOZONE_RATE_LIMITS_API_PER_KEY_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_API_PER_IP_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_LOGIN_PER_IP_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_CHANGE_PASSWORD_PAIR_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_CHANGE_PASSWORD_USER_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_SSO_PER_IP_PER_MINUTE,
+//	            GOZONE_RATE_LIMITS_HEALTH_READY_PER_MINUTE
 //	password:   GOZONE_PASSWORD_MIN_LENGTH, GOZONE_PASSWORD_MAX_LENGTH,
 //	            GOZONE_PASSWORD_HISTORY_SIZE, GOZONE_PASSWORD_MAX_AGE_DAYS,
 //	            GOZONE_PASSWORD_EXPIRY_WARN_DAYS, GOZONE_PASSWORD_REQUIRE_UPPERCASE,
@@ -797,6 +853,26 @@ func (cfg *Config) validate() error {
 		cfg.LoginLock.AttemptsRetentionHours*60 < cfg.LoginLock.LockoutDurationMinutes {
 		return fmt.Errorf("invalid login_lock.attempts_retention_hours %d: must cover the lockout window of %d minutes (set it to at least %d hours, or 0 to keep attempts forever)",
 			cfg.LoginLock.AttemptsRetentionHours, cfg.LoginLock.LockoutDurationMinutes, (cfg.LoginLock.LockoutDurationMinutes+59)/60)
+	}
+
+	// Every rate_limits ceiling must be at least 1: a zero or negative value
+	// would silently disable (or invert) the limiter it feeds, so a typo
+	// fails startup with an error naming the dotted key.
+	for _, f := range []struct {
+		key string
+		val int
+	}{
+		{"api_per_key_per_minute", cfg.RateLimits.APIPerKeyPerMinute},
+		{"api_per_ip_per_minute", cfg.RateLimits.APIPerIPPerMinute},
+		{"login_per_ip_per_minute", cfg.RateLimits.LoginPerIPPerMinute},
+		{"change_password_pair_per_minute", cfg.RateLimits.ChangePasswordPairPerMinute},
+		{"change_password_user_per_minute", cfg.RateLimits.ChangePasswordUserPerMinute},
+		{"sso_per_ip_per_minute", cfg.RateLimits.SSOPerIPPerMinute},
+		{"health_ready_per_minute", cfg.RateLimits.HealthReadyPerMinute},
+	} {
+		if f.val < 1 {
+			return fmt.Errorf("invalid rate_limits.%s %d: must be at least 1", f.key, f.val)
+		}
 	}
 
 	if cfg.Password.MinLength < 0 {
@@ -1220,6 +1296,14 @@ var envOverrides = []envOverride{
 	intOverride{"GOZONE_LOGIN_USERNAME_RATE_PER_MINUTE", func(c *Config, n int) { c.LoginLock.UsernameRateLimitPerMinute = n }},
 	intOverride{"GOZONE_LOGIN_USERNAME_GLOBAL_RATE_PER_MINUTE", func(c *Config, n int) { c.LoginLock.UsernameGlobalRateLimitPerMinute = n }},
 	intOverride{"GOZONE_LOGIN_ATTEMPTS_RETENTION_HOURS", func(c *Config, n int) { c.LoginLock.AttemptsRetentionHours = n }},
+	// rate limits (the router wiring reads these ceilings in buildRouter)
+	intOverride{"GOZONE_RATE_LIMITS_API_PER_KEY_PER_MINUTE", func(c *Config, n int) { c.RateLimits.APIPerKeyPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_API_PER_IP_PER_MINUTE", func(c *Config, n int) { c.RateLimits.APIPerIPPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_LOGIN_PER_IP_PER_MINUTE", func(c *Config, n int) { c.RateLimits.LoginPerIPPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_CHANGE_PASSWORD_PAIR_PER_MINUTE", func(c *Config, n int) { c.RateLimits.ChangePasswordPairPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_CHANGE_PASSWORD_USER_PER_MINUTE", func(c *Config, n int) { c.RateLimits.ChangePasswordUserPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_SSO_PER_IP_PER_MINUTE", func(c *Config, n int) { c.RateLimits.SSOPerIPPerMinute = n }},
+	intOverride{"GOZONE_RATE_LIMITS_HEALTH_READY_PER_MINUTE", func(c *Config, n int) { c.RateLimits.HealthReadyPerMinute = n }},
 	// password policy
 	intOverride{"GOZONE_PASSWORD_MIN_LENGTH", func(c *Config, n int) { c.Password.MinLength = n }},
 	intOverride{"GOZONE_PASSWORD_MAX_LENGTH", func(c *Config, n int) { c.Password.MaxLength = n }},

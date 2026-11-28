@@ -88,7 +88,8 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	// for everyone else; the global ceiling bounds distributed brute-force
 	// (many IPs, one target username). The OIDC login/callback routes do NOT
 	// share any family with /login anymore: they draw from their own dedicated
-	// per-IP family (sso:ip:, 30/min — see ssoIPLimiter below). All /login keys
+	// per-IP family (sso:ip:, default 30/min via rate_limits.sso_per_ip_per_minute
+	// — see ssoIPLimiter below). All /login keys
 	// are namespaced per family (login:ip: / login:pair: / login:user:, see
 	// ratelimit.go).
 	//
@@ -101,9 +102,9 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	// not DB-flooding. This ordering asymmetry vs /login is intentional:
 	// /login has no separate auth middleware, so all limiting is pre-handler;
 	// /api splits at the auth boundary.
-	loginLimiter := middleware.NewRateLimiter(5)   // 5 requests per minute per IP
-	apiLimiter := middleware.NewRateLimiter(100)   // 100 requests per minute per API key (post-auth)
-	apiIPLimiter := middleware.NewRateLimiter(300) // 300 requests per minute per IP (pre-auth gate)
+	loginLimiter := middleware.NewRateLimiter(cfg.RateLimits.LoginPerIPPerMinute) // default 5/min per IP, configurable via rate_limits.login_per_ip_per_minute
+	apiLimiter := middleware.NewRateLimiter(cfg.RateLimits.APIPerKeyPerMinute)    // default 100/min per API key (post-auth), configurable via rate_limits.api_per_key_per_minute
+	apiIPLimiter := middleware.NewRateLimiter(cfg.RateLimits.APIPerIPPerMinute)   // default 300/min per IP (pre-auth gate), configurable via rate_limits.api_per_ip_per_minute
 	// Cluster-wide counterparts of the login limiters, backed by the shared
 	// rate_limit_counters table: every replica draws from the same budget, so
 	// the login ceiling no longer scales with the instance count. The
@@ -111,7 +112,7 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	// absorbed there before it reaches the database. The API and health
 	// limiters remain per-instance on purpose: they are anti-flood throttles,
 	// and the health limiter must never depend on the database it probes.
-	dbLoginIPLimiter := middleware.NewDBRateLimiter(db, 5)
+	dbLoginIPLimiter := middleware.NewDBRateLimiter(db, cfg.RateLimits.LoginPerIPPerMinute)
 	var dbLoginUserIPLimiter *middleware.DBRateLimiter
 	if cfg.LoginLock.UsernameRateLimitPerMinute > 0 {
 		dbLoginUserIPLimiter = middleware.NewDBRateLimiter(db, cfg.LoginLock.UsernameRateLimitPerMinute)
@@ -124,12 +125,15 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	// a DB ping plus a PowerDNS HTTP call that deliberately bypasses the
 	// cache. Without a bound it is an amplification surface (each cheap
 	// request forces outbound work) and leaks dependency status to anonymous
-	// callers. The ceiling is generous on purpose: one probe per second
-	// sustained, which also absorbs several pods' kubelet probes aggregating
-	// behind a single node IP. Liveness (/health/live) is deliberately NOT
-	// limited: it does no work (constant response) and throttling it could
-	// get a healthy container killed during a traffic spike.
-	healthLimiter := middleware.NewRateLimiter(healthReadyRateLimitPerMinute)
+	// callers. The ceiling is generous on purpose: default 120/min (one probe
+	// per second sustained, configurable via rate_limits.health_ready_per_minute),
+	// which also absorbs several pods' kubelet probes aggregating behind a
+	// single node IP — keep it at or above the deployment's probe traffic or
+	// healthy pods can be marked unhealthy. Liveness (/health/live) is
+	// deliberately NOT limited: it does no work (constant response) and
+	// throttling it could get a healthy container killed during a traffic
+	// spike.
+	healthLimiter := middleware.NewRateLimiter(cfg.RateLimits.HealthReadyPerMinute)
 	var loginUserIPLimiter *middleware.RateLimiter
 	if cfg.LoginLock.UsernameRateLimitPerMinute > 0 {
 		loginUserIPLimiter = middleware.NewRateLimiter(cfg.LoginLock.UsernameRateLimitPerMinute)
@@ -145,35 +149,38 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	// POST /change-password stack: two families, each AND-compounded and
 	// each backed twice (in-process limiter in front, cluster-wide DB
 	// counterpart behind):
-	//   chpwPairLimiter/dbChpwPairLimiter (per user+IP pair, 5/min)
+	//   chpwPairLimiter/dbChpwPairLimiter (per user+IP pair, default 5/min,
+	//     rate_limits.change_password_pair_per_minute)
 	//     → chpwUserLimiter/dbChpwUserLimiter (global per-user ceiling,
-	//       30/min, IP-independent)
+	//       default 30/min, rate_limits.change_password_user_per_minute,
+	//       IP-independent)
 	//     → ChangePassword
 	// The route sits inside the authenticated group, so the key funcs read
 	// the session user from the context (unlike /login, which keys on the
 	// submitted form). The pair family isolates retry bursts per (user, IP)
 	// so one user behind a shared NAT address cannot 429 another; the
 	// global family bounds distributed current-password guessing for one
-	// account across rotated source addresses. Ceilings are fixed (same
-	// fixed-ceiling convention as loginLimiter's 5/min). GET /change-password
+	// account across rotated source addresses. GET /change-password
 	// is deliberately unwired.
-	chpwPairLimiter := middleware.NewRateLimiter(5)
-	chpwUserLimiter := middleware.NewRateLimiter(30)
-	dbChpwPairLimiter := middleware.NewDBRateLimiter(db, 5)
-	dbChpwUserLimiter := middleware.NewDBRateLimiter(db, 30)
+	chpwPairLimiter := middleware.NewRateLimiter(cfg.RateLimits.ChangePasswordPairPerMinute)
+	chpwUserLimiter := middleware.NewRateLimiter(cfg.RateLimits.ChangePasswordUserPerMinute)
+	dbChpwPairLimiter := middleware.NewDBRateLimiter(db, cfg.RateLimits.ChangePasswordPairPerMinute)
+	dbChpwUserLimiter := middleware.NewDBRateLimiter(db, cfg.RateLimits.ChangePasswordUserPerMinute)
 
 	// Dedicated per-IP budget for the OIDC login/callback pair: a single SSO
-	// sign-in costs two route hits (redirect + callback), so 30/min per
-	// address ≈ 15 sign-ins/min. The state parameter these routes carry is
-	// high-entropy AES-GCM ciphertext — this is flood control, not
-	// brute-force defence, hence the generous ceiling (the /login budget
-	// stays at its strict 5/min, and the two families no longer drain each
-	// other: SSO traffic behind a shared egress address must not exhaust the
-	// password-login budget, nor be exhausted by it). Keys live in their own
-	// "sso:ip:" family (see ratelimit.go), disjoint from the login families
-	// in the shared rate_limit_counters namespace.
-	ssoIPLimiter := middleware.NewRateLimiter(30)
-	dbSsoIPLimiter := middleware.NewDBRateLimiter(db, 30)
+	// sign-in costs two route hits (redirect + callback), so the default
+	// 30/min per address (configurable via rate_limits.sso_per_ip_per_minute)
+	// ≈ 15 sign-ins/min — values below 2 break the sign-in pair. The state
+	// parameter these routes carry is high-entropy AES-GCM ciphertext — this
+	// is flood control, not brute-force defence, hence the generous ceiling
+	// (the /login budget stays at its strict default 5/min, and the two
+	// families no longer drain each other: SSO traffic behind a shared egress
+	// address must not exhaust the password-login budget, nor be exhausted by
+	// it). Keys live in their own "sso:ip:" family (see ratelimit.go),
+	// disjoint from the login families in the shared rate_limit_counters
+	// namespace.
+	ssoIPLimiter := middleware.NewRateLimiter(cfg.RateLimits.SSOPerIPPerMinute)
+	dbSsoIPLimiter := middleware.NewDBRateLimiter(db, cfg.RateLimits.SSOPerIPPerMinute)
 
 	// Session lifetime policy: idle inactivity timeout and/or an absolute
 	// refresh cap. Both default to 0 (disabled) → AuthWithPolicy behaves
@@ -250,7 +257,8 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 		// is not authenticated yet): the login endpoint redirects to the IdP,
 		// and the callback completes the flow and establishes a session. They
 		// draw from the dedicated SSO per-IP family (ssoIPLimiter/ssoIPKey,
-		// 30/min — see above), NOT /login's 5/min brute-force budget: one
+		// default 30/min via rate_limits.sso_per_ip_per_minute — see above),
+		// NOT /login's brute-force budget: one
 		// sign-in costs two route hits, and the throttled state parameter is
 		// high-entropy AES-GCM ciphertext, so this is flood control.
 		r.With(ssoIPLimiter.Limit(ssoIPKey),
