@@ -884,7 +884,13 @@ func TestAuth_SuccessViaCookie(t *testing.T) {
 	}
 }
 
-func TestAuth_SuccessViaAuthorizationBearer(t *testing.T) {
+// TestAuth_BearerSessionTokenRejected pins the cookie-only contract: a VALID
+// session JWT presented in the Authorization header (with no session cookie)
+// must NOT authenticate. Web session authentication reads only the session
+// cookie — the Authorization header belongs to APIKeyAuth on the API/MCP
+// surfaces — so the request is redirected to /login and the handler never
+// runs.
+func TestAuth_BearerSessionTokenRejected(t *testing.T) {
 	db := newTestAuthDB(t)
 	userID := seedTestUser(t, db, "bearerweb", "user", true)
 
@@ -895,10 +901,7 @@ func TestAuth_SuccessViaAuthorizationBearer(t *testing.T) {
 
 	mw := Auth(db, testSecret, 0)
 	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		user := GetUser(r)
-		if user == nil {
-			t.Fatal("expected user in context")
-		}
+		t.Error("handler should not be called: a Bearer session token is not a web credential")
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -907,20 +910,28 @@ func TestAuth_SuccessViaAuthorizationBearer(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+token)
 	handler.ServeHTTP(w, r)
 
-	if w.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", w.Code)
+	if w.Code != http.StatusSeeOther {
+		t.Errorf("expected 303 redirect, got %d", w.Code)
+	}
+	if loc := w.Header().Get("Location"); !strings.HasSuffix(loc, "/login") {
+		t.Errorf("expected redirect to /login, got %q", loc)
 	}
 }
 
-func TestAuth_CookiePreferredOverHeader(t *testing.T) {
+// TestAuth_HeaderIgnoredWhenCookiePresent proves the Authorization header is
+// not merely "second choice" but never consulted at all: with a valid session
+// cookie present, a header carrying a DIFFERENT user's valid session token
+// causes no interference — the cookie user authenticates.
+func TestAuth_HeaderIgnoredWhenCookiePresent(t *testing.T) {
 	db := newTestAuthDB(t)
 	userID := seedTestUser(t, db, "cookie-pref", "user", true)
+	otherID := seedTestUser(t, db, "other", "user", true)
 
 	cookieToken, err := GenerateToken(&models.User{ID: userID, Username: "cookie-pref", Role: "user"}, testSecret, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	headerToken, err := GenerateToken(&models.User{ID: userID, Username: "other", Role: "user"}, testSecret, time.Hour)
+	headerToken, err := GenerateToken(&models.User{ID: otherID, Username: "other", Role: "user"}, testSecret, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -941,6 +952,40 @@ func TestAuth_CookiePreferredOverHeader(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
 	r.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: cookieToken})
 	r.Header.Set("Authorization", "Bearer "+headerToken)
+	handler.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", w.Code)
+	}
+}
+
+// TestAuth_CookieStillWorks is the happy-path guard of the cookie-only
+// contract: a valid session cookie alone authenticates and lands the user in
+// the request context — removing the header fallback must not over-reach.
+func TestAuth_CookieStillWorks(t *testing.T) {
+	db := newTestAuthDB(t)
+	userID := seedTestUser(t, db, "cookieonly", "user", true)
+
+	token, err := GenerateToken(&models.User{ID: userID, Username: "cookieonly", Role: "user"}, testSecret, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mw := Auth(db, testSecret, 0)
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user := GetUser(r)
+		if user == nil {
+			t.Fatal("expected user in context")
+		}
+		if user.Username != "cookieonly" {
+			t.Errorf("expected cookieonly, got %s", user.Username)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+	r.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: token})
 	handler.ServeHTTP(w, r)
 
 	if w.Code != http.StatusOK {

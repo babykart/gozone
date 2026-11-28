@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -208,6 +207,10 @@ func ParseToken(tokenString string, secret []byte) (*Claims, error) {
 // AuthWithPolicy with a nil tracker.
 // Callers that configure idle/absolute session limits use AuthWithPolicy with a
 // SessionTracker.
+//
+// Authentication reads ONLY the session cookie: the Authorization header is
+// never consulted on web routes (it belongs to APIKeyAuth on the API/MCP
+// surfaces). A request without a session cookie is redirected to /login.
 func Auth(db *database.DB, secret []byte, passwordMaxAgeDays int) func(http.Handler) http.Handler {
 	return AuthWithPolicy(db, secret, nil, 0, passwordMaxAgeDays)
 }
@@ -228,23 +231,21 @@ func Auth(db *database.DB, secret []byte, passwordMaxAgeDays int) func(http.Hand
 // session whose password aged past the limit is flagged must_change_password
 // once and forced through /change-password, matching the Login and APIKeyAuth
 // enforcement of the same policy.
+//
+// Authentication reads ONLY the session cookie: the Authorization header is
+// never consulted on web routes (it belongs to APIKeyAuth on the API/MCP
+// surfaces). A request without a session cookie is redirected to /login.
 func AuthWithPolicy(db *database.DB, secret []byte, tracker *SessionTracker, accessTTL time.Duration, passwordMaxAgeDays int) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var tokenString string
 
-			// Try cookie first
+			// The session token comes from the cookie only; the
+			// Authorization header is never consulted on web routes — it
+			// belongs to APIKeyAuth on the API/MCP surfaces.
 			cookie, err := r.Cookie(constants.SessionCookieName)
 			if err == nil && cookie.Value != "" {
 				tokenString = cookie.Value
-			}
-
-			// Fall back to Authorization header
-			if tokenString == "" {
-				authHeader := r.Header.Get("Authorization")
-				if strings.HasPrefix(authHeader, "Bearer ") {
-					tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-				}
 			}
 
 			if tokenString == "" {

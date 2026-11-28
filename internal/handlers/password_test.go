@@ -1011,11 +1011,79 @@ func TestChangePassword_LegacyTokenKeepsJtiAsSessionID(t *testing.T) {
 	}
 }
 
-// TestChangePassword_BearerTokenPreservesIdentity mirrors the Auth middleware's
-// credential selection: when no session cookie is present, the session travels
-// in the Authorization: Bearer header. ChangePassword must read it from there
-// too and preserve provider/sid on re-issue.
-func TestChangePassword_BearerTokenPreservesIdentity(t *testing.T) {
+// TestChangePassword_CookieTokenPreservesIdentity pins identity preservation
+// across the post-change re-issue: the session token travels in the session
+// cookie — the only place the auth middleware reads it — and ChangePassword
+// must capture AuthProvider/SessionID from it so the re-issued token keeps
+// the SSO logout routing and the tracker budget.
+func TestChangePassword_CookieTokenPreservesIdentity(t *testing.T) {
+	t.Parallel()
+	h := strictPolicyHandler(t)
+	h.Cfg.Server.JWTKey = []byte("test-jwt-signing-key-for-change-pw!")
+	_ = seedAdminUser(t, h)
+	uid := testutil.SeedTestUser(t, h.DB, "target", "Oldpass1!", "user", true)
+	h.DB.Exec("UPDATE users SET must_change_password = 1 WHERE id = ?", uid)
+
+	var hash string
+	var credentialVersion int64
+	h.DB.QueryRow("SELECT password_hash, credential_version FROM users WHERE id = ?", uid).Scan(&hash, &credentialVersion)
+
+	incoming, err := middleware.RefreshSessionToken(
+		&models.User{ID: uid, Username: "target", Role: "user", CredentialVersion: credentialVersion},
+		h.Cfg.Server.JWTKey, time.Hour, "keycloak", "fixed-sid-123")
+	if err != nil {
+		t.Fatalf("mint incoming token: %v", err)
+	}
+
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey,
+		&models.User{ID: uid, Username: "target", Role: "user", PasswordHash: hash, MustChangePassword: true})
+
+	body := "current_password=Oldpass1!&new_password=Newpass2!&confirm_password=Newpass2!"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/change-password", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: incoming})
+	r = r.WithContext(ctx)
+	h.ChangePassword(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected redirect 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	var newHash string
+	h.DB.QueryRow("SELECT password_hash FROM users WHERE id = ?", uid).Scan(&newHash)
+	if newHash == hash {
+		t.Fatal("expected password hash to rotate; identity assertions below must run on the success path")
+	}
+
+	var sessionValue string
+	for _, c := range w.Result().Cookies() {
+		if c.Name == constants.SessionCookieName {
+			sessionValue = c.Value
+		}
+	}
+	if sessionValue == "" {
+		t.Fatal("expected a fresh session cookie after password change")
+	}
+	newClaims, err := middleware.ParseToken(sessionValue, h.Cfg.Server.JWTKey)
+	if err != nil {
+		t.Fatalf("parse re-issued token: %v", err)
+	}
+	if newClaims.AuthProvider != "keycloak" {
+		t.Errorf("cookie session: re-issued token must preserve AuthProvider %q, got %q", "keycloak", newClaims.AuthProvider)
+	}
+	if newClaims.SessionID != "fixed-sid-123" {
+		t.Errorf("cookie session: re-issued token must preserve SessionID %q, got %q", "fixed-sid-123", newClaims.SessionID)
+	}
+}
+
+// TestChangePassword_HeaderOnlyTokenNotConsulted pins the cookie-only
+// selection at the handler level: a session JWT sent only in the
+// Authorization header (no cookie) is NOT read, so no identity is captured
+// and the re-issued token carries the empty legacy identity (provider "",
+// sid ""). Behind the auth middleware this request shape never reaches the
+// handler — header-only requests are redirected to /login — so the password
+// change still succeeds here; only the identity capture is skipped.
+func TestChangePassword_HeaderOnlyTokenNotConsulted(t *testing.T) {
 	t.Parallel()
 	h := strictPolicyHandler(t)
 	h.Cfg.Server.JWTKey = []byte("test-jwt-signing-key-for-change-pw!")
@@ -1067,11 +1135,11 @@ func TestChangePassword_BearerTokenPreservesIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse re-issued token: %v", err)
 	}
-	if newClaims.AuthProvider != "keycloak" {
-		t.Errorf("bearer session: re-issued token must preserve AuthProvider %q, got %q", "keycloak", newClaims.AuthProvider)
+	if newClaims.AuthProvider != "" {
+		t.Errorf("header-only request: re-issued AuthProvider = %q, want empty (header token must not be consulted)", newClaims.AuthProvider)
 	}
-	if newClaims.SessionID != "fixed-sid-123" {
-		t.Errorf("bearer session: re-issued token must preserve SessionID %q, got %q", "fixed-sid-123", newClaims.SessionID)
+	if newClaims.SessionID != "" {
+		t.Errorf("header-only request: re-issued SessionID = %q, want empty (header token must not be consulted)", newClaims.SessionID)
 	}
 }
 

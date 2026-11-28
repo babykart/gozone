@@ -333,8 +333,7 @@ Subsequent Web UI requests:
   ▼ chi middleware chain
   │
 Auth middleware (on protected routes)
-  ├── Extract from cookie "gozone_session"
-  ├── Fallback: Authorization: Bearer <JWT>
+  ├── Extract from cookie "gozone_session" (the only web credential source)
   ├── ParseToken → Claims{UserID, Username, Role, AuthProvider, SessionID, credential_version, jti}
   ├── CheckTokenRevoked (SELECT COUNT FROM revoked_tokens WHERE jti = ? AND revoked_at <= now)
   ├── loadUser(DB, UserID) → ensure enabled

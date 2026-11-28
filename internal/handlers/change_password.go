@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"net/http"
-	"strings"
 	"time"
 
 	chimw "github.com/go-chi/chi/v5/middleware"
@@ -15,16 +14,13 @@ import (
 	"github.com/babykart/gozone/internal/validators"
 )
 
-// sessionTokenString returns the raw session JWT from the request: the
-// session cookie when present, otherwise the Authorization: Bearer header —
-// the same precedence the auth middleware uses. Empty when neither carries a
-// token.
+// sessionTokenString returns the raw session JWT from the request's session
+// cookie — the same cookie-only selection the auth middleware uses; the
+// Authorization header is never consulted on web routes. Empty when the
+// cookie carries no token.
 func sessionTokenString(r *http.Request) string {
 	if c, err := r.Cookie(constants.SessionCookieName); err == nil && c.Value != "" {
 		return c.Value
-	}
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
 	}
 	return ""
 }
@@ -71,11 +67,11 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Capture the current session's identity before doing any work: the
-	// re-issued token must keep it. The auth middleware accepts the session
-	// cookie or an Authorization: Bearer token (in that order) — mirror that
-	// selection here. ParseToken re-validates exp; a token that expired
-	// mid-request falls back to the empty legacy identity rather than
-	// failing the password change.
+	// re-issued token must keep it. The session token comes from the cookie
+	// only, matching the auth middleware's cookie-only selection — the
+	// Authorization header is never consulted. ParseToken re-validates exp;
+	// a token that expired mid-request falls back to the empty legacy
+	// identity rather than failing the password change.
 	provider, sessionID := "", ""
 	if raw := sessionTokenString(r); raw != "" {
 		if claims, err := middleware.ParseToken(raw, h.Cfg.Server.JWTKey); err == nil {

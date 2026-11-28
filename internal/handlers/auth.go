@@ -534,17 +534,13 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 
 	// Resolve the auth provider + current token claims up front so we can route
-	// to RP-initiated logout after local cleanup.
+	// to RP-initiated logout after local cleanup. The session token comes from
+	// the cookie only, matching the auth middleware's cookie-only selection —
+	// the Authorization header is never consulted.
 	var authProvider, idTokenHint, sessionID string
 	tokenString := ""
 	if cookie, err := r.Cookie(constants.SessionCookieName); err == nil && cookie.Value != "" {
 		tokenString = cookie.Value
-	}
-	if tokenString == "" {
-		authHeader := r.Header.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			tokenString = strings.TrimPrefix(authHeader, "Bearer ")
-		}
 	}
 	if tokenString != "" {
 		if claims, err := middleware.ParseToken(tokenString, h.Cfg.Server.JWTKey); err == nil && claims.ID != "" {
