@@ -80,18 +80,17 @@ func (h *Handler) ActivityPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := map[string]interface{}{
-		"Title":      "Activity - " + h.Cfg.Server.AppName,
-		"User":       user,
-		"Logs":       logs,
-		"PageInfo":   pageInfo,
-		"Search":     search,
-		"Action":     action,
-		"From":       fromDate,
-		"To":         toDate,
-		"Actions":    actions,
-		"IsAdmin":    user.IsAdmin(),
-		"ServerTime": time.Now().UTC(),
-		"Extra":      extra,
+		"Title":    "Activity - " + h.Cfg.Server.AppName,
+		"User":     user,
+		"Logs":     logs,
+		"PageInfo": pageInfo,
+		"Search":   search,
+		"Action":   action,
+		"From":     fromDate,
+		"To":       toDate,
+		"Actions":  actions,
+		"IsAdmin":  user.IsAdmin(),
+		"Extra":    extra,
 	}
 	if len(filterWarnings) > 0 {
 		data["FilterWarnings"] = filterWarnings

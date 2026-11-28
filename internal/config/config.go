@@ -271,17 +271,17 @@ type AuthConfig struct {
 	BcryptCost           int `yaml:"bcrypt_cost"`
 	// IdleTimeoutMinutes bounds session inactivity: a session untouched for
 	// longer than this is forced to re-authenticate, even if the JWT has not
-	// expired. 0 (default) disables the idle check. Applies to both local and
-	// SSO sessions. Tracked in memory per instance (consistent with the rate
-	// limiters); a server restart resets idle windows.
+	// expired. 0 disables the idle check; the default is 30. Applies to both
+	// local and SSO sessions. Enforced cluster-wide via the sessions table
+	// (an in-memory cache coarsens writes to ~1 minute).
 	IdleTimeoutMinutes int `yaml:"idle_timeout_minutes"`
 	// AbsoluteSessionTimeoutHours caps the total lifetime of a session across
 	// refreshes. While a session stays active (within the idle window) and
 	// below this cap, the access JWT is transparently refreshed near its
 	// expiry — i.e. the session "slides" up to this absolute TTL. After it,
-	// full re-authentication is required. 0 (default) disables the cap AND
-	// refresh: the session lives exactly SessionDurationHours. For refresh to
-	// ever trigger, this must be greater than SessionDurationHours.
+	// full re-authentication is required. 0 disables the cap AND refresh: the
+	// session lives exactly SessionDurationHours; the default is 24. For
+	// refresh to ever trigger, this must be greater than SessionDurationHours.
 	AbsoluteSessionTimeoutHours int `yaml:"absolute_session_timeout_hours"`
 	// MaxAPIKeysPerUser caps how many non-deleted API keys a single user may
 	// own at once; creating one more is rejected until old keys are deleted.

@@ -161,7 +161,7 @@ func maskKey(key string) string {
 
 // ExtractIP returns the client IP from the request context.
 //
-// It reads the IP set by the chi ClientIPFrom* middleware in cmd/server.go
+// It reads the IP set by the chi ClientIPFrom* middleware in cmd/middleware.go
 // (ClientIPFromRemoteAddr by default, or ClientIPFromXFF when trusted_proxies
 // is configured). When no IP has been resolved (e.g., a test request or a
 // misconfigured middleware stack) it falls back to the host part of

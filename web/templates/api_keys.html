@@ -37,10 +37,6 @@
 <div class="alert alert-error">Invalid API key scope. Choose one of the offered scopes and try again.</div>
 {{end}}
 
-{{if eq .Error "forbidden"}}
-<div class="alert alert-error">You can only delete your own API keys.</div>
-{{end}}
-
 <form method="POST" action="/profile/api-keys/create" class="card">
     <input type="hidden" name="gorilla.csrf.Token" value="{{ .CSRFToken }}">
     <div class="form-group">

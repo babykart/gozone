@@ -183,8 +183,9 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 	dbSsoIPLimiter := middleware.NewDBRateLimiter(db, cfg.RateLimits.SSOPerIPPerMinute)
 
 	// Session lifetime policy: idle inactivity timeout and/or an absolute
-	// refresh cap. Both default to 0 (disabled) → AuthWithPolicy behaves
-	// exactly like the legacy Auth middleware.
+	// refresh cap. Defaults: 30 min idle, 24 h absolute (0 disables either) →
+	// AuthWithPolicy adds idle/absolute enforcement and transparent refresh on
+	// top of the legacy Auth middleware.
 	//
 	// Session lifetime tracking: the tracker enforces idle/absolute limits and
 	// transparently refreshes the access JWT near expiry (sliding the session
