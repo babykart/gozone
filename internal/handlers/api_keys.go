@@ -2,10 +2,8 @@ package handlers
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -19,18 +17,13 @@ import (
 	"github.com/babykart/gozone/internal/validators"
 )
 
-func hashAPIKey(rawKey string) string {
-	h := sha256.Sum256([]byte(rawKey))
-	return hex.EncodeToString(h[:])
-}
-
 func generateAPIKey() (string, string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", "", err
 	}
 	raw := "gozone_" + base64.URLEncoding.WithPadding(base64.NoPadding).EncodeToString(b)
-	return raw, hashAPIKey(raw), nil
+	return raw, middleware.HashAPIKey(raw), nil
 }
 
 // apiKeyValidFlashCodes / apiKeyValidErrorCodes are the allow-lists of ?flash
@@ -130,14 +123,14 @@ func (h *Handler) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(constants.NewAPIKeyCookieName); err == nil && c.Value != "" {
 		newKey = c.Value
 		// Clear the one-time flash cookie immediately after reading it.
-		// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+		// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 		http.SetCookie(w, &http.Cookie{
 			Name:     constants.NewAPIKeyCookieName,
 			Value:    "",
 			Path:     "/profile/api-keys",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   isSecure(r),
+			Secure:   middleware.IsHTTPS(r),
 			SameSite: http.SameSiteStrictMode,
 		})
 	}
@@ -315,14 +308,14 @@ func (h *Handler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.NewAPIKeyCookieName,
 		Value:    rawKey,
 		Path:     "/profile/api-keys",
 		MaxAge:   60,
 		HttpOnly: true,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 

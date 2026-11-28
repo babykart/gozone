@@ -710,7 +710,7 @@ func TestAPIKeyAuth_LastUsedAtUpdated(t *testing.T) {
 	}
 
 	var lastUsed sql.NullTime
-	err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", hashAPIKey("used-key")).Scan(&lastUsed)
+	err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", HashAPIKey("used-key")).Scan(&lastUsed)
 	if err != nil {
 		t.Fatalf("query last_used_at: %v", err)
 	}
@@ -745,7 +745,7 @@ func TestAPIKeyAuth_DisabledUserDoesNotUpdateLastUsed(t *testing.T) {
 	}
 
 	var lastUsed sql.NullTime
-	if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", hashAPIKey("disabled-key2")).Scan(&lastUsed); err != nil {
+	if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", HashAPIKey("disabled-key2")).Scan(&lastUsed); err != nil {
 		t.Fatalf("query last_used_at: %v", err)
 	}
 	if lastUsed.Valid {
@@ -762,7 +762,7 @@ func TestAPIKeyAuth_OrphanKeyDoesNotUpdateLastUsed(t *testing.T) {
 	db.Exec("PRAGMA foreign_keys = OFF")
 	if _, err := db.Exec(
 		`INSERT INTO api_keys (user_id, key_hash, description) VALUES (?, ?, ?)`,
-		9999, hashAPIKey("orphan-key2"), "orphan",
+		9999, HashAPIKey("orphan-key2"), "orphan",
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -783,7 +783,7 @@ func TestAPIKeyAuth_OrphanKeyDoesNotUpdateLastUsed(t *testing.T) {
 	}
 
 	var lastUsed sql.NullTime
-	if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", hashAPIKey("orphan-key2")).Scan(&lastUsed); err != nil {
+	if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", HashAPIKey("orphan-key2")).Scan(&lastUsed); err != nil {
 		t.Fatalf("query last_used_at: %v", err)
 	}
 	if lastUsed.Valid {
@@ -1764,7 +1764,7 @@ func TestAPIKeyAuth_LastUsedWriteCoarsened(t *testing.T) {
 			t.Fatalf("expected 200, got %d", w.Code)
 		}
 		var last sql.NullTime
-		if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", hashAPIKey("coarse-key")).Scan(&last); err != nil {
+		if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", HashAPIKey("coarse-key")).Scan(&last); err != nil {
 			t.Fatalf("query last_used_at: %v", err)
 		}
 		if !last.Valid {
@@ -1782,7 +1782,7 @@ func TestAPIKeyAuth_LastUsedWriteCoarsened(t *testing.T) {
 	// Age the tracker entry past the interval (simulating a minute of
 	// inactivity without sleeping): the next request must write fresh state.
 	tracker.mu.Lock()
-	tracker.written[hashAPIKey("coarse-key")] = time.Now().UTC().Add(-2 * apiKeyLastUsedWriteInterval)
+	tracker.written[HashAPIKey("coarse-key")] = time.Now().UTC().Add(-2 * apiKeyLastUsedWriteInterval)
 	tracker.mu.Unlock()
 	third := lastUsed()
 	if third.Equal(first) {
@@ -1966,7 +1966,7 @@ func TestAPIKeyAuth_CredentialVersionRevokesSameSecondKey(t *testing.T) {
 	// Control: a key minted after the rotation carries the current version
 	// and authenticates.
 	seedTestAPIKey(t, db, userID, "fresh-after-rotation", nil)
-	if _, err := db.Exec("UPDATE api_keys SET credential_version = 1 WHERE key_hash = ?", hashAPIKey("fresh-after-rotation")); err != nil {
+	if _, err := db.Exec("UPDATE api_keys SET credential_version = 1 WHERE key_hash = ?", HashAPIKey("fresh-after-rotation")); err != nil {
 		t.Fatalf("set key version: %v", err)
 	}
 	mw := APIKeyAuth(db, models.SurfaceAPI, 0)
@@ -2073,7 +2073,7 @@ func TestAPIKeyAuth_SurfaceMismatch(t *testing.T) {
 
 	for _, key := range []string{"api-key", "mcp-key"} {
 		var lastUsed sql.NullTime
-		if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", hashAPIKey(key)).Scan(&lastUsed); err != nil {
+		if err := db.QueryRow("SELECT last_used_at FROM api_keys WHERE key_hash = ?", HashAPIKey(key)).Scan(&lastUsed); err != nil {
 			t.Fatalf("query last_used_at: %v", err)
 		}
 		if lastUsed.Valid {
@@ -2509,13 +2509,13 @@ func TestAPIKeyAuthAndRateLimitKeyAgree(t *testing.T) {
 			name:        "X-API-Key authenticates and lands in bucket",
 			setHeader:   func(r *http.Request) { r.Header.Set("X-API-Key", "parity-key") },
 			wantReached: true,
-			wantLimiter: hashAPIKey("parity-key"),
+			wantLimiter: HashAPIKey("parity-key"),
 		},
 		{
 			name:        "Authorization Bearer authenticates and lands in bucket",
 			setHeader:   func(r *http.Request) { r.Header.Set("Authorization", "Bearer parity-key") },
 			wantReached: true,
-			wantLimiter: hashAPIKey("parity-key"),
+			wantLimiter: HashAPIKey("parity-key"),
 		},
 		{
 			name:        "bare Authorization is refused and has no bucket",

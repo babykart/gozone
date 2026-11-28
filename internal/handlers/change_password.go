@@ -284,7 +284,7 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		h.renderInternalError(w, r, "Failed to issue session token", err)
 		return
 	}
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.SessionCookieName,
 		Value:    newToken,
@@ -292,7 +292,7 @@ func (h *Handler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Now().Add(duration),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 	})
 
 	logger.Info("user changed their own password", "user_id", user.ID)

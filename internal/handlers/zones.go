@@ -1046,7 +1046,6 @@ func sortZoneRecords(records []models.RRSet, zoneName string) {
 	})
 }
 
-// GetRecordTypes returns the list of common DNS record types.
 // GetRecordTypes returns the list of record types supported for creation.
 // The canonical list lives in the dnsops service layer (dnsops.RecordTypes)
 // so the REST API and the MCP tools expose the same surface.

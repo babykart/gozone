@@ -69,14 +69,14 @@ func (h *Handler) ListTSIGKeys(w http.ResponseWriter, r *http.Request) {
 	newKey := ""
 	if c, err := r.Cookie(constants.NewTSIGKeyCookieName); err == nil && c.Value != "" {
 		newKey = c.Value
-		// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+		// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 		http.SetCookie(w, &http.Cookie{
 			Name:     constants.NewTSIGKeyCookieName,
 			Value:    "",
 			Path:     "/tsigkeys",
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   isSecure(r),
+			Secure:   middleware.IsHTTPS(r),
 			SameSite: http.SameSiteStrictMode,
 		})
 	}
@@ -168,14 +168,14 @@ func (h *Handler) CreateTSIGKey(w http.ResponseWriter, r *http.Request) {
 	// lifetime discipline as the API key flash: HttpOnly, scoped to the
 	// listing path, 60 seconds, cleared as soon as the page reads it.
 	if serverGenerated {
-		// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+		// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 		http.SetCookie(w, &http.Cookie{
 			Name:     constants.NewTSIGKeyCookieName,
 			Value:    key,
 			Path:     "/tsigkeys",
 			MaxAge:   60,
 			HttpOnly: true,
-			Secure:   isSecure(r),
+			Secure:   middleware.IsHTTPS(r),
 			SameSite: http.SameSiteStrictMode,
 		})
 	}

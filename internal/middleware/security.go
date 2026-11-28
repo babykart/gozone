@@ -29,8 +29,8 @@ func WithHTTPS(r *http.Request, https bool) *http.Request {
 //     X-Forwarded-Proto decision (see WithHTTPS). The resolver honours
 //     X-Forwarded-Proto only when r.RemoteAddr is itself a trusted proxy
 //     (mirroring M-SEC4), so a direct-access attacker cannot inject the header
-//     to force HSTS (SecurityHeaders) or the Secure cookie flag (isSecure) over
-//     plain HTTP (m40).
+//     to force HSTS (SecurityHeaders) or the Secure cookie flag (set from
+//     IsHTTPS by the cookie-writing handlers) over plain HTTP (m40).
 //  3. Otherwise false — fail-closed. X-Forwarded-Proto is never trusted without
 //     an explicit trust gate.
 func IsHTTPS(r *http.Request) bool {

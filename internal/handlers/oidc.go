@@ -98,7 +98,7 @@ func authURLState(authURL string) string {
 // top-level GET, which Strict would block), short MaxAge, and a Path scoped
 // to the SSO routes so the cookie travels nowhere else.
 func setStateBindCookie(w http.ResponseWriter, r *http.Request, state string) {
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.OIDCStateCookieName,
 		Value:    stateBindValue(state),
@@ -106,14 +106,14 @@ func setStateBindCookie(w http.ResponseWriter, r *http.Request, state string) {
 		MaxAge:   int(oidcStateCookieMaxAge.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 	})
 }
 
 // clearStateBindCookie expires the browser-binding cookie (single-use state:
 // once the callback consumed it, the binding must not linger).
 func clearStateBindCookie(w http.ResponseWriter, r *http.Request) {
-	// #nosec G124 -- clearing cookie, Secure set via isSecure(r)
+	// #nosec G124 -- clearing cookie, Secure set via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.OIDCStateCookieName,
 		Value:    "",
@@ -121,7 +121,7 @@ func clearStateBindCookie(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 	})
 }
 
@@ -622,7 +622,7 @@ func (h *Handler) issueSSOSession(w http.ResponseWriter, r *http.Request, user *
 	// bounce the user back to /login. Lax allows the cookie on the top-level
 	// GET landing while still blocking cross-site POST, so state-changing
 	// requests remain protected by gorilla/csrf.
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.SessionCookieName,
 		Value:    token,
@@ -630,7 +630,7 @@ func (h *Handler) issueSSOSession(w http.ResponseWriter, r *http.Request, user *
 		Expires:  time.Now().Add(duration),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 	})
 	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, Action: "sso_login", Details: fmt.Sprintf("User %s logged in via SSO (%s)", user.Username, provider)}); err != nil {
 		logger.Error("failed to log sso login activity", "user_id", user.ID, "error", err)

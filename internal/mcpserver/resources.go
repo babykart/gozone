@@ -5,11 +5,11 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"net/url"
 	"strings"
 
 	"github.com/babykart/gozone/internal/dnsops"
+	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/models"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -128,7 +128,7 @@ func truncateResource(text, zone, format string) (string, bool) {
 	if len(text) <= maxResourceBytes {
 		return text, false
 	}
-	slog.Warn("mcp export truncated", "zone", zone, "format", format, "limit_bytes", maxResourceBytes)
+	logger.Warn("mcp export truncated", "zone", zone, "format", format, "limit_bytes", maxResourceBytes)
 	if format != "bind" {
 		return truncateCSVRecords(text, maxResourceBytes), true
 	}
@@ -180,6 +180,6 @@ func resourceError(what, zone string, err error) error {
 	if cause == nil {
 		cause = te
 	}
-	slog.Error("mcp resource failed", "what", what, "zone", zone, "code", te.code, "error", cause)
+	logger.Error("mcp resource failed", "what", what, "zone", zone, "code", te.code, "error", cause)
 	return te
 }

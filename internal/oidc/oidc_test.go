@@ -273,18 +273,6 @@ func TestRandomCodeVerifierUsesCryptoRand(t *testing.T) {
 	_ = rand.Reader // ensure crypto/rand import is exercised
 }
 
-func TestByteIndex(t *testing.T) {
-	if got := byteIndex("enc.sig", '.'); got != 3 {
-		t.Errorf("byteIndex present = %d, want 3", got)
-	}
-	if got := byteIndex("no-separator", '.'); got != -1 {
-		t.Errorf("byteIndex missing = %d, want -1", got)
-	}
-	if got := byteIndex("", '.'); got != -1 {
-		t.Errorf("byteIndex empty = %d, want -1", got)
-	}
-}
-
 // TestStateTokenPayloadEncrypted is the B1 regression: the PKCE verifier,
 // nonce, and provider name MUST NOT be recoverable from the opaque state value.
 // Before the fix the payload was only HMAC-signed, so anyone observing the

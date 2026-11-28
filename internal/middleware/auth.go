@@ -611,7 +611,7 @@ func apiKeyAuth(db *database.DB, tracker *apiKeyLastUsedTracker, surface models.
 				return
 			}
 
-			keyHash := hashAPIKey(authHeader)
+			keyHash := HashAPIKey(authHeader)
 
 			var userID int64
 			var scopeStr string
@@ -739,7 +739,12 @@ func RequireWriteScope(next http.Handler) http.Handler {
 	})
 }
 
-func hashAPIKey(rawKey string) string {
+// HashAPIKey returns the SHA-256 hex digest of a raw API key. Keys are
+// stored and looked up by digest only, so the raw key never touches the
+// database; it is also the rate-limit key for API-key-authenticated
+// requests. Exported so the handlers package hashes generated keys with the
+// exact same function the auth middleware verifies them with.
+func HashAPIKey(rawKey string) string {
 	h := sha256.Sum256([]byte(rawKey))
 	return hex.EncodeToString(h[:])
 }

@@ -256,7 +256,7 @@ func TestAPIKeyRateLimitKey(t *testing.T) {
 		if got == "my-api-key" {
 			t.Error("the raw key must never be the bucket key")
 		}
-		if got != hashAPIKey("my-api-key") {
+		if got != HashAPIKey("my-api-key") {
 			t.Errorf("expected the SHA-256 hex digest, got %q", got)
 		}
 		if len(got) != 64 {
@@ -284,7 +284,7 @@ func TestAPIKeyRateLimitKey(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
 		r.Header.Set("X-API-Key", "header-key")
 		r.Header.Set("Authorization", "Bearer bearer-key")
-		if got := APIKeyRateLimitKey(r); got != hashAPIKey("header-key") {
+		if got := APIKeyRateLimitKey(r); got != HashAPIKey("header-key") {
 			t.Errorf("expected the X-API-Key digest, got %q", got)
 		}
 	})

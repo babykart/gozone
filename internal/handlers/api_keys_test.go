@@ -857,10 +857,10 @@ func TestListAPIKeys_ShowsScope(t *testing.T) {
 	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
 
 	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
-	seedAPIKey(t, h.DB, user.ID, "read key", hashAPIKey("k-read"))
+	seedAPIKey(t, h.DB, user.ID, "read key", middleware.HashAPIKey("k-read"))
 	if _, err := h.DB.Exec(
 		`INSERT INTO api_keys (user_id, key_hash, description, scope) VALUES (?, ?, 'mcp key', 'mcp:read')`,
-		user.ID, hashAPIKey("k-mcp"),
+		user.ID, middleware.HashAPIKey("k-mcp"),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -893,7 +893,7 @@ func TestCreateAPIKey_CapCountsAllScopeTypes(t *testing.T) {
 	// mcp:* key consumes quota just like an api:* key.
 	if _, err := h.DB.Exec(
 		`INSERT INTO api_keys (user_id, key_hash, description, scope) VALUES (?, ?, 'existing mcp key', 'mcp:read')`,
-		user.ID, hashAPIKey("k-existing"),
+		user.ID, middleware.HashAPIKey("k-existing"),
 	); err != nil {
 		t.Fatal(err)
 	}

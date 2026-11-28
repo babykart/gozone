@@ -3,11 +3,11 @@ package mcpserver
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 	"unicode"
 
 	"github.com/babykart/gozone/internal/dnsops"
+	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/models"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -20,7 +20,7 @@ func callTool(tool string, terr *toolError, cause error) error {
 	if cause == nil {
 		cause = terr
 	}
-	slog.Error("mcp tool failed", "tool", tool, "code", terr.code, "error", cause)
+	logger.Error("mcp tool failed", "tool", tool, "code", terr.code, "error", cause)
 	return terr
 }
 

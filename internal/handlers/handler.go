@@ -123,6 +123,49 @@ func (h *Handler) renderInternalError(w http.ResponseWriter, r *http.Request, ms
 	h.renderErrorStatus(w, r, http.StatusInternalServerError, msg)
 }
 
+// pdnsFailureKind is the category a PowerDNS failure falls into, as decided
+// by the single errors.Is cascade in classifyPDNSError. The four per-surface
+// renderers (pdnsErrorStatus for REST codes, pdnsUserFacingStatus for HTML
+// error pages, pdnsPageStatus for page-level failures, pdnsPlainStatus for
+// the plain JSON endpoints) switch on this kind instead of each re-running
+// their own sentinel cascade.
+type pdnsFailureKind int
+
+const (
+	// pdnsFailNone is the zero value: the error is not a recognized PowerDNS
+	// category, and each renderer applies its own fallback (generic 500, or
+	// ok=false / (0,"") so the caller answers its own 500).
+	pdnsFailNone pdnsFailureKind = iota
+	pdnsFailNotFound
+	pdnsFailValidation
+	pdnsFailConflict
+	pdnsFailUpstreamAuth
+	pdnsFailLuaDisabled
+)
+
+// classifyPDNSError sorts err into a PowerDNS failure category via one
+// errors.Is cascade over the pdns sentinels; wrapped sentinels (e.g. inside
+// a dnsops.StageError) are seen through automatically. dnsops.ErrZoneBusy is
+// deliberately NOT a category here: it is not a PowerDNS error, and only the
+// REST renderer (pdnsErrorStatus) maps it — the web renderers keep their
+// fall-through behavior for it.
+func classifyPDNSError(err error) pdnsFailureKind {
+	switch {
+	case errors.Is(err, pdns.ErrNotFound):
+		return pdnsFailNotFound
+	case errors.Is(err, pdns.ErrValidation):
+		return pdnsFailValidation
+	case errors.Is(err, pdns.ErrConflict):
+		return pdnsFailConflict
+	case errors.Is(err, pdns.ErrUnauthorized):
+		return pdnsFailUpstreamAuth
+	case errors.Is(err, pdns.ErrLuaUpdatesDisabled):
+		return pdnsFailLuaDisabled
+	default:
+		return pdnsFailNone
+	}
+}
+
 // pdnsUserFacingStatus returns the HTTP status and a user-facing message for a
 // PowerDNS client error. It never includes the raw upstream error text — only
 // category-level, fixed strings — so a backend error surfacing SQL fragments or
@@ -133,18 +176,18 @@ func (h *Handler) renderInternalError(w http.ResponseWriter, r *http.Request, ms
 // Returns (0, "") for any non-PowerDNS error (e.g. a DB failure), in which case
 // the caller falls back to a generic 500.
 func pdnsUserFacingStatus(err error) (int, string) {
-	switch {
-	case errors.Is(err, pdns.ErrValidation):
+	switch classifyPDNSError(err) {
+	case pdnsFailValidation:
 		return http.StatusBadRequest, "PowerDNS rejected one or more records as invalid."
-	case errors.Is(err, pdns.ErrConflict):
+	case pdnsFailConflict:
 		return http.StatusConflict, "PowerDNS reported a conflict for the requested change."
-	case errors.Is(err, pdns.ErrNotFound):
+	case pdnsFailNotFound:
 		return http.StatusNotFound, "PowerDNS could not find the target resource."
-	case errors.Is(err, pdns.ErrUnauthorized):
+	case pdnsFailUpstreamAuth:
 		// Not a 401: the browser session is fine, the GoZone→PowerDNS
 		// credential is broken. A 401 page would read as "log in again".
 		return http.StatusBadGateway, "PowerDNS rejected the operation: its API credentials configured on this server are invalid. Contact the administrator."
-	case errors.Is(err, pdns.ErrLuaUpdatesDisabled):
+	case pdnsFailLuaDisabled:
 		return http.StatusBadRequest, "LUA record updates are disabled on the PowerDNS server. Ask the administrator to set enable-lua-record-updates=yes."
 	default:
 		return 0, ""

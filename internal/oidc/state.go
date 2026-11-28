@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -106,7 +107,7 @@ func encryptState(key []byte, p statePayload) (string, error) {
 // key mismatch surfaces as a decryption error from gcm.Open.
 func decryptState(key []byte, state string) (statePayload, error) {
 	var p statePayload
-	dot := byteIndex(state, '.')
+	dot := strings.IndexByte(state, '.')
 	if dot < 0 {
 		return p, fmt.Errorf("state: missing nonce")
 	}
@@ -169,14 +170,4 @@ func randomString(n int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-// byteIndex returns the index of the first occurrence of c in s, or -1.
-func byteIndex(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
 }

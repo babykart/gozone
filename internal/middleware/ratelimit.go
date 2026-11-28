@@ -189,7 +189,7 @@ func ExtractIP(r *http.Request) string {
 // of the same key land in one stable bucket.
 func APIKeyRateLimitKey(r *http.Request) string {
 	if key := apiKeyFromRequest(r); key != "" {
-		return hashAPIKey(key)
+		return HashAPIKey(key)
 	}
 	return ""
 }

@@ -43,22 +43,25 @@ const (
 // GoZone→PowerDNS credential is broken — an upstream/gateway failure — so it
 // maps to 502 UPSTREAM_AUTH_ERROR.
 func pdnsErrorStatus(err error, notFoundCode string) (int, string) {
-	switch {
-	case errors.Is(err, pdns.ErrNotFound):
+	switch classifyPDNSError(err) {
+	case pdnsFailNotFound:
 		return http.StatusNotFound, notFoundCode
-	case errors.Is(err, pdns.ErrValidation):
+	case pdnsFailValidation:
 		return http.StatusBadRequest, ErrCodeValidationError
-	case errors.Is(err, pdns.ErrConflict):
+	case pdnsFailConflict:
 		return http.StatusConflict, ErrCodeConflict
-	case errors.Is(err, pdns.ErrUnauthorized):
+	case pdnsFailUpstreamAuth:
 		return http.StatusBadGateway, ErrCodeUpstreamAuthError
-	case errors.Is(err, pdns.ErrLuaUpdatesDisabled):
+	case pdnsFailLuaDisabled:
 		return http.StatusBadRequest, ErrCodeLuaUpdatesDisabled
-	case errors.Is(err, dnsops.ErrZoneBusy):
-		return http.StatusConflict, ErrCodeZoneBusy
-	default:
-		return http.StatusInternalServerError, ErrCodeInternalError
 	}
+	// ErrZoneBusy is not a PowerDNS failure (no classifier kind): the per-zone
+	// lock contention only surfaces on the REST/service paths, as a retryable
+	// 409 rather than a generic 500.
+	if errors.Is(err, dnsops.ErrZoneBusy) {
+		return http.StatusConflict, ErrCodeZoneBusy
+	}
+	return http.StatusInternalServerError, ErrCodeInternalError
 }
 
 // writeServiceAuthzError maps the service layer's authorization errors to
@@ -248,7 +251,7 @@ func (h *Handler) APIListRecords(w http.ResponseWriter, r *http.Request) {
 		// Canonicalise against the zone so PDNS rrset_name matching sees the
 		// same FQDN the write path sends (e.g. "www.example.com" →
 		// "www.example.com."). Lowercase is part of the canonical form too.
-		name = normalizeRecordName(name, zoneID)
+		name = dnsops.NormalizeRecordName(name, zoneID)
 	}
 
 	records, err := h.Ops.ListRecords(r.Context(), middleware.GetUser(r), zoneID, name, rrType)
@@ -317,7 +320,7 @@ func (h *Handler) APIExportZone(w http.ResponseWriter, r *http.Request) {
 // dots). APICreateRecord uses it before the service merges the new records
 // into an existing RRSet: content normalization must run AFTER the merge so
 // each record keeps its original priority in the Priority field until the
-// single final prepareRecordContent pass (prepareRecordContent is not
+// single final dnsops.PrepareRecordContent pass (it is not
 // idempotent for MX/SRV — a second pass would strip the embedded priority and
 // re-embed the now-zeroed Priority field). See dnsops.ValidateRecordSet.
 func validateAPIRecordSet(rrset *models.RRSet, zoneID string) error {
@@ -456,7 +459,7 @@ func (h *Handler) APIDeleteRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req.Type = canonicalRecordType(req.Type)
+	req.Type = dnsops.CanonicalRecordType(req.Type)
 	if err := validators.ValidateRecordType(req.Type); err != nil {
 		writeAPIError(w, http.StatusBadRequest, ErrCodeValidationError, err.Error())
 		return
@@ -465,7 +468,7 @@ func (h *Handler) APIDeleteRecord(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, ErrCodeValidationError, err.Error())
 		return
 	}
-	req.Name = normalizeRecordName(req.Name, zoneID)
+	req.Name = dnsops.NormalizeRecordName(req.Name, zoneID)
 
 	if err := h.Ops.DeleteRecord(r.Context(), middleware.GetUser(r), zoneID, req.Name, req.Type, dnsops.SourceAPI); err != nil {
 		if h.writeServiceAuthzError(w, r, err, "zone access check failed") {

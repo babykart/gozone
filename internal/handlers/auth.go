@@ -386,7 +386,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.SessionCookieName,
 		Value:    token,
@@ -394,7 +394,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Now().Add(time.Duration(h.Cfg.Auth.SessionDurationHours) * time.Hour),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 	})
 
 	// Reset the failed-login counter on successful authentication. Best-effort:
@@ -575,14 +575,14 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// #nosec G124 -- Secure flag set dynamically via isSecure(r)
+	// #nosec G124 -- Secure flag set dynamically via middleware.IsHTTPS(r)
 	http.SetCookie(w, &http.Cookie{
 		Name:     constants.SessionCookieName,
 		Value:    "",
 		Path:     "/",
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
-		Secure:   isSecure(r),
+		Secure:   middleware.IsHTTPS(r),
 		SameSite: http.SameSiteStrictMode,
 	})
 
@@ -720,14 +720,4 @@ func (h *Handler) ProfilePage(w http.ResponseWriter, r *http.Request) {
 		"User":  user,
 	}
 	h.render(w, r, "profile.html", data)
-}
-
-// isSecure detects whether the current request is effectively HTTPS.
-//
-// It delegates to middleware.IsHTTPS, which trusts r.TLS (genuine transport)
-// and the HTTPSResolver-stashed decision (trusted-proxy-gated
-// X-Forwarded-Proto, m40/M-SEC4). Returns false for plain HTTP. This drives
-// the Secure flag on session cookies.
-func isSecure(r *http.Request) bool {
-	return middleware.IsHTTPS(r)
 }
