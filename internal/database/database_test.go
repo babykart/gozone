@@ -987,7 +987,7 @@ func TestTx_Rebind(t *testing.T) {
 		t.Fatalf("exec insert: %v", err)
 	}
 
-	rows, err := tx.Query("SELECT id, name FROM t WHERE name = ?", "a")
+	rows, err := tx.QueryContext(context.Background(), "SELECT id, name FROM t WHERE name = ?", "a")
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
@@ -1005,7 +1005,7 @@ func TestTx_Rebind(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Error("expected to find row via tx.Query")
+		t.Error("expected to find row via tx.QueryContext")
 	}
 
 	var id int

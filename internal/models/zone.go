@@ -19,17 +19,6 @@ type Zone struct {
 	LastCheck      int64    `json:"last_check"`
 }
 
-// Record represents a DNS record within a zone.
-type Record struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Content  string `json:"content"`
-	TTL      int    `json:"ttl"`
-	Priority int    `json:"priority,omitempty"`
-	Disabled bool   `json:"disabled"`
-	SetPTR   bool   `json:"set_ptr,omitempty"`
-}
-
 // RecordInfo is the PowerDNS API representation of a record with metadata. It
 // is used both for deserializing PowerDNS GET responses and for the API read
 // response, where Priority is emitted for MX/SRV records. The PATCH write path
@@ -147,15 +136,6 @@ type StatisticItem struct {
 	Name  string      `json:"name"`
 	Type  string      `json:"type"`
 	Value interface{} `json:"value"`
-}
-
-// ZoneStatistics holds statistics for a zone.
-type ZoneStatistics struct {
-	Name       string          `json:"name"`
-	Kind       string          `json:"kind"`
-	Serial     int64           `json:"serial"`
-	Records    int             `json:"records"`
-	Statistics []StatisticItem `json:"statistics,omitempty"`
 }
 
 // ZoneWithInfo wraps a Zone for the list-zones view. It is the return type of

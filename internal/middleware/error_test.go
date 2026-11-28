@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	apperrors "github.com/babykart/gozone/internal/errors"
 )
 
 func TestErrorHandler_RecoversFromPanic(t *testing.T) {
@@ -57,40 +55,6 @@ func TestErrorHandler_NoPanicPassesThrough(t *testing.T) {
 
 	if w.Code != http.StatusTeapot {
 		t.Errorf("expected 418, got %d", w.Code)
-	}
-}
-
-func TestWriteAppError_APIRequest(t *testing.T) {
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
-
-	WriteAppError(w, r, apperrors.NotFound("zone not found"))
-
-	if w.Code != http.StatusNotFound {
-		t.Errorf("expected 404, got %d", w.Code)
-	}
-	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
-		t.Errorf("expected application/json, got %s", ct)
-	}
-
-	var body map[string]interface{}
-	json.NewDecoder(w.Body).Decode(&body)
-	if body["error"] != "NOT_FOUND" {
-		t.Errorf("expected NOT_FOUND, got %v", body["error"])
-	}
-}
-
-func TestWriteAppError_WebRequest(t *testing.T) {
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
-
-	WriteAppError(w, r, apperrors.Forbidden("admin only"))
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("expected 403, got %d", w.Code)
-	}
-	if ct := w.Header().Get("Content-Type"); ct == "application/json" {
-		t.Error("expected text/plain for web request, got application/json")
 	}
 }
 

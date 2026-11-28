@@ -1447,7 +1447,7 @@ func TestTemplateMutationsLogged(t *testing.T) {
 	h.DeleteTemplate(w, r.WithContext(ctx))
 
 	got := map[string]string{}
-	rows, err := h.DB.Query("SELECT action, details FROM activity_logs")
+	rows, err := h.DB.QueryContext(context.Background(), "SELECT action, details FROM activity_logs")
 	if err != nil {
 		t.Fatalf("query activity: %v", err)
 	}

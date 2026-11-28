@@ -212,21 +212,6 @@ func TestActivityLog_JSON(t *testing.T) {
 	}
 }
 
-func TestSetting_JSON(t *testing.T) {
-	original := Setting{ID: 1, Key: "theme", Value: "dark"}
-	data, err := json.Marshal(original)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	var decoded Setting
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if decoded.Key != "theme" || decoded.Value != "dark" {
-		t.Errorf("got %s=%s, want theme=dark", decoded.Key, decoded.Value)
-	}
-}
-
 func TestZone_JSON(t *testing.T) {
 	original := Zone{
 		ID:     "example.com",
@@ -251,31 +236,6 @@ func TestZone_JSON(t *testing.T) {
 	}
 	if decoded.DNSSEC != true {
 		t.Error("DNSSEC must be true")
-	}
-}
-
-func TestRecord_JSON(t *testing.T) {
-	original := Record{
-		Name:     "www",
-		Type:     "A",
-		Content:  "192.168.1.1",
-		TTL:      3600,
-		Priority: 10,
-		Disabled: false,
-	}
-
-	data, err := json.Marshal(original)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-
-	var decoded Record
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	if decoded.Name != "www" || decoded.Type != "A" {
-		t.Errorf("got %s %s, want www A", decoded.Name, decoded.Type)
 	}
 }
 
@@ -459,32 +419,6 @@ func TestStatisticItem_JSON(t *testing.T) {
 	var arrDecoded StatisticItem
 	if err := json.Unmarshal([]byte(arrJSON), &arrDecoded); err != nil {
 		t.Fatalf("unmarshal array value: %v", err)
-	}
-}
-
-func TestZoneStatistics_JSON(t *testing.T) {
-	original := ZoneStatistics{
-		Name:    "example.com",
-		Kind:    "Native",
-		Serial:  2024010101,
-		Records: 42,
-		Statistics: []StatisticItem{
-			{Name: "qtype-A", Value: "10"},
-		},
-	}
-
-	data, err := json.Marshal(original)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-
-	var decoded ZoneStatistics
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	if decoded.Name != "example.com" || decoded.Records != 42 {
-		t.Errorf("got %s %d, want example.com 42", decoded.Name, decoded.Records)
 	}
 }
 

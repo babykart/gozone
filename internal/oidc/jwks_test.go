@@ -260,12 +260,3 @@ func TestSupportedAlg(t *testing.T) {
 		}
 	}
 }
-
-// TestLastFetchErr confirms the best-effort accessor returns nil (the error is
-// already surfaced to the caller that performed the fetch).
-func TestLastFetchErr(t *testing.T) {
-	k := &cachedKeySet{}
-	if err := k.lastFetchErr(); err != nil {
-		t.Errorf("lastFetchErr = %v, want nil", err)
-	}
-}

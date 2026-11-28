@@ -1720,7 +1720,7 @@ func TestGroupMutationsLogged(t *testing.T) {
 		&models.User{ID: admin, Username: "admin", Role: "admin"})
 
 	actions := func() map[string]string {
-		rows, err := h.DB.Query("SELECT action, details FROM activity_logs ORDER BY id")
+		rows, err := h.DB.QueryContext(context.Background(), "SELECT action, details FROM activity_logs ORDER BY id")
 		if err != nil {
 			t.Fatalf("query activity: %v", err)
 		}

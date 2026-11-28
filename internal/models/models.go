@@ -112,10 +112,3 @@ type APIKey struct {
 	// same-second window a created_at comparison cannot.
 	CredentialVersion int64 `json:"-"`
 }
-
-// Setting represents a key-value application setting.
-type Setting struct {
-	ID    int64  `json:"id"`
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}

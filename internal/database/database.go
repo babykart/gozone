@@ -250,11 +250,6 @@ func (db *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.R
 	return res, wrapUniqueViolation(db.dialect, err)
 }
 
-// Query executes a query that returns rows with automatic placeholder rebinding.
-func (db *DB) Query(query string, args ...any) (*sql.Rows, error) {
-	return db.QueryContext(context.Background(), query, args...)
-}
-
 // QueryContext executes a query that returns rows with automatic placeholder
 // rebinding and supports cancellation through the provided context.
 func (db *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -846,12 +841,6 @@ func (tx *Tx) Exec(query string, args ...any) (sql.Result, error) {
 func (tx *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	res, err := tx.Tx.ExecContext(ctx, tx.dialect.Rebind(query), args...)
 	return res, wrapUniqueViolation(tx.dialect, err)
-}
-
-// Query executes a query within the transaction that returns rows with
-// automatic placeholder rebinding.
-func (tx *Tx) Query(query string, args ...any) (*sql.Rows, error) {
-	return tx.QueryContext(context.Background(), query, args...)
 }
 
 // QueryContext executes a query within the transaction that returns rows with

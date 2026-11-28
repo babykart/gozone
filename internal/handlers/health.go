@@ -7,18 +7,11 @@ import (
 	"github.com/babykart/gozone/internal/logger"
 )
 
-// HealthStatus represents the response format for health check endpoints.
-type HealthStatus struct {
-	Status string `json:"status"`
-}
-
 // healthResponse returns the status of each dependency. If any check fails,
 // the overall status is "degraded" or "unhealthy".
 type healthResponse struct {
-	Status   string            `json:"status"`
-	Checks   map[string]string `json:"checks,omitempty"`
-	Database string            `json:"database,omitempty"`
-	PowerDNS string            `json:"powerdns,omitempty"`
+	Status string            `json:"status"`
+	Checks map[string]string `json:"checks,omitempty"`
 }
 
 // HealthReady checks the readiness of all critical dependencies.

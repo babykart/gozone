@@ -48,22 +48,16 @@ const jwksFetchTimeout = 10 * time.Second
 type cachedKeySet struct {
 	jwksURL string
 	client  *http.Client
-	ttl     time.Duration
 
-	mu        sync.RWMutex
-	keys      []jose.JSONWebKey
-	fetchedAt time.Time
-	inflight  *keyFetch // non-nil while a fetch is running
+	mu   sync.RWMutex
+	keys []jose.JSONWebKey
+	// inflight single-flights a synchronous refresh: non-nil while a fetch is
+	// running, closed when it completes; concurrent callers wait on the
+	// channel instead of each issuing an HTTP request.
+	inflight chan struct{}
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
-}
-
-// keyFetch single-flights a synchronous refresh: concurrent callers wait on
-// doneCh instead of each issuing an HTTP request.
-type keyFetch struct {
-	doneCh chan struct{}
-	err    error
 }
 
 // newCachedKeySet returns a key set backed by jwksURL. When ttl > 0 a
@@ -74,7 +68,6 @@ func newCachedKeySet(jwksURL string, ttl time.Duration) *cachedKeySet {
 	k := &cachedKeySet{
 		jwksURL: jwksURL,
 		client:  &http.Client{Timeout: jwksFetchTimeout},
-		ttl:     ttl,
 		stopCh:  make(chan struct{}),
 	}
 	if ttl > 0 {
@@ -146,30 +139,25 @@ func verifyWith(jws *jose.JSONWebSignature, kid string, keys []jose.JSONWebKey) 
 func (k *cachedKeySet) refresh(ctx context.Context) error {
 	k.mu.Lock()
 	if k.inflight != nil {
-		wait := k.inflight.doneCh
+		wait := k.inflight
 		k.mu.Unlock()
 		<-wait
-		// Return the in-flight fetch's error so a reactive caller surfaces it,
-		// but a proactive caller ignores it.
-		return k.lastFetchErr()
+		// The goroutine executing doFetch receives (and surfaces or logs) that
+		// error; waiters return nil and retry verification against the
+		// retained keys — a failed fetch keeps the previous keys.
+		return nil
 	}
-	k.inflight = &keyFetch{doneCh: make(chan struct{})}
+	k.inflight = make(chan struct{})
 	k.mu.Unlock()
 
 	err := k.doFetch(ctx)
 
 	k.mu.Lock()
-	k.inflight.err = err
-	close(k.inflight.doneCh)
+	close(k.inflight)
 	k.inflight = nil
 	k.mu.Unlock()
 	return err
 }
-
-// lastFetchErr is a best-effort accessor used after waiting on an in-flight
-// fetch; the error has already been recorded on the (now-cleared) inflight, so
-// this returns nil. Kept for clarity of intent.
-func (k *cachedKeySet) lastFetchErr() error { return nil }
 
 // doFetch performs the HTTP fetch and, on success, swaps the cached keys. A
 // failed fetch never wipes the cache.
@@ -225,7 +213,6 @@ func (k *cachedKeySet) doFetch(ctx context.Context) error {
 
 	k.mu.Lock()
 	k.keys = keys
-	k.fetchedAt = time.Now()
 	k.mu.Unlock()
 	return nil
 }

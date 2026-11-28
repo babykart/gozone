@@ -110,10 +110,6 @@ type Service struct {
 	retryWG     sync.WaitGroup
 }
 
-// ErrDisabled is returned by NewService/Service methods when OIDC is not
-// configured, so callers can branch without a nil check.
-var ErrDisabled = errors.New("oidc: single sign-on is disabled")
-
 // ErrUnknownProvider is returned when a provider name has no configured
 // instance (e.g. a stale login button or a tampered state token).
 var ErrUnknownProvider = errors.New("oidc: unknown provider")

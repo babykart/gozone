@@ -45,19 +45,6 @@ func ErrorHandler(next http.Handler) http.Handler {
 	})
 }
 
-// WriteAppError writes an *apperrors.AppError as the HTTP response.
-//
-// For API requests, the error is serialized as JSON. For web UI
-// requests, the error message is sent as plain text with the
-// appropriate status code.
-func WriteAppError(w http.ResponseWriter, r *http.Request, err *apperrors.AppError) {
-	if isAPIRequest(r) {
-		respondJSON(w, err.Code, err)
-	} else {
-		http.Error(w, err.Message, err.Code)
-	}
-}
-
 // isAPIRequest returns true for API endpoint requests.
 func isAPIRequest(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/api/") {

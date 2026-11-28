@@ -600,19 +600,6 @@ function initRecordPriority() {
     }
 }
 
-// Surface zone-import feedback carried via the ?import_skipped query param set
-// by ImportZone when BIND lines could not be parsed. Shows a one-shot
-// warning notification, then strips the param so it does not recur on refresh.
-function initImportFeedback() {
-    var params = new URLSearchParams(window.location.search);
-    var skipped = params.get('import_skipped');
-    if (!skipped) return;
-    showNotification('Import completed, but ' + skipped + ' line(s) could not be parsed and were skipped. See server logs for details.', 'warning');
-    params.delete('import_skipped');
-    var clean = params.toString();
-    window.history.replaceState(null, '', clean ? '?' + clean : window.location.pathname);
-}
-
 // --- Bulk selection ---
 //
 // Every list view (zone records, zones, TSIG keys, API keys, users, groups,
@@ -1124,14 +1111,12 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
         document.addEventListener('DOMContentLoaded', function() {
             initDelegatedListeners();
             initRecordPriority();
-            initImportFeedback();
             syncAllBulkCounts();
             replayBulkResult();
         });
     } else {
         initDelegatedListeners();
         initRecordPriority();
-        initImportFeedback();
         syncAllBulkCounts();
         replayBulkResult();
     }
