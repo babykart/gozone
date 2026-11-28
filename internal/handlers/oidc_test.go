@@ -1062,6 +1062,96 @@ func TestOIDCCallback_FullFlowProvisionsAndRedirects(t *testing.T) {
 	}
 }
 
+// TestOIDCCallback_ProvisionFieldLengthLimit pins the 255-BYTE ceiling on the
+// free-form fields the SSO provisioning path copies from IdP claims into the
+// users row: first_name/last_name (split out of claims.Name) and email
+// (claims.Email). An oversized value must refuse provisioning with the same
+// generic sso_error redirect as every other provisioning failure — no users
+// row, no external_identities row, and no validation detail in the redirect.
+// The limit is BYTE-based (len): a 130-rune name of 'é' is 260 bytes and must
+// be refused even though it fits any rune-based 255 limit.
+func TestOIDCCallback_ProvisionFieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		claims *oidc.Claims
+	}{
+		{
+			// A single-word name lands entirely in the first-name part
+			// (splitName): 260 bytes > 255.
+			name: "oversized_first_name_from_claims_name",
+			claims: &oidc.Claims{
+				Issuer: "https://gitea.example.com", Subject: "gitea-sub-big-first",
+				Email: "bigfirst@example.com", EmailVerified: true,
+				PreferredUsername: "bigfirst",
+				Name:              strings.Repeat("é", 130),
+			},
+		},
+		{
+			// "Bob <256 x's>" splits into first "Bob" and a 256-byte last
+			// part.
+			name: "oversized_last_name_from_claims_name",
+			claims: &oidc.Claims{
+				Issuer: "https://gitea.example.com", Subject: "gitea-sub-big-last",
+				Email: "biglast@example.com", EmailVerified: true,
+				PreferredUsername: "biglast",
+				Name:              "Bob " + strings.Repeat("x", 256),
+			},
+		},
+		{
+			// 250 + len("@x.com") = 256 bytes.
+			name: "oversized_email_from_claims",
+			claims: &oidc.Claims{
+				Issuer: "https://gitea.example.com", Subject: "gitea-sub-big-email",
+				Email:             strings.Repeat("a", 250) + "@x.com",
+				EmailVerified:     true,
+				PreferredUsername: "bigemail",
+				Name:              "Big Email",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			h.Cfg.Server.JWTKey = []byte("test-jwt-signing-key-for-sso-flow!")
+			h.Cfg.OIDC.AutoProvision = true
+			h.Cfg.OIDC.DefaultRole = "user"
+			h.OIDC = &fakeSSOService{
+				providers: []*oidc.ProviderInstance{{Name: "gitea", DisplayName: "Gitea", Icon: "gitea"}},
+				claims:    tc.claims,
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet,
+				"/auth/oidc/gitea/callback?code=abc&state=xyz", nil)
+			r.SetPathValue("provider", "gitea")
+			r.Host = "gozone.test"
+			r.AddCookie(&http.Cookie{Name: constants.OIDCStateCookieName, Value: stateBindValue("xyz")})
+			h.OIDCCallback(w, r)
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303, got %d", tc.name, w.Code)
+			}
+			if loc := w.Header().Get("Location"); loc != "/login?error=sso_error" {
+				t.Errorf("%s: expected the generic SSO error redirect /login?error=sso_error, got %q", tc.name, loc)
+			}
+			var n int
+			if err := h.DB.QueryRow("SELECT COUNT(*) FROM users").Scan(&n); err != nil {
+				t.Fatalf("count users: %v", err)
+			}
+			if n != 0 {
+				t.Errorf("%s: no users row may be provisioned from oversized claims, got %d", tc.name, n)
+			}
+			if err := h.DB.QueryRow("SELECT COUNT(*) FROM external_identities").Scan(&n); err != nil {
+				t.Fatalf("count external_identities: %v", err)
+			}
+			if n != 0 {
+				t.Errorf("%s: no external_identities row may be written for oversized claims, got %d", tc.name, n)
+			}
+		})
+	}
+}
+
 // TestOIDCCallback_ManuallyLockedAccountDenied is the SSO lock bypass
 // regression: an admin-frozen account used to reconnect in one click, because
 // the callback only checked `enabled` — and the freshly minted token carried

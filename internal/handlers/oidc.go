@@ -348,6 +348,22 @@ func (h *Handler) resolveSSOUser(ctx context.Context, claims *oidc.Claims) (*mod
 	if email == "" {
 		email = "sso+" + shortHash(claims.Issuer+claims.Subject) + "@gozone.local"
 	}
+	// The provisioned row must fit the same 255-byte column caps as a
+	// locally-created one; an IdP asserting an oversized name/e-mail claim is
+	// refused before CreateExternalUser runs its bcrypt work. The refusal is
+	// generic (like the domain-filter refusal above): the surfaced error must
+	// not leak which claim was too long — the log line carries the detail.
+	for _, f := range []struct{ label, value string }{
+		{"first name", first},
+		{"last name", last},
+		{"email", email},
+	} {
+		if err := validators.ValidateTextFieldLength(f.label, f.value); err != nil {
+			logger.Warn("oidc: "+err.Error()+"; refusing to provision",
+				"issuer", claims.Issuer, "subject", claims.Subject)
+			return nil, errors.New("sso provisioning refused: a claim exceeds the permitted length")
+		}
+	}
 	user, err := h.DB.CreateExternalUser(ctx, username, email, first, last, role, claims.Issuer, claims.Subject, h.Cfg.Auth.BcryptCost)
 	if err != nil {
 		// A username/email collision with an existing account that was not
