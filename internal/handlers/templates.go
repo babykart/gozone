@@ -156,8 +156,11 @@ func (h *Handler) CreateTemplate(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) EditTemplatePage(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 	templateIDStr := r.PathValue("template_id")
+	// Validate as a positive int before binding: the column is typed INTEGER,
+	// so an unvalidated string yields a 500 on PostgreSQL — the same class
+	// DeleteGroup guards against.
 	templateID, err := strconv.ParseInt(templateIDStr, 10, 64)
-	if err != nil {
+	if err != nil || templateID <= 0 {
 		h.renderError(w, r, "Invalid template ID")
 		return
 	}
@@ -196,6 +199,14 @@ func (h *Handler) EditTemplatePage(w http.ResponseWriter, r *http.Request) {
 // UpdateTemplate updates a template's name and description.
 func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 	templateIDStr := r.PathValue("template_id")
+	// Validate as a positive int before binding: the column is typed INTEGER,
+	// so an unvalidated string yields a 500 on PostgreSQL and a silent no-op
+	// match on SQLite/MySQL — the same class DeleteGroup guards against.
+	templateID, err := strconv.ParseInt(templateIDStr, 10, 64)
+	if err != nil || templateID <= 0 {
+		h.renderError(w, r, "Invalid template ID")
+		return
+	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	description := strings.TrimSpace(r.FormValue("description"))
 
@@ -204,9 +215,9 @@ func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err := h.DB.ExecContext(r.Context(),
+	_, err = h.DB.ExecContext(r.Context(),
 		"UPDATE zone_templates SET name = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-		name, description, templateIDStr,
+		name, description, templateID,
 	)
 	if err != nil {
 		if errors.Is(err, database.ErrUniqueViolation) {
@@ -232,9 +243,23 @@ func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 // DeleteTemplate deletes a template. Built-in templates cannot be deleted.
 func (h *Handler) DeleteTemplate(w http.ResponseWriter, r *http.Request) {
 	templateIDStr := r.PathValue("template_id")
+	// Validate as a positive int before binding: the column is typed INTEGER,
+	// so an unvalidated string yields a 500 on PostgreSQL — the same class
+	// DeleteGroup guards against.
+	templateID, err := strconv.ParseInt(templateIDStr, 10, 64)
+	if err != nil || templateID <= 0 {
+		h.renderError(w, r, "Invalid template ID")
+		return
+	}
 
 	var isBuiltin bool
-	err := h.DB.QueryRowContext(r.Context(), "SELECT is_builtin FROM zone_templates WHERE id = ?", templateIDStr).Scan(&isBuiltin)
+	err = h.DB.QueryRowContext(r.Context(), "SELECT is_builtin FROM zone_templates WHERE id = ?", templateID).Scan(&isBuiltin)
+	if errors.Is(err, sql.ErrNoRows) {
+		// A well-formed id that matches no row is a missing template (already
+		// deleted or a stale link): 404, not a 500 — mirroring DeleteGroup.
+		h.renderErrorStatus(w, r, http.StatusNotFound, "Template not found")
+		return
+	}
 	if err != nil {
 		h.renderInternalError(w, r, "Template not found", err)
 		return
@@ -244,7 +269,7 @@ func (h *Handler) DeleteTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := h.DB.ExecContext(r.Context(), "DELETE FROM zone_templates WHERE id = ?", templateIDStr); err != nil {
+	if _, err := h.DB.ExecContext(r.Context(), "DELETE FROM zone_templates WHERE id = ?", templateID); err != nil {
 		h.renderInternalError(w, r, "Failed to delete template", err)
 		return
 	}
@@ -360,8 +385,31 @@ func (h *Handler) DeleteTemplateRecord(w http.ResponseWriter, r *http.Request) {
 	templateIDStr := r.PathValue("template_id")
 	recordIDStr := r.PathValue("record_id")
 
-	if _, err := h.DB.ExecContext(r.Context(), "DELETE FROM zone_template_records WHERE id = ? AND template_id = ?", recordIDStr, templateIDStr); err != nil {
+	// Validate both ids as positive ints before binding: the columns are
+	// typed INTEGER, so garbage path values fail the DELETE on PostgreSQL
+	// with a 500 instead of a clean 400 — the same class DeleteGroup guards
+	// against.
+	templateID, err := strconv.ParseInt(templateIDStr, 10, 64)
+	if err != nil || templateID <= 0 {
+		h.renderError(w, r, "Invalid template ID")
+		return
+	}
+	recordID, err := strconv.ParseInt(recordIDStr, 10, 64)
+	if err != nil || recordID <= 0 {
+		h.renderError(w, r, "Invalid record ID")
+		return
+	}
+
+	res, err := h.DB.ExecContext(r.Context(), "DELETE FROM zone_template_records WHERE id = ? AND template_id = ?", recordID, templateID)
+	if err != nil {
 		h.renderInternalError(w, r, "Failed to delete record", err)
+		return
+	}
+	// A delete that matched no row is a missing record (already deleted, a
+	// stale link, or a record belonging to another template): surface 404
+	// instead of a silent success redirect, mirroring DeleteGroup.
+	if n, _ := res.RowsAffected(); n == 0 {
+		h.renderErrorStatus(w, r, http.StatusNotFound, "Template record not found")
 		return
 	}
 	if err := logActivity(r.Context(), h.DB, activityEntry{

@@ -593,6 +593,162 @@ func TestDeleteTSIGKey_PDNSError(t *testing.T) {
 	}
 }
 
+// TestEditTSIGKeyPage_NotFound pins the not-found mapping on the edit view:
+// a key id PowerDNS does not know must render 404 "TSIG key not found", not
+// a 500 — a stale link is a client-side miss, not a server fault.
+func TestEditTSIGKeyPage_NotFound(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"Not Found"}`)) // #nosec G104 -- test helper
+	})
+	defer pdnsSrv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/tsigkeys/ghost./edit", nil)
+	r.SetPathValue("key_id", "ghost.")
+	r = r.WithContext(ctx)
+	h.EditTSIGKeyPage(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing TSIG key, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "TSIG key not found") {
+		t.Errorf("expected 'TSIG key not found' in the error page, got: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "PowerDNS could not find the target resource") {
+		t.Errorf("the 404 must carry the precise message, not the generic upstream category: %s", w.Body.String())
+	}
+}
+
+// TestUpdateTSIGKey_BlankKeyNotFound pins the not-found mapping on the
+// blank-key re-fetch: keeping the current secret requires reading it first,
+// and a key that vanished since the form was rendered must surface 404
+// "TSIG key not found" — not a 500 — and must never reach the PUT.
+func TestUpdateTSIGKey_BlankKeyNotFound(t *testing.T) {
+	t.Parallel()
+	putCalled := false
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			putCalled = true
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"Not Found"}`)) // #nosec G104 -- test helper
+	})
+	defer pdnsSrv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/tsigkeys/ghost./update", strings.NewReader("algorithm=hmac-sha256&key="))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.SetPathValue("key_id", "ghost.")
+	r = r.WithContext(ctx)
+	h.UpdateTSIGKey(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing TSIG key, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "TSIG key not found") {
+		t.Errorf("expected 'TSIG key not found' in the error page, got: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "PowerDNS could not find the target resource") {
+		t.Errorf("the 404 must carry the precise message, not the generic upstream category: %s", w.Body.String())
+	}
+	if putCalled {
+		t.Error("PowerDNS PUT must not be called when the key re-fetch misses")
+	}
+}
+
+// TestUpdateTSIGKey_KeyProvidedNotFound pins the not-found mapping on the PUT
+// itself: with key material supplied there is no re-fetch, so a key that
+// vanished (or a stale id) surfaces at the update — it must render 404
+// "TSIG key not found", not the generic upstream message.
+func TestUpdateTSIGKey_KeyProvidedNotFound(t *testing.T) {
+	t.Parallel()
+	putSeen := false
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			putSeen = true
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		// A GET would only come from a blank-key re-fetch; with the key
+		// supplied the handler must go straight to the PUT.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"name":"ghost.","algorithm":"hmac-sha256","key":"old"}`)) // #nosec G104 -- test helper
+	})
+	defer pdnsSrv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/tsigkeys/ghost./update", strings.NewReader("algorithm=hmac-sha256&key=c2VjcmV0"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.SetPathValue("key_id", "ghost.")
+	r = r.WithContext(ctx)
+	h.UpdateTSIGKey(w, r)
+
+	if !putSeen {
+		t.Fatal("with key material supplied the handler must call the PowerDNS PUT")
+	}
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing TSIG key, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "TSIG key not found") {
+		t.Errorf("expected 'TSIG key not found' in the error page, got: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "PowerDNS could not find the target resource") {
+		t.Errorf("the 404 must carry the precise message, not the generic upstream category: %s", w.Body.String())
+	}
+}
+
+// TestDeleteTSIGKey_NotFound pins the not-found mapping on the delete path:
+// deleting a key PowerDNS no longer has must render 404 "TSIG key not
+// found", not a 500.
+func TestDeleteTSIGKey_NotFound(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"Not Found"}`)) // #nosec G104 -- test helper
+	})
+	defer pdnsSrv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/tsigkeys/delete", strings.NewReader("key_id=ghost."))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(ctx)
+	h.DeleteTSIGKey(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing TSIG key, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "TSIG key not found") {
+		t.Errorf("expected 'TSIG key not found' in the error page, got: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "PowerDNS could not find the target resource") {
+		t.Errorf("the 404 must carry the precise message, not the generic upstream category: %s", w.Body.String())
+	}
+}
+
 func TestBulkDeleteTSIGKeys_Success(t *testing.T) {
 	t.Parallel()
 	var deletedPaths []string

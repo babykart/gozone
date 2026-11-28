@@ -428,8 +428,9 @@ func TestApplyTemplateToZone(t *testing.T) {
 	}
 }
 
-// TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped is the M7 regression on
-// the apply-template flow: the success redirect back to the zone view must
+// TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped is the RFC 2317
+// regression on the apply-template flow: the success redirect back to the
+// zone view must
 // percent-encode an RFC 2317 zone id — a raw "/" in the Location would split
 // the zone id into two path segments and 404 the follow-up GET.
 func TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
@@ -1526,5 +1527,182 @@ func TestEditTemplatePage_RecordsDBError(t *testing.T) {
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500 when the template-records query fails, got %d (body: %s)", w.Code, w.Body.String())
+	}
+}
+
+// TestEditTemplatePage_InvalidTemplateID pins the id guard on the edit view:
+// a non-numeric (or non-positive) template_id path value must render the 400
+// "Invalid template ID" error page instead of reaching the database — the
+// zone_templates.id column is a typed INTEGER, so a garbage string fails the
+// query on PostgreSQL with a 500.
+func TestEditTemplatePage_InvalidTemplateID(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	for _, id := range []string{"abc", "-3", "0"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/templates/"+id+"/edit", nil)
+		r.SetPathValue("template_id", id)
+		r = withUserContext(r, user)
+		h.EditTemplatePage(w, r)
+
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("template_id=%q: expected 400, got %d (body: %s)", id, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "Invalid template ID") {
+			t.Errorf("template_id=%q: expected 'Invalid template ID' in the error page, got: %s", id, w.Body.String())
+		}
+	}
+}
+
+// TestUpdateTemplate_InvalidTemplateID pins the same guard on the update
+// path: the id must be validated as a positive integer before it is bound
+// into the UPDATE. Previously the raw string was bound, which SQLite
+// silently matched against nothing (303 "success") and PostgreSQL rejected
+// with a 500.
+func TestUpdateTemplate_InvalidTemplateID(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	for _, id := range []string{"abc", "-3", "0"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/templates/"+id+"/update", strings.NewReader("name=x&description="))
+		r.SetPathValue("template_id", id)
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r = withUserContext(r, user)
+		h.UpdateTemplate(w, r)
+
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("template_id=%q: expected 400, got %d (body: %s)", id, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "Invalid template ID") {
+			t.Errorf("template_id=%q: expected 'Invalid template ID' in the error page, got: %s", id, w.Body.String())
+		}
+	}
+}
+
+// TestDeleteTemplate_InvalidTemplateID pins the guard on the delete path: a
+// garbage template_id must be a 400, not a 500 from the typed-column SELECT
+// (PostgreSQL) nor a misleading "not found".
+func TestDeleteTemplate_InvalidTemplateID(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	for _, id := range []string{"abc", "-3", "0"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/templates/"+id+"/delete", nil)
+		r.SetPathValue("template_id", id)
+		r = withUserContext(r, user)
+		h.DeleteTemplate(w, r)
+
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("template_id=%q: expected 400, got %d (body: %s)", id, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "Invalid template ID") {
+			t.Errorf("template_id=%q: expected 'Invalid template ID' in the error page, got: %s", id, w.Body.String())
+		}
+	}
+}
+
+// TestDeleteTemplate_NotFound pins the not-found mapping: a well-formed id
+// that matches no row must render 404 "Template not found", not a 500 —
+// mirroring the DeleteGroup contract.
+func TestDeleteTemplate_NotFound(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/templates/99999/delete", nil)
+	r.SetPathValue("template_id", "99999")
+	r = withUserContext(r, user)
+	h.DeleteTemplate(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing template, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Template not found") {
+		t.Errorf("expected 'Template not found' in the error page, got: %s", w.Body.String())
+	}
+}
+
+// TestDeleteTemplateRecord_InvalidIDs pins the guards on the record-delete
+// path: BOTH path ids are validated as positive integers before the DELETE —
+// the zone_template_records columns are typed INTEGERs, so garbage strings
+// would fail the statement on PostgreSQL with a 500.
+func TestDeleteTemplateRecord_InvalidIDs(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	templateID := seedTemplate(t, h, "guard-tmpl", "")
+	tid := strconv.FormatInt(templateID, 10)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+
+	for _, tc := range []struct {
+		name       string
+		templateID string
+		recordID   string
+		wantMsg    string
+	}{
+		{"non-numeric template id", "abc", "1", "Invalid template ID"},
+		{"negative template id", "-3", "1", "Invalid template ID"},
+		{"zero template id", "0", "1", "Invalid template ID"},
+		{"non-numeric record id", tid, "xyz", "Invalid record ID"},
+		{"negative record id", tid, "-3", "Invalid record ID"},
+		{"zero record id", tid, "0", "Invalid record ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/templates/"+tc.templateID+"/records/"+tc.recordID+"/delete", nil)
+			r.SetPathValue("template_id", tc.templateID)
+			r.SetPathValue("record_id", tc.recordID)
+			r = withUserContext(r, user)
+			h.DeleteTemplateRecord(w, r)
+
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("expected 400, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), tc.wantMsg) {
+				t.Errorf("expected %q in the error page, got: %s", tc.wantMsg, w.Body.String())
+			}
+		})
+	}
+}
+
+// TestDeleteTemplateRecord_NotFound pins the not-found mapping on the
+// record-delete path: a DELETE that matched no row (stale link, already
+// deleted, or a record belonging to another template) must render 404
+// "Template record not found" instead of a silent success redirect —
+// mirroring the DeleteGroup RowsAffected contract.
+func TestDeleteTemplateRecord_NotFound(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	templateID := seedTemplate(t, h, "no-record-tmpl", "")
+	tid := strconv.FormatInt(templateID, 10)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/templates/"+tid+"/records/99999/delete", nil)
+	r.SetPathValue("template_id", tid)
+	r.SetPathValue("record_id", "99999")
+	r = withUserContext(r, user)
+	h.DeleteTemplateRecord(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Errorf("expected 404 for a missing template record, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Template record not found") {
+		t.Errorf("expected 'Template record not found' in the error page, got: %s", w.Body.String())
 	}
 }

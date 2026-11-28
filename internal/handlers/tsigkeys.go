@@ -3,6 +3,7 @@ package handlers
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
+	"github.com/babykart/gozone/internal/pdns"
 	"github.com/babykart/gozone/internal/validators"
 )
 
@@ -188,6 +190,13 @@ func (h *Handler) EditTSIGKeyPage(w http.ResponseWriter, r *http.Request) {
 
 	tsigKey, err := h.PDNS.GetTSIGKey(r.Context(), keyID)
 	if err != nil {
+		// A key id PowerDNS does not know is a client-side miss (stale
+		// link): 404 with a precise message, not a 500. Other failures keep
+		// the internal-error surface.
+		if errors.Is(err, pdns.ErrNotFound) {
+			h.renderErrorStatus(w, r, http.StatusNotFound, "TSIG key not found")
+			return
+		}
 		h.renderInternalError(w, r, "TSIG key not found", err)
 		return
 	}
@@ -243,6 +252,12 @@ func (h *Handler) UpdateTSIGKey(w http.ResponseWriter, r *http.Request) {
 		// the resource, so re-fetch the existing material and forward it back.
 		existing, err := h.PDNS.GetTSIGKey(r.Context(), keyID)
 		if err != nil {
+			// The key vanished between the form render and the submit: a
+			// client-side miss (404), not a server fault.
+			if errors.Is(err, pdns.ErrNotFound) {
+				h.renderErrorStatus(w, r, http.StatusNotFound, "TSIG key not found")
+				return
+			}
 			h.renderInternalError(w, r, "Failed to fetch current TSIG key", err)
 			return
 		}
@@ -257,6 +272,13 @@ func (h *Handler) UpdateTSIGKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.PDNS.UpdateTSIGKey(r.Context(), keyID, tsigKey); err != nil {
+		if errors.Is(err, pdns.ErrNotFound) {
+			// The key vanished between form render and submit (or the id is
+			// stale): 404 with the precise house message, mirroring the
+			// blank-key re-fetch above.
+			h.renderErrorStatus(w, r, http.StatusNotFound, "TSIG key not found")
+			return
+		}
 		h.renderInternalError(w, r, "Failed to update TSIG key", err)
 		return
 	}
@@ -279,6 +301,12 @@ func (h *Handler) DeleteTSIGKey(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.PDNS.DeleteTSIGKey(r.Context(), keyID); err != nil {
+		// Deleting a key PowerDNS no longer has is a client-side miss
+		// (stale listing, double submit): 404, not a 500.
+		if errors.Is(err, pdns.ErrNotFound) {
+			h.renderErrorStatus(w, r, http.StatusNotFound, "TSIG key not found")
+			return
+		}
 		h.renderInternalError(w, r, "Failed to delete TSIG key", err)
 		return
 	}
