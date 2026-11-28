@@ -124,9 +124,9 @@ func SeedAdminUser(ctx context.Context, db *DB, cfg *config.Config) error {
 	}
 
 	// Look up the new admin id portably: InsertSkipDuplicate cannot return
-	// the id on the skip path (and LastInsertId is unsupported by lib/pq), so a
-	// targeted SELECT by the UNIQUE username is the portable
-	// choice on the insert path.
+	// the id on the skip path (and LastInsertId is unsupported by the pgx
+	// stdlib driver), so a targeted SELECT by the UNIQUE username is the
+	// portable choice on the insert path.
 	var adminID int64
 	if err := tx.QueryRowContext(ctx,
 		"SELECT id FROM users WHERE username = ?", adminUsername,

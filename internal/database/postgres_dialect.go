@@ -12,39 +12,421 @@ import (
 
 	"github.com/babykart/gozone/internal/logger"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type postgresDialect struct{}
 
-func (p *postgresDialect) DriverName() string { return "postgres" }
+func (p *postgresDialect) DriverName() string { return "pgx" }
 
 func (p *postgresDialect) TimestampType() string { return "TIMESTAMP" }
 
-// DSN forces TimeZone=UTC on the connection string: lib/pq sends
-// unrecognized keys to the server as runtime parameters, so the session (and
-// therefore CURRENT_TIMESTAMP) runs on UTC, and the driver parses the naive
-// `timestamp without time zone` columns in the zone the server reports — UTC
-// as well. Like the SQLite pragmas, this is a correctness setting, not a
-// tuning knob. URL-form DSNs are parsed and rewritten (q.Set) rather than
-// appended to: lib/pq reads URL parameters with q.Get, where the FIRST value
-// wins, so appending TimeZone=UTC to a URL that already carries a TimeZone
-// would leave the operator's zone (e.g. Europe/Paris) in effect and skew
-// every naive-timestamp comparison.
+// DSN normalizes a PostgreSQL connection string (keyword form or URL form) so
+// every GoZone session gets the same resolved properties, preserving the
+// behavior operators had under lib/pq. Each default is injected only when the
+// operator did not set the parameter explicitly:
+//
+//   - timezone=UTC — exactly one lowercase timezone key. The session (and
+//     therefore CURRENT_TIMESTAMP) must run on UTC: naive
+//     `timestamp without time zone` columns are written with SQL-side
+//     defaults and parsed back by the driver in the zone the server reports.
+//     Like the SQLite pragmas, this is a correctness setting, not a tuning
+//     knob. Every case-variant timezone key is stripped first: the previous
+//     rewrite appended a mixed-case TimeZone, a DISTINCT map key from the
+//     lowercase "timezone" runtime parameter pgx uses (pgx also imports the
+//     PGTZ env var under that lowercase key), which left two conflicting GUC
+//     settings whose application order was unspecified. The lowercase DSN
+//     key collides with the env-imported one and wins, because
+//     connection-string settings take precedence over environment variables.
+//   - sslmode=require when the DSN carries no sslmode — lib/pq's default was
+//     require; pgx's own default (prefer) silently falls back to plaintext,
+//     so the require default is injected to preserve the documented
+//     behavior. An explicit sslmode value always wins and passes through
+//     untouched.
+//   - default_query_exec_mode=exec when absent — pgx's own default
+//     (cache_statement) creates named prepared statements, which are
+//     incompatible with PgBouncer in transaction pooling mode (a documented
+//     GoZone deployment); exec avoids server-side prepared statements. An
+//     explicit operator value wins.
+//   - host=localhost when the DSN names no host — lib/pq defaulted an
+//     omitted host to TCP localhost, while pgx probes unix-socket
+//     directories instead; the injection preserves the documented behavior.
+//     Caveat: an operator relying on the PGHOST environment variable with a
+//     hostless DSN must now put the host in the DSN, because
+//     connection-string settings take precedence over the environment.
+//
+// URL-form DSNs are parsed and rewritten with net/url; keyword-form DSNs go
+// through lexKeywordDSN so quoted values and whitespace around '=' survive
+// verbatim. A DSN that does not parse is passed through unchanged so the
+// driver reports the error.
+//
+// Resolution rules shared by both forms:
+//   - the FIRST occurrence of a managed parameter wins (lib/pq read URL
+//     parameters with q.Get, where the first value won; pgx instead lets the
+//     last value win, so duplicates are collapsed before they can flip a
+//     security default such as sslmode=require&sslmode=disable);
+//   - an EMPTY value counts as absent (lib/pq dropped empty URL values; the
+//     default is injected in its place) — except that an empty timezone is
+//     dropped like any timezone variant and always re-injected as UTC;
+//   - managed keys are canonicalized to LOWERCASE on output: pgx does not
+//     fold keyword case (only dbname has an alias), so a mixed-case spelling
+//     like SSLMode would suppress the injection AND be carried to the server
+//     as an unrecognized runtime parameter;
+//   - unmanaged pairs are re-emitted verbatim in their original order.
 func (p *postgresDialect) DSN(dsn string) string {
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		u, err := url.Parse(dsn)
-		if err != nil {
-			// Unparseable here means unparseable for the driver too; pass
+		return normalizePostgresURLDSN(dsn)
+	}
+	return normalizePostgresKeywordDSN(dsn)
+}
+
+// normalizePostgresURLDSN applies the DSN defaults documented on DSN to a
+// URL-form connection string.
+func normalizePostgresURLDSN(dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		// Unparseable here means unparseable for the driver too; pass it
+		// through untouched so the driver reports the error.
+		return dsn
+	}
+
+	// Resolve the managed parameters from the query in ORIGINAL order, first
+	// value wins (lib/pq read URL parameters with q.Get: the FIRST value —
+	// even an EMPTY one, which then counts as absent — so later duplicates
+	// must not flip the resolved setting: ?sslmode=&sslmode=disable stays
+	// absent-and-defaulted, and ?sslmode=disable&sslmode=require stays
+	// disable). url.Values is a map, so the order comes from a RawQuery split.
+	var sslMode, execMode, queryHost string
+	var sslSeen, execSeen, hostSeen bool
+	kept := make([]string, 0, 4)
+	for _, kv := range strings.Split(u.RawQuery, "&") {
+		if kv == "" {
+			continue
+		}
+		rawKey, rawValue, hasValue := strings.Cut(kv, "=")
+		if !hasValue {
+			rawValue = ""
+		}
+		key, keyErr := url.QueryUnescape(rawKey)
+		value, valErr := url.QueryUnescape(rawValue)
+		if keyErr != nil || valErr != nil {
+			// Undecodable here means undecodable for the driver too; pass
 			// it through untouched so the driver reports the error.
 			return dsn
 		}
-		q := u.Query()
-		q.Set("TimeZone", "UTC")
-		u.RawQuery = q.Encode()
-		return u.String()
+		switch {
+		case strings.EqualFold(key, "timezone"):
+			// Dropped: exactly one lowercase timezone=UTC is appended below.
+			continue
+		case strings.EqualFold(key, "sslmode"):
+			if sslSeen {
+				continue
+			}
+			sslSeen = true
+			sslMode = value
+		case strings.EqualFold(key, "default_query_exec_mode"):
+			if execSeen {
+				continue
+			}
+			execSeen = true
+			execMode = value
+		case strings.EqualFold(key, "host"):
+			if hostSeen {
+				continue
+			}
+			hostSeen = true
+			queryHost = value
+		default:
+			// Unmanaged: re-encode from the DECODED key/value (the '+'→'%20'
+			// rewrite below keeps spaces single-encoded). QueryEscape then
+			// '+'→'%20': pgx's libpq-exact query parser does not decode '+'
+			// as a space (lib/pq's net/url-based parser did), so spaces must
+			// travel as %20; a literal '+' in a value is already %2B.
+			kept = append(kept, url.QueryEscape(key)+"="+url.QueryEscape(value))
+		}
 	}
-	return dsn + " TimeZone=UTC"
+
+	if sslMode == "" {
+		sslMode = "require"
+	}
+	if execMode == "" {
+		execMode = "exec"
+	}
+	managed := []string{
+		"sslmode=" + url.QueryEscape(sslMode),
+		"default_query_exec_mode=" + url.QueryEscape(execMode),
+		"timezone=UTC",
+	}
+	// A host query parameter wins over the authority host (libpq URL
+	// semantics, which pgx follows); the authority host is injected only
+	// when neither is present. Hostname() strips the port, so an explicit
+	// port on a hostless authority (postgres://user@:5433/db) survives the
+	// injection.
+	if queryHost == "" && u.Hostname() == "" {
+		host := "localhost"
+		if port := u.Port(); port != "" {
+			host += ":" + port
+		}
+		u.Host = host
+	} else if queryHost != "" {
+		managed = append(managed, "host="+url.QueryEscape(queryHost))
+	}
+	kept = append(kept, managed...)
+	// A fragment is meaningless in a PostgreSQL URI. net/url carries it
+	// through u.String(), but pgx's libpq-exact parser has no fragment rule
+	// and would glue it onto the last query value, corrupting it (lib/pq's
+	// net/url-based parser silently dropped it). Strip it to preserve the
+	// effective old behavior.
+	u.Fragment = ""
+	u.RawFragment = ""
+	// url.Values.Encode encodes spaces as '+', which pgx's libpq-exact query
+	// parser does NOT decode back to a space (lib/pq's net/url-based parser
+	// did). Rewriting '+' to '%20' is exact: Encode() only uses '+' for
+	// spaces — a literal '+' in a value is percent-encoded as %2B.
+	u.RawQuery = strings.ReplaceAll(strings.Join(kept, "&"), "+", "%20")
+	return u.String()
+}
+
+// normalizePostgresKeywordDSN applies the DSN defaults documented on DSN to a
+// keyword-form connection string. Untouched pairs are re-emitted verbatim
+// (original spacing and quoting preserved); the four managed parameters are
+// canonicalized: their keys are emitted LOWERCASE (pgx does not fold keyword
+// case, so a mixed-case spelling would suppress the setting and travel to the
+// server as an unrecognized runtime parameter), an empty value counts as
+// absent, every timezone variant is dropped, and the resolved defaults are
+// appended when absent.
+func normalizePostgresKeywordDSN(dsn string) string {
+	pairs, err := lexKeywordDSN(dsn)
+	if err != nil {
+		// Unparseable here means unparseable for the driver too; pass it
+		// through untouched so the driver reports the error.
+		return dsn
+	}
+	out := make([]string, 0, len(pairs)+4)
+	var hasSSLMode, hasExecMode, hasHost bool
+	for _, pair := range pairs {
+		// An empty DECODED value counts as absent: the default is injected
+		// in its place (the pair is dropped, like every timezone variant).
+		// The decoded form matters for quoted pairs: `sslmode=''` reaches
+		// pgx as an empty sslmode — whose default is prefer with a
+		// plaintext fallback — so it must be treated like an absent one.
+		switch pair.key {
+		case "timezone":
+			// Dropped: exactly one lowercase timezone=UTC is appended below.
+			continue
+		case "sslmode":
+			if pair.valueEmpty {
+				continue
+			}
+			hasSSLMode = true
+		case "default_query_exec_mode":
+			if pair.valueEmpty {
+				continue
+			}
+			hasExecMode = true
+		case "host":
+			if pair.valueEmpty {
+				continue
+			}
+			hasHost = true
+		}
+		out = append(out, pair.emit())
+	}
+	if !hasHost {
+		out = append(out, "host=localhost")
+	}
+	if !hasSSLMode {
+		out = append(out, "sslmode=require")
+	}
+	if !hasExecMode {
+		out = append(out, "default_query_exec_mode=exec")
+	}
+	out = append(out, "timezone=UTC")
+	return strings.Join(out, " ")
+}
+
+// connPair is one key=value pair of a keyword-form connection string. raw is
+// the exact source text (key through end of value) so unrelated pairs survive
+// the rewrite byte-for-byte; key is the lowercased keyword for
+// case-insensitive matching (libpq keywords are case-insensitive); eqOffset
+// is the offset of '=' inside raw, so the key part (before it) can be
+// re-emitted lowercased for managed keys while the value part (after it,
+// including the original spacing) survives untouched; value is the DECODED
+// value (quotes stripped, backslash escapes resolved) and valueEmpty records
+// whether it decodes to "" — an empty managed value counts as absent, and
+// the decoded form is what matters: `sslmode=”` reaches pgx as an empty
+// sslmode (default prefer, plaintext fallback) and must not pass for a real
+// setting.
+type connPair struct {
+	raw        string
+	key        string
+	eqOffset   int
+	value      string
+	valueEmpty bool
+}
+
+// emit re-renders the pair with its key lowercased (managed keys must be
+// recognizable to pgx, which does not fold keyword case) while the spacing
+// around '=' and the value text survive verbatim.
+func (p connPair) emit() string {
+	if p.eqOffset <= 0 {
+		return p.raw
+	}
+	return strings.ToLower(p.raw[:p.eqOffset]) + p.raw[p.eqOffset:]
+}
+
+// lexKeywordDSN splits a keyword-form PostgreSQL connection string into its
+// key=value pairs following the libpq grammar: whitespace-separated pairs,
+// optional whitespace around '=', unquoted values (backslash escapes the next
+// character) or single-quoted values (backslash escapes). Keys are bare
+// identifiers — quoted keys are not a libpq thing. A malformed string (key
+// without '=', unterminated quote, garbage after a quoted value that cannot
+// start a new pair) is an error: the caller passes the DSN through untouched
+// so the driver reports it.
+//
+// pgx-compatible leniency: a TERMINAL backslash in an UNQUOTED value is
+// consumed and dropped rather than rejected — the vendored parser accepts
+// such DSNs, and rejecting them here would pass the original DSN through
+// untouched and bypass every injected default (sslmode=require included).
+// Inside a QUOTED value a terminal backslash stays an error: pgx reports
+// "unterminated quoted string" there. Content after a closing quote is
+// likewise handed back to the outer loop as the next pair.
+//
+// Quote-doubling (two adjacent single quotes) is tolerated for pair-boundary
+// detection only: neither lib/pq nor pgx actually honours it inside a quoted
+// conninfo value (both end the value at the first quote and reject the rest),
+// so any DSN using it fails at connect time in both worlds. For every DSN the
+// drivers DO accept, the quote-doubling rule and the first-quote rule
+// tokenize identically.
+func lexKeywordDSN(dsn string) ([]connPair, error) {
+	var pairs []connPair
+	i, n := 0, len(dsn)
+	for {
+		for i < n && isConnSpace(dsn[i]) {
+			i++
+		}
+		if i >= n {
+			return pairs, nil
+		}
+		start := i
+		for i < n && dsn[i] != '=' && !isConnSpace(dsn[i]) {
+			i++
+		}
+		key := dsn[start:i]
+		if key == "" {
+			return nil, fmt.Errorf("connection string: value without key at offset %d", start)
+		}
+		for i < n && isConnSpace(dsn[i]) {
+			i++
+		}
+		if i >= n || dsn[i] != '=' {
+			return nil, fmt.Errorf("connection string: key %q without '='", key)
+		}
+		i++ // consume '='
+		eqEnd := i
+		var value string
+		rawEnd := 0
+		for i < n && isConnSpace(dsn[i]) {
+			i++
+		}
+		if i >= n {
+			// "key=" at end of string: an empty value, not an error.
+			pairs = append(pairs, connPair{raw: dsn[start:eqEnd], key: strings.ToLower(key), eqOffset: eqEnd - start, valueEmpty: true})
+			return pairs, nil
+		}
+		valueStart := i
+		if dsn[i] == '\'' {
+			i++
+			for {
+				if i >= n {
+					return nil, fmt.Errorf("connection string: unterminated quoted value for key %q", key)
+				}
+				switch dsn[i] {
+				case '\\':
+					if i+1 >= n {
+						// Unterminated quoted value: inside quotes pgx does
+						// NOT drop a terminal backslash the way it does in
+						// unquoted values — it reports "unterminated quoted
+						// string". Mirroring the rejection matters: a quoted
+						// empty host like `host='\` would otherwise decode
+						// to an empty host, be dropped as absent, and turn
+						// into a valid localhost connection instead of the
+						// startup failure pgx produces.
+						return nil, fmt.Errorf("connection string: unterminated quoted value for key %q", key)
+					}
+					i += 2
+				case '\'':
+					if i+1 < n && dsn[i+1] == '\'' {
+						i += 2 // '' escape stays inside the value
+						continue
+					}
+					i++ // closing quote
+					// Anything after the closing quote is left to the outer
+					// loop, which parses the next pair — pgx does the same
+					// (it consumes the quote, trims whitespace and starts
+					// the next pair), so rejecting content here would fail
+					// DSNs pgx accepts, e.g. `sslmode=''host=db.internal`,
+					// and pass them through with every default bypassed.
+					value = unescapeConnValue(dsn[valueStart+1 : i-1])
+					rawEnd = i
+					goto valueDone
+				default:
+					i++
+				}
+			}
+		} else {
+			for i < n && !isConnSpace(dsn[i]) {
+				if dsn[i] == '\\' {
+					if i+1 >= n {
+						// Terminal backslash: pgx consumes and drops it, so
+						// the value (and the re-emitted raw text) ends here.
+						// Keeping the error would pass a pgx-accepted DSN
+						// through untouched and bypass every injected
+						// default, including sslmode=require.
+						value = unescapeConnValue(dsn[valueStart:i])
+						rawEnd = i
+						i = n
+						goto valueDone
+					}
+					i += 2
+					continue
+				}
+				i++
+			}
+			value = unescapeConnValue(dsn[valueStart:i])
+			rawEnd = i
+		}
+	valueDone:
+		pairs = append(pairs, connPair{
+			raw:        dsn[start:rawEnd],
+			key:        strings.ToLower(key),
+			eqOffset:   eqEnd - start,
+			value:      value,
+			valueEmpty: value == "",
+		})
+	}
+}
+
+// unescapeConnValue resolves backslash escapes in a conninfo value: `\x`
+// becomes `x` (so `\n` is a literal "n", not a newline — libpq conninfo
+// escapes are not C escapes).
+func unescapeConnValue(s string) string {
+	if !strings.Contains(s, "\\") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isConnSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
 func (p *postgresDialect) MaxOpenConns() int { return 25 }
@@ -60,8 +442,8 @@ func (p *postgresDialect) ConnMaxLifetime() time.Duration { return defaultConnMa
 func (p *postgresDialect) Rebind(query string) string { return rebindDollar(query) }
 
 // SupportsInsertReturning returns true: PostgreSQL supports RETURNING and
-// lib/pq does NOT implement sql.Result.LastInsertId, so RETURNING is the only
-// portable way to obtain the inserted row's id.
+// the pgx stdlib driver does NOT implement sql.Result.LastInsertId, so
+// RETURNING is the only portable way to obtain the inserted row's id.
 func (p *postgresDialect) SupportsInsertReturning() bool { return true }
 
 // RateLimitHitUpsert: ON CONFLICT ... DO UPDATE ... RETURNING — one
@@ -313,8 +695,8 @@ func (p *postgresDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID str
 // surfaces as, used to distinguish "lock wait timed out, retry" from a real
 // failure.
 func isPgQueryCanceled(err error) bool {
-	var pqErr *pq.Error
-	return errors.As(err, &pqErr) && pqErr.Code == "57014"
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "57014"
 }
 
 // postgresAlreadyExistsSQLSTATEs are PostgreSQL SQLSTATE codes indicating a
@@ -331,9 +713,9 @@ var postgresAlreadyExistsSQLSTATEs = map[string]bool{
 // IsAlreadyExistsError reports whether err is a PostgreSQL "object already
 // exists" DDL error, via its SQLSTATE code.
 func (p *postgresDialect) IsAlreadyExistsError(err error) bool {
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) {
-		return postgresAlreadyExistsSQLSTATEs[string(pqErr.Code)]
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return postgresAlreadyExistsSQLSTATEs[pgErr.Code]
 	}
 	return false
 }
@@ -344,12 +726,12 @@ func (p *postgresDialect) IsAlreadyExistsError(err error) bool {
 const postgresUniqueViolationSQLSTATE = "23505"
 
 // IsUniqueViolation reports whether err is a PostgreSQL unique_violation
-// (SQLSTATE 23505), detected via the typed *pq.Error so the check is
+// (SQLSTATE 23505), detected via the typed *pgconn.PgError so the check is
 // independent of the driver message wording.
 func (p *postgresDialect) IsUniqueViolation(err error) bool {
-	var pqErr *pq.Error
-	if errors.As(err, &pqErr) {
-		return string(pqErr.Code) == postgresUniqueViolationSQLSTATE
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == postgresUniqueViolationSQLSTATE
 	}
 	return false
 }

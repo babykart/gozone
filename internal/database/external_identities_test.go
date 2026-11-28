@@ -217,7 +217,8 @@ func TestCreateExternalUserUsernameCollision(t *testing.T) {
 func TestZoneGroupIDByNameTx(t *testing.T) {
 	db := newTestDB(t)
 	ctx := context.Background()
-	// ExecReturnID, never a raw LastInsertId: lib/pq does not implement it.
+	// ExecReturnID, never a raw LastInsertId: the pgx stdlib driver does not
+	// implement it.
 	gid, err := db.ExecReturnID(ctx,
 		"INSERT INTO zone_groups (name, description) VALUES (?, ?)", "developers", "")
 	if err != nil {

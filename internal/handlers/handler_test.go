@@ -25,8 +25,8 @@ func newTestDB(t *testing.T) *database.DB {
 
 // insertReturnID runs an INSERT and returns the new row's id via
 // DB.ExecReturnID, which stays portable across the supported databases
-// (lib/pq does not implement sql.Result.LastInsertId, so raw Exec +
-// LastInsertId would break the dialect test matrix).
+// (the pgx stdlib driver does not implement sql.Result.LastInsertId, so raw
+// Exec + LastInsertId would break the dialect test matrix).
 func insertReturnID(t *testing.T, db *database.DB, query string, args ...any) int64 {
 	t.Helper()
 	id, err := db.ExecReturnID(context.Background(), query, args...)

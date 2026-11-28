@@ -9,11 +9,12 @@ import (
 
 // TestNoRawLastInsertIdInTestSeeds locks the dialect-matrix portability rule:
 // test seeds must retrieve generated ids via DB.ExecReturnID (or the
-// insertReturnID helper), never via sql.Result.LastInsertId — lib/pq does
-// not implement it, so a raw call breaks every seed on the PostgreSQL matrix
-// job (and silently yields id 0 where the error is ignored). Production code
-// is exempt: database.ExecReturnID uses LastInsertId as the MySQL fallback
-// behind the SupportsInsertReturning switch.
+// insertReturnID helper), never via sql.Result.LastInsertId — the pgx stdlib
+// driver does not implement it, so a raw call breaks every seed on the
+// PostgreSQL matrix job (and silently yields id 0 where the error is
+// ignored). Production code is exempt: database.ExecReturnID uses
+// LastInsertId as the MySQL fallback behind the SupportsInsertReturning
+// switch.
 func TestNoRawLastInsertIdInTestSeeds(t *testing.T) {
 	root := filepath.Join("..", "..", "internal")
 	var offenders []string
@@ -42,7 +43,7 @@ func TestNoRawLastInsertIdInTestSeeds(t *testing.T) {
 		t.Fatalf("walk %s: %v", root, err)
 	}
 	if len(offenders) > 0 {
-		t.Errorf("test seeds must use ExecReturnID, not sql.Result.LastInsertId (lib/pq does not implement it):\n  %s",
+		t.Errorf("test seeds must use ExecReturnID, not sql.Result.LastInsertId (the pgx stdlib driver does not implement it):\n  %s",
 			strings.Join(offenders, "\n  "))
 	}
 }

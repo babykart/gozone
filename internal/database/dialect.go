@@ -65,10 +65,11 @@ type Dialect interface {
 	// INSERT IGNORE would also downgrade foreign-key violations to warnings.
 	InsertSkipDuplicate(table string, columns, conflictColumns []string) string
 	// SupportsInsertReturning reports whether the dialect supports the
-	// INSERT ... RETURNING <col> clause. PostgreSQL requires it (lib/pq does
-	// not implement sql.Result.LastInsertId), SQLite supports it since 3.35,
-	// and MySQL (Oracle) has no RETURNING clause so it keeps using
-	// LastInsertId. DB/Tx.ExecReturnID use this to pick the portable path.
+	// INSERT ... RETURNING <col> clause. PostgreSQL requires it (the pgx
+	// stdlib driver does not implement sql.Result.LastInsertId), SQLite
+	// supports it since 3.35, and MySQL (Oracle) has no RETURNING clause so
+	// it keeps using LastInsertId. DB/Tx.ExecReturnID use this to pick the
+	// portable path.
 	SupportsInsertReturning() bool
 	// RateLimitHitUpsert returns the atomic upsert for the rate-limit
 	// counter: it seeds hits at 1 on insert and increments it on conflict,
@@ -123,7 +124,7 @@ type Dialect interface {
 	// IsUniqueViolation reports whether err indicates a DML UNIQUE-constraint
 	// violation (an INSERT/UPDATE collided with a unique index or primary
 	// key). Detection is dialect-aware: MySQL via *mysql.MySQLError code 1062,
-	// PostgreSQL via *pq.Error SQLSTATE 23505, SQLite via the stable
+	// PostgreSQL via *pgconn.PgError SQLSTATE 23505, SQLite via the stable
 	// "UNIQUE constraint failed: ..." message prefix. Exposed so handlers can
 	// map a duplicate-key failure to a user-friendly 400 via
 	// errors.Is(err, database.ErrUniqueViolation) instead of pattern-matching

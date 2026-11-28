@@ -520,8 +520,8 @@ func seedTestUser(t *testing.T, db *database.DB, username, role string, enabled 
 	if enabled {
 		enabledVal = 1
 	}
-	// ExecReturnID, never a raw LastInsertId: lib/pq does not implement it,
-	// and these seeds must run on the PostgreSQL dialect matrix.
+	// ExecReturnID, never a raw LastInsertId: the pgx stdlib driver does not
+	// implement it, and these seeds must run on the PostgreSQL dialect matrix.
 	// password_changed_at is set explicitly (UTC, per the project timestamp
 	// convention): the SQLite column default is an epoch filler, which would
 	// make every seeded password look expired to PasswordExpired.

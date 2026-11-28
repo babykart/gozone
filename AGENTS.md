@@ -3,7 +3,7 @@
 ## Language & Framework
 
 - Go 1.27, chi v5 router, `html/template` server-side rendering
-- Multi-dialect SQL layer: SQLite (mattn/go-sqlite3), MySQL (go-sql-driver/mysql), PostgreSQL (lib/pq)
+- Multi-dialect SQL layer: SQLite (mattn/go-sqlite3), MySQL (go-sql-driver/mysql), PostgreSQL (jackc/pgx/v5, stdlib database/sql driver)
 - JWT (golang-jwt/jwt v5) + bcrypt for auth
 - **Vendor mode**: dependencies are vendored (`vendor/`); `just update` runs `go get -u ./...` + `go mod tidy` + `go mod vendor`. Never `go get` without re-vendoring.
 
@@ -108,7 +108,7 @@ When adding a new record type to `GetRecordTypes()` (`internal/handlers/zones.go
 ## Test Infrastructure
 
 - **In-memory SQLite**: `testutil.NewTestDB(t)` auto-migrates the schema and auto-closes via `t.Cleanup`. Under the `dbmatrix` build tag (see CI notes above), the same call can provision a per-test database on a live MySQL/PostgreSQL server via `testutil.NewTestDBDialect` (unique CREATE DATABASE → migrations → DROP on cleanup; PostgreSQL DSNs must be URL-form).
-- **Portable id retrieval**: test seeds must use `DB.ExecReturnID` (or the `insertReturnID` helper in `internal/handlers/handler_test.go`), never raw `Exec` + `result.LastInsertId()` — lib/pq does not implement `LastInsertId`, and those seeds would break the dialect matrix.
+- **Portable id retrieval**: test seeds must use `DB.ExecReturnID` (or the `insertReturnID` helper in `internal/handlers/handler_test.go`), never raw `Exec` + `result.LastInsertId()` — the pgx stdlib driver does not implement `LastInsertId`, and those seeds would break the dialect matrix.
 - **Mock PDNS**: `testutil.NewTestPDNSServer(t, handler)` returns an `httptest.Server` + `pdns.Client`. Handler controls responses; pass `nil` for 500 on all requests.
 - **Handler tests**: `newTestHandler(t)` / `newTestHandlerWithPDNS(t, handler)` build a `Handler` with mock PDNS + in-memory DB + **stub templates** (defined inline in `handler_test.go:testTemplateSet()`, NOT the real embedded templates). The stub templates must be updated when handler data shapes change — e.g. when `.Records` changed from `[]RRSet` to `[]ZoneRecordRow`, the stub `zone_view.html` had to switch from `{{range .Records}}{{range .Records}}{{.Content}}` to `{{range .Records}}{{.Record.Content}}`.
 - **FuncMap sync**: the test FuncMap in `testTemplateSet()` is a **minimal stub** of the real one in `cmd/templates.go:parseTemplates()` — same names, but `urlquery` and `relativeName` are pass-through no-ops and `assetVersion` returns a constant. If a new template func is added to `parseTemplates()`, it must also be added to `testTemplateSet()` or tests that render templates will fail.

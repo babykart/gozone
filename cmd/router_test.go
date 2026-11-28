@@ -395,8 +395,8 @@ func TestChangePasswordPairRateLimit_RouterLevel(t *testing.T) {
 // seedZoneGrant grants userID access to zoneID through a zone group keyed on
 // the given (canonical) zone spelling — the membership row CheckZoneAccess
 // and dnsops.CanAccessZone probe. ExecReturnID, never a raw LastInsertId:
-// lib/pq does not implement it, and these seeds must run on the PostgreSQL
-// dialect matrix.
+// the pgx stdlib driver does not implement it, and these seeds must run on
+// the PostgreSQL dialect matrix.
 func seedZoneGrant(t *testing.T, db *database.DB, userID int64, zoneID string) {
 	t.Helper()
 	groupID, err := db.ExecReturnID(context.Background(), `INSERT INTO zone_groups (name, description) VALUES (?, '')`, "g-"+zoneID)

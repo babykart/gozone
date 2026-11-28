@@ -11,66 +11,528 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lib/pq"
-	"github.com/lib/pq/pqerror"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestPostgresDialect_DriverName(t *testing.T) {
 	d := &postgresDialect{}
-	if got := d.DriverName(); got != "postgres" {
-		t.Errorf("expected driver postgres, got %s", got)
+	if got := d.DriverName(); got != "pgx" {
+		t.Errorf("expected driver pgx, got %s", got)
 	}
 }
 
-// TestPostgresDialect_DSN_ForcesUTC verifies the appended TimeZone=UTC runtime
-// parameter: the session (and therefore CURRENT_TIMESTAMP) must run on UTC so
-// SQL-side timestamp writes match the UTC instants Go reads back. Both the
-// keyword/value form and the URL form must carry it.
-func TestPostgresDialect_DSN_ForcesUTC(t *testing.T) {
-	d := &postgresDialect{}
-
-	kv := "host=localhost port=5432 user=gozone password=secret dbname=gozone sslmode=disable"
-	if got := d.DSN(kv); got != kv+" TimeZone=UTC" {
-		t.Errorf("keyword DSN must gain a trailing TimeZone=UTC\nwant: %s TimeZone=UTC\ngot:  %s", kv, got)
-	}
-
-	url := "postgres://gozone:secret@localhost:5432/gozone?sslmode=disable"
-	got := d.DSN(url)
-	if !strings.Contains(got, "TimeZone=UTC") || !strings.Contains(got, "sslmode=disable") {
-		t.Errorf("URL DSN must carry TimeZone=UTC and keep sslmode, got: %s", got)
-	}
-
-	bare := "postgres://gozone:secret@localhost:5432/gozone"
-	if got := d.DSN(bare); !strings.Contains(got, "?TimeZone=UTC") {
-		t.Errorf("bare URL DSN must gain ?TimeZone=UTC, got: %s", got)
-	}
-}
-
-// TestPostgresDialect_DSN_OverridesExistingTimeZone is the timezone-override
-// regression: lib/pq reads URL query parameters with q.Get (the FIRST value
-// wins), so a DSN that already carries TimeZone=Europe/Paris must have its
-// value REPLACED — an appended parameter would be ignored by the driver and
-// the operator's zone would stay in effect.
-func TestPostgresDialect_DSN_OverridesExistingTimeZone(t *testing.T) {
-	d := &postgresDialect{}
-	dsn := "postgres://gozone:secret@localhost:5432/gozone?sslmode=disable&TimeZone=Europe%2FParis"
-	got := d.DSN(dsn)
-
-	u, err := url.Parse(got)
+// mustParseConnConfig rewrites dsn through the dialect and parses the result
+// with pgx — no server needed, pgx.ParseConfig is purely local.
+func mustParseConnConfig(t *testing.T, dsn string) *pgx.ConnConfig {
+	t.Helper()
+	cfg, err := pgx.ParseConfig((&postgresDialect{}).DSN(dsn))
 	if err != nil {
-		t.Fatalf("rewritten DSN must stay URL-parseable: %v (%q)", err, got)
+		t.Fatalf("pgx.ParseConfig(%q): %v", dsn, err)
 	}
-	values := u.Query()["TimeZone"]
-	if len(values) != 1 || values[0] != "UTC" {
-		t.Errorf("TimeZone must be replaced by exactly one UTC value, got %v (full query %q)", u.Query()["TimeZone"], u.RawQuery)
+	return cfg
+}
+
+// timezoneRuntimeParams returns every RuntimeParams value whose key matches
+// "timezone" case-insensitively: the rewrite must collapse all case variants
+// to exactly one lowercase timezone=UTC entry.
+func timezoneRuntimeParams(cfg *pgx.ConnConfig) []string {
+	var vals []string
+	for k, v := range cfg.Config.RuntimeParams {
+		if strings.EqualFold(k, "timezone") {
+			vals = append(vals, v)
+		}
 	}
-	if u.Query().Get("sslmode") != "disable" {
-		t.Errorf("sslmode must survive the rewrite, got %q", u.RawQuery)
+	return vals
+}
+
+// hasPlaintextFallback reports whether any connection fallback disables TLS —
+// pgx's sslmode=prefer default produces exactly that shape, so its absence
+// discriminates the injected sslmode=require from the pgx default.
+func hasPlaintextFallback(cfg *pgx.ConnConfig) bool {
+	for _, f := range cfg.Config.Fallbacks {
+		if f.TLSConfig == nil {
+			return true
+		}
 	}
-	// The host/userinfo must be untouched.
-	if u.Host != "localhost:5432" || u.User.Username() != "gozone" {
-		t.Errorf("authority changed by the rewrite: %s", u.Host)
+	return false
+}
+
+// TestPostgresDialect_DSN_SSLMode pins the sslmode resolution on every output
+// DSN: require is injected when the operator set nothing (lib/pq's default,
+// removing pgx's plaintext-fallback prefer), an explicit value always wins.
+func TestPostgresDialect_DSN_SSLMode(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  string
+		// wantTLS asserts the primary config; wantPlaintextFallback asserts
+		// a nil-TLSConfig fallback exists (prefer/allow shape).
+		wantTLS               bool
+		wantPlaintextFallback bool
+		wantInsecureSkip      bool
+	}{
+		{"keyword absent", "host=db.internal user=gozone dbname=gozone", true, false, true},
+		{"url absent", "postgres://gozone@db.internal/gozone", true, false, true},
+		{"keyword disable", "host=db.internal sslmode=disable", false, false, false},
+		{"url disable", "postgres://gozone@db.internal/gozone?sslmode=disable", false, false, false},
+		{"keyword prefer", "host=db.internal sslmode=prefer", true, true, true},
+		{"url prefer", "postgres://gozone@db.internal/gozone?sslmode=prefer", true, true, true},
+		{"keyword verify-full", "host=db.internal sslmode=verify-full", true, false, false},
+		{"url verify-full", "postgres://gozone@db.internal/gozone?sslmode=verify-full", true, false, false},
+		{"keyword explicit require", "host=db.internal sslmode=require", true, false, true},
 	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := mustParseConnConfig(t, c.dsn)
+			if got := cfg.Config.TLSConfig != nil; got != c.wantTLS {
+				t.Errorf("TLSConfig present = %v, want %v", got, c.wantTLS)
+			}
+			if got := hasPlaintextFallback(cfg); got != c.wantPlaintextFallback {
+				t.Errorf("plaintext fallback present = %v, want %v", got, c.wantPlaintextFallback)
+			}
+			if c.wantTLS && cfg.Config.TLSConfig.InsecureSkipVerify != c.wantInsecureSkip {
+				t.Errorf("InsecureSkipVerify = %v, want %v", cfg.Config.TLSConfig.InsecureSkipVerify, c.wantInsecureSkip)
+			}
+		})
+	}
+}
+
+// TestPostgresDialect_DSN_SSLModeIgnoresEnv pins that the injected
+// sslmode=require resolves from the DSN alone: a PGSSLMODE in the environment
+// must not weaken it (connection-string settings beat env vars in pgx).
+func TestPostgresDialect_DSN_SSLModeIgnoresEnv(t *testing.T) {
+	t.Setenv("PGSSLMODE", "disable")
+	cfg := mustParseConnConfig(t, "host=db.internal user=gozone dbname=gozone")
+	if cfg.Config.TLSConfig == nil {
+		t.Error("TLSConfig must be set (require) even with PGSSLMODE=disable in the environment")
+	}
+	if hasPlaintextFallback(cfg) {
+		t.Error("no plaintext fallback allowed: the DSN-injected require must win over PGSSLMODE")
+	}
+}
+
+// TestPostgresDialect_DSN_QueryExecMode pins the default_query_exec_mode
+// resolution: exec is injected when absent (pgx's cache_statement default
+// creates named prepared statements, incompatible with PgBouncer transaction
+// pooling), an explicit operator value always wins.
+func TestPostgresDialect_DSN_QueryExecMode(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  string
+		want pgx.QueryExecMode
+	}{
+		{"keyword absent", "host=db.internal user=gozone dbname=gozone", pgx.QueryExecModeExec},
+		{"url absent", "postgres://gozone@db.internal/gozone", pgx.QueryExecModeExec},
+		{"keyword explicit cache_statement", "host=db.internal default_query_exec_mode=cache_statement", pgx.QueryExecModeCacheStatement},
+		{"url explicit cache_statement", "postgres://gozone@db.internal/gozone?default_query_exec_mode=cache_statement", pgx.QueryExecModeCacheStatement},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := mustParseConnConfig(t, c.dsn)
+			if cfg.DefaultQueryExecMode != c.want {
+				t.Errorf("DefaultQueryExecMode = %v, want %v", cfg.DefaultQueryExecMode, c.want)
+			}
+			// pgx extracts the key from RuntimeParams; it must not leak into
+			// the startup packet as a server GUC.
+			if _, ok := cfg.Config.RuntimeParams["default_query_exec_mode"]; ok {
+				t.Error("default_query_exec_mode must not remain in RuntimeParams")
+			}
+		})
+	}
+}
+
+// TestPostgresDialect_DSN_TimezoneUTC pins the timezone resolution: every
+// case-variant timezone key collapses to exactly one lowercase timezone=UTC
+// runtime parameter (pgx sends RuntimeParams verbatim in the startup packet,
+// and a mixed-case TimeZone is a DISTINCT map key from timezone — two
+// conflicting GUCs in unspecified order).
+func TestPostgresDialect_DSN_TimezoneUTC(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  string
+	}{
+		{"keyword mixed-case variants", "host=db.internal TimeZone = 'Europe/Paris' TIMEZONE=UTC dbname=gozone"},
+		{"url mixed-case variants", "postgres://gozone@db.internal/gozone?TIMEZONE=Europe%2FParis&TimeZone=foo"},
+		{"keyword absent", "host=db.internal user=gozone dbname=gozone"},
+		{"url absent", "postgres://gozone@db.internal/gozone"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := mustParseConnConfig(t, c.dsn)
+			vals := timezoneRuntimeParams(cfg)
+			if len(vals) != 1 || vals[0] != "UTC" {
+				t.Errorf("exactly one timezone runtime param == UTC required, got %v (all params %v)", vals, cfg.Config.RuntimeParams)
+			}
+		})
+	}
+}
+
+// TestPostgresDialect_DSN_TimezoneWinsOverPGTZ pins the env interaction: pgx
+// imports PGTZ as RuntimeParams["timezone"], so the DSN key must collide with
+// (and override, connstring-beats-env) it.
+func TestPostgresDialect_DSN_TimezoneWinsOverPGTZ(t *testing.T) {
+	t.Setenv("PGTZ", "Europe/Paris")
+	cfg := mustParseConnConfig(t, "host=db.internal user=gozone dbname=gozone")
+	if got := cfg.Config.RuntimeParams["timezone"]; got != "UTC" {
+		t.Errorf("RuntimeParams[timezone] = %q, want UTC (DSN must override PGTZ)", got)
+	}
+	if vals := timezoneRuntimeParams(cfg); len(vals) != 1 {
+		t.Errorf("PGTZ must not leave a second timezone entry, got %v", vals)
+	}
+}
+
+// TestPostgresDialect_DSN_HostDefault pins the host resolution: lib/pq
+// defaulted an omitted host to TCP localhost while pgx probes unix-socket
+// directories, so host=localhost is injected when the DSN names none — in
+// keyword and URL form, without losing an explicit port, and never overriding
+// a host query parameter (libpq URL semantics: the query value wins).
+func TestPostgresDialect_DSN_HostDefault(t *testing.T) {
+	cases := []struct {
+		name     string
+		dsn      string
+		wantHost string
+		wantPort uint16
+	}{
+		{"keyword hostless", "user=gozone dbname=gozone", "localhost", 5432},
+		{"url hostless", "postgres://user@/db", "localhost", 5432},
+		{"url hostless with port", "postgres://user@:5433/db", "localhost", 5433},
+		{"url query host wins", "postgres://user@/db?host=db.internal", "db.internal", 5432},
+		{"keyword explicit host", "host=db.internal user=gozone", "db.internal", 5432},
+		{"url explicit host and port", "postgres://user@db.internal:5433/db", "db.internal", 5433},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cfg := mustParseConnConfig(t, c.dsn)
+			if cfg.Host != c.wantHost {
+				t.Errorf("Host = %q, want %q", cfg.Host, c.wantHost)
+			}
+			if cfg.Port != c.wantPort {
+				t.Errorf("Port = %d, want %d", cfg.Port, c.wantPort)
+			}
+		})
+	}
+}
+
+// TestPostgresDialect_DSN_KeywordLexer pins the keyword-form lexer: whitespace
+// around '=', single-quoted values and backslash escapes are understood well
+// enough to find pair boundaries, and untouched pairs are re-emitted verbatim.
+func TestPostgresDialect_DSN_KeywordLexer(t *testing.T) {
+	d := &postgresDialect{}
+
+	t.Run("spaces around equals", func(t *testing.T) {
+		got := d.DSN("host=db.internal sslmode = disable")
+		if !strings.Contains(got, "sslmode = disable") {
+			t.Errorf("pair with spaces around '=' must survive verbatim, got %q", got)
+		}
+		// sslmode=disable was detected: no require injected, TLS off.
+		cfg := mustParseConnConfig(t, "host=db.internal sslmode = disable")
+		if cfg.Config.TLSConfig != nil {
+			t.Error("sslmode = disable (spaces) must be honoured: TLSConfig must be nil")
+		}
+	})
+
+	t.Run("timezone text inside quoted value is not a key", func(t *testing.T) {
+		in := "host=db.internal password='contains TimeZone=UTC text'"
+		got := d.DSN(in)
+		if !strings.Contains(got, "password='contains TimeZone=UTC text'") {
+			t.Errorf("quoted password pair must survive verbatim, got %q", got)
+		}
+		cfg := mustParseConnConfig(t, in)
+		if cfg.Password != "contains TimeZone=UTC text" {
+			t.Errorf("password = %q, want the verbatim quoted value", cfg.Password)
+		}
+		if vals := timezoneRuntimeParams(cfg); len(vals) != 1 || vals[0] != "UTC" {
+			t.Errorf("exactly one timezone entry == UTC required, got %v", vals)
+		}
+	})
+
+	t.Run("backslash-escaped quote survives verbatim", func(t *testing.T) {
+		in := `host=db.internal password='it\'s secret'`
+		got := d.DSN(in)
+		if !strings.Contains(got, `password='it\'s secret'`) {
+			t.Errorf("backslash-escaped pair must survive verbatim, got %q", got)
+		}
+		cfg := mustParseConnConfig(t, in)
+		if cfg.Password != "it's secret" {
+			t.Errorf("password = %q, want %q", cfg.Password, "it's secret")
+		}
+	})
+
+	t.Run("unquoted backslash escape survives verbatim", func(t *testing.T) {
+		in := `host=db.internal password=it\'s`
+		got := d.DSN(in)
+		if !strings.Contains(got, `password=it\'s`) {
+			t.Errorf("unquoted escaped pair must survive verbatim, got %q", got)
+		}
+		cfg := mustParseConnConfig(t, in)
+		if cfg.Password != "it's" {
+			t.Errorf("password = %q, want %q", cfg.Password, "it's")
+		}
+	})
+}
+
+// TestPostgresDialect_DSN_ExactOutput pins a few exact rewrites on simple
+// inputs: managed parameters are appended in a stable order and the query
+// part of URL DSNs is re-encoded deterministically.
+// TestPostgresDialect_DSN_EdgeCases pins the normalization contract's edge
+// cases: an EMPTY managed value counts as absent (lib/pq dropped empty URL
+// values, so `sslmode=` must gain require — pgx's own empty-sslmode default
+// is prefer with a plaintext fallback); managed keys are canonicalized to
+// lowercase (pgx does not fold keyword case, so `SSLMode` would otherwise
+// suppress the setting and travel to the server as an unknown runtime
+// parameter); repeated URL parameters resolve FIRST-value-wins (lib/pq read
+// with q.Get; pgx lets the last value win, which would flip
+// sslmode=require&sslmode=disable to plaintext); and the keyword lexer
+// accepts \v and \f as pair separators like both drivers do.
+func TestPostgresDialect_DSN_EdgeCases(t *testing.T) {
+	t.Run("empty sslmode url", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Errorf("empty url sslmode must resolve to require-grade TLS, got TLSConfig=%v fallback=%v", cfg.Config.TLSConfig != nil, hasPlaintextFallback(cfg))
+		}
+	})
+	t.Run("empty sslmode keyword", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host=db.internal sslmode=")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Errorf("empty keyword sslmode must resolve to require-grade TLS, got TLSConfig=%v fallback=%v", cfg.Config.TLSConfig != nil, hasPlaintextFallback(cfg))
+		}
+	})
+	t.Run("empty exec keyword", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host=db.internal default_query_exec_mode=")
+		if cfg.DefaultQueryExecMode != pgx.QueryExecModeExec {
+			t.Errorf("empty exec must default to exec, got %v", cfg.DefaultQueryExecMode)
+		}
+	})
+	t.Run("empty host keyword", func(t *testing.T) {
+		// "host=" at end of string is the empty-value case (after '=', the
+		// lexer skips whitespace before reading the value, so
+		// `host= sslmode=x` would make "sslmode=x" the VALUE — real libpq
+		// grammar). The empty host counts as absent: localhost is injected.
+		cfg := mustParseConnConfig(t, "sslmode=disable host=")
+		if cfg.Host != "localhost" {
+			t.Errorf("empty host must default to localhost, got %q", cfg.Host)
+		}
+	})
+	t.Run("mixed-case keyword sslmode canonicalized", func(t *testing.T) {
+		t.Setenv("PGSSLMODE", "disable")
+		cfg := mustParseConnConfig(t, "host=db.internal SSLMode = require")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Errorf("mixed-case SSLMode=require must be honored (require-grade TLS), got TLSConfig=%v fallback=%v", cfg.Config.TLSConfig != nil, hasPlaintextFallback(cfg))
+		}
+	})
+	t.Run("mixed-case url sslmode canonicalized", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?SSLMode=disable")
+		if cfg.Config.TLSConfig != nil {
+			t.Error("mixed-case SSLMode=disable must be honored (no TLS)")
+		}
+	})
+	t.Run("mixed-case keyword host canonicalized", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "HOST = db.internal sslmode=disable")
+		if cfg.Host != "db.internal" {
+			t.Errorf("mixed-case HOST must be honored, got host %q", cfg.Host)
+		}
+	})
+	t.Run("mixed-case keyword exec canonicalized", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host=db.internal Default_Query_Exec_Mode = cache_statement")
+		if cfg.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+			t.Errorf("mixed-case exec must be honored, got %v", cfg.DefaultQueryExecMode)
+		}
+	})
+	t.Run("url repeated sslmode first wins require", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=require&sslmode=disable")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Error("first sslmode (require) must win over the later disable")
+		}
+	})
+	t.Run("url repeated sslmode first wins disable", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=disable&sslmode=require")
+		if cfg.Config.TLSConfig != nil {
+			t.Error("first sslmode (disable) must win over the later require")
+		}
+	})
+	t.Run("url repeated host first wins", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@:5432/gozone?host=first.internal&host=second.internal&sslmode=disable")
+		if cfg.Host != "first.internal" {
+			t.Errorf("first host value must win, got %q", cfg.Host)
+		}
+	})
+	t.Run("url repeated exec first wins", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?default_query_exec_mode=cache_statement&default_query_exec_mode=exec")
+		if cfg.DefaultQueryExecMode != pgx.QueryExecModeCacheStatement {
+			t.Errorf("first exec value must win, got %v", cfg.DefaultQueryExecMode)
+		}
+	})
+	t.Run("vertical tab pair separator", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "sslmode=disable\vhost=db.internal")
+		if cfg.Host != "db.internal" {
+			t.Errorf("\\v-separated host pair must parse, got host %q", cfg.Host)
+		}
+	})
+	t.Run("form feed pair separator", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "sslmode=disable\fhost=db.internal")
+		if cfg.Host != "db.internal" {
+			t.Errorf("\\f-separated host pair must parse, got host %q", cfg.Host)
+		}
+	})
+	t.Run("quoted empty sslmode keyword counts as absent", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host=db.internal sslmode=''")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Errorf("quoted empty sslmode must resolve to require-grade TLS, got TLSConfig=%v fallback=%v", cfg.Config.TLSConfig != nil, hasPlaintextFallback(cfg))
+		}
+	})
+	t.Run("quoted empty host keyword counts as absent", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host='' sslmode=disable")
+		if cfg.Host != "localhost" {
+			t.Errorf("quoted empty host must default to localhost, got %q", cfg.Host)
+		}
+	})
+	t.Run("quoted empty exec keyword counts as absent", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "host=db.internal default_query_exec_mode=''")
+		if cfg.DefaultQueryExecMode != pgx.QueryExecModeExec {
+			t.Errorf("quoted empty exec must default to exec, got %v", cfg.DefaultQueryExecMode)
+		}
+	})
+	t.Run("url empty first occurrence suppresses later duplicate", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=&sslmode=disable")
+		if cfg.Config.TLSConfig == nil || hasPlaintextFallback(cfg) {
+			t.Error("first empty sslmode wins: later disable must be ignored, require injected")
+		}
+	})
+	t.Run("url non-empty first occurrence keeps value", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=disable&sslmode=")
+		if cfg.Config.TLSConfig != nil {
+			t.Error("first disable must be kept; the later empty must not inject require")
+		}
+	})
+	t.Run("url empty first host suppresses later duplicate", func(t *testing.T) {
+		cfg := mustParseConnConfig(t, "postgres://gozone@:5432/gozone?host=&host=second.internal&sslmode=disable")
+		if cfg.Host != "localhost" || cfg.Port != 5432 {
+			t.Errorf("first empty host must win (localhost injected, port kept), got host=%q port=%v", cfg.Host, cfg.Port)
+		}
+	})
+}
+
+func TestPostgresDialect_DSN_ExactOutput(t *testing.T) {
+	d := &postgresDialect{}
+
+	kv := "host=localhost port=5432 user=gozone password=secret dbname=gozone"
+	wantKV := kv + " sslmode=require default_query_exec_mode=exec timezone=UTC"
+	if got := d.DSN(kv); got != wantKV {
+		t.Errorf("keyword rewrite\nwant: %s\ngot:  %s", wantKV, got)
+	}
+
+	urlDSN := "postgres://gozone:secret@localhost:5432/gozone"
+	// The managed parameters are appended in a fixed (non-alphabetical)
+	// order; URL parameter order is behaviorally irrelevant — each key is
+	// single-valued after first-wins collapse.
+	wantURL := "postgres://gozone:secret@localhost:5432/gozone?sslmode=require&default_query_exec_mode=exec&timezone=UTC"
+	if got := d.DSN(urlDSN); got != wantURL {
+		t.Errorf("URL rewrite\nwant: %s\ngot:  %s", wantURL, got)
+	}
+
+	// An explicit sslmode survives and suppresses the require injection.
+	kvDisable := "host=localhost dbname=gozone sslmode=disable"
+	wantDisable := kvDisable + " default_query_exec_mode=exec timezone=UTC"
+	if got := d.DSN(kvDisable); got != wantDisable {
+		t.Errorf("keyword rewrite with explicit sslmode\nwant: %s\ngot:  %s", wantDisable, got)
+	}
+}
+
+// TestPostgresDialect_DSN_URLSpaceEncoding pins the query re-encoding: pgx's
+// libpq-exact URL parser does not decode '+' as a space (lib/pq's net/url
+// based one did), so the rewrite must emit %20 — a value with a space must
+// survive the round-trip byte-identically.
+func TestPostgresDialect_DSN_URLSpaceEncoding(t *testing.T) {
+	cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?options=-c%20search_path%3Dmyschema")
+	if got := cfg.Config.RuntimeParams["options"]; got != "-c search_path=myschema" {
+		t.Errorf("options = %q, want %q (space must not become '+')", got, "-c search_path=myschema")
+	}
+}
+
+// TestPostgresDialect_DSN_URLFragmentStripped pins the fragment handling: a
+// fragment is meaningless in a PostgreSQL URI, and pgx's libpq-exact parser
+// has no fragment rule — left in place it would glue onto the last query
+// value and corrupt it (lib/pq's net/url-based parser silently dropped it).
+func TestPostgresDialect_DSN_URLFragmentStripped(t *testing.T) {
+	d := &postgresDialect{}
+	got := d.DSN("postgres://gozone@db.internal/gozone?sslmode=disable#frag")
+	if strings.Contains(got, "#") || strings.Contains(got, "frag") {
+		t.Errorf("fragment must be stripped by the rewrite, got %q", got)
+	}
+	cfg := mustParseConnConfig(t, "postgres://gozone@db.internal/gozone?sslmode=disable#frag")
+	if vals := timezoneRuntimeParams(cfg); len(vals) != 1 || vals[0] != "UTC" {
+		t.Errorf("query values must survive the fragment strip, timezone params %v", vals)
+	}
+	if cfg.Config.TLSConfig != nil {
+		t.Error("sslmode=disable must survive the fragment strip (TLSConfig must be nil)")
+	}
+}
+
+// TestPostgresDialect_DSN_PassthroughOnParseError pins the failure contract:
+// a DSN the rewriter cannot parse is returned untouched so the driver reports
+// the error (mirroring the pre-pgx behavior for unparseable URL DSNs).
+func TestPostgresDialect_DSN_PassthroughOnParseError(t *testing.T) {
+	d := &postgresDialect{}
+	for _, in := range []string{
+		"postgres://%zz",                // invalid URL escape in authority
+		"host='unterminated",            // unterminated quoted value
+		`host='\`,                       // quoted terminal backslash: pgx reports "unterminated quoted string" there (unquoted drops it)
+		`sslmode='\`,                    // same quoted-terminal-backslash mismatch, sslmode flavor
+		"host=db.internal garbage",      // key without '='
+		"host=db.internal ='novaluekey", // value without key
+	} {
+		if got := d.DSN(in); got != in {
+			t.Errorf("unparseable DSN must pass through untouched\nin:  %q\ngot: %q", in, got)
+		}
+	}
+	// pgx leniency regressions: a TERMINAL backslash is consumed and dropped
+	// (both drivers' grammars), so these DSNs are NOT pass-throughs — the
+	// defaults must still be injected over the pgx-accepted values.
+	lenient := []struct {
+		dsn  string
+		want string
+	}{
+		{"host=db.internal sslmode=\\", "host=db.internal sslmode=require default_query_exec_mode=exec timezone=UTC"},
+		{"host=db.internal password=secret\\", "host=db.internal password=secret sslmode=require default_query_exec_mode=exec timezone=UTC"},
+		{"host=db.internal default_query_exec_mode=\\", "host=db.internal sslmode=require default_query_exec_mode=exec timezone=UTC"},
+		{"sslmode=\\", "host=localhost sslmode=require default_query_exec_mode=exec timezone=UTC"},
+	}
+	for _, c := range lenient {
+		if got := d.DSN(c.dsn); got != c.want {
+			t.Errorf("terminal-backslash DSN must be lexed (pgx drops it)\ndsn:  %q\nwant: %q\ngot:  %q", c.dsn, c.want, got)
+		}
+	}
+	// pgx consumes the closing quote and starts the next pair directly, so
+	// quoted-empty followed by more content is NOT a pass-through either.
+	glued := []struct {
+		dsn       string
+		checkHost string
+	}{
+		{"sslmode=''host=db.internal", "db.internal"},
+		{"host=''sslmode=disable", "localhost"},
+	}
+	for _, c := range glued {
+		cfg, err := pgx.ParseConfig(d.DSN(c.dsn))
+		if err != nil {
+			t.Errorf("glued quoted-empty DSN %q: parse: %v", c.dsn, err)
+			continue
+		}
+		if cfg.Host != c.checkHost {
+			t.Errorf("glued quoted-empty DSN %q: host = %q, want %q", c.dsn, cfg.Host, c.checkHost)
+		}
+	}
+}
+
+// TestPostgresDialect_DSN_DriverRegistered is the wiring smoke test: the pgx
+// stdlib driver is registered under the dialect's DriverName and accepts the
+// rewritten DSN without a server (no Ping).
+func TestPostgresDialect_DSN_DriverRegistered(t *testing.T) {
+	d := &postgresDialect{}
+	db, err := sql.Open(d.DriverName(), d.DSN("host=db.internal user=gozone dbname=gozone"))
+	if err != nil {
+		t.Fatalf("sql.Open(%q) with rewritten DSN: %v", d.DriverName(), err)
+	}
+	defer db.Close() // #nosec G104 -- no connection was ever opened
 }
 
 func TestPostgresDialect_MaxOpenConns(t *testing.T) {
@@ -110,15 +572,15 @@ func TestPostgresDialect_IsAlreadyExistsError(t *testing.T) {
 		{"42601", false}, // syntax_error
 	}
 	for _, c := range codes {
-		err := &pq.Error{Code: pqerror.Code(c.code)}
+		err := &pgconn.PgError{Code: c.code}
 		if got := d.IsAlreadyExistsError(err); got != c.want {
 			t.Errorf("IsAlreadyExistsError(SQLSTATE %q) = %v, want %v", c.code, got, c.want)
 		}
 	}
 	// Wrapped error still matched via errors.As.
-	wrapped := fmt.Errorf("apply migration: %w", &pq.Error{Code: "42701"})
+	wrapped := fmt.Errorf("apply migration: %w", &pgconn.PgError{Code: "42701"})
 	if !d.IsAlreadyExistsError(wrapped) {
-		t.Error("IsAlreadyExistsError must detect a wrapped *pq.Error")
+		t.Error("IsAlreadyExistsError must detect a wrapped *pgconn.PgError")
 	}
 	if d.IsAlreadyExistsError(nil) {
 		t.Error("IsAlreadyExistsError(nil) must be false")
@@ -146,15 +608,15 @@ func TestPostgresDialect_IsUniqueViolation(t *testing.T) {
 		{"42601", false}, // syntax_error
 	}
 	for _, c := range codes {
-		err := &pq.Error{Code: pqerror.Code(c.code)}
+		err := &pgconn.PgError{Code: c.code}
 		if got := d.IsUniqueViolation(err); got != c.want {
 			t.Errorf("IsUniqueViolation(SQLSTATE %q) = %v, want %v", c.code, got, c.want)
 		}
 	}
 	// Wrapped error still matched via errors.As.
-	wrapped := fmt.Errorf("exec: %w", &pq.Error{Code: "23505"})
+	wrapped := fmt.Errorf("exec: %w", &pgconn.PgError{Code: "23505"})
 	if !d.IsUniqueViolation(wrapped) {
-		t.Error("IsUniqueViolation must detect a wrapped *pq.Error")
+		t.Error("IsUniqueViolation must detect a wrapped *pgconn.PgError")
 	}
 	if d.IsUniqueViolation(nil) {
 		t.Error("IsUniqueViolation(nil) must be false")
@@ -305,10 +767,10 @@ func TestPostgresZoneLockKey(t *testing.T) {
 // (query_canceled — what statement_timeout surfaces as) is a retryable lock
 // wait; other driver errors and plain errors are not.
 func TestIsPgQueryCanceled(t *testing.T) {
-	if !isPgQueryCanceled(&pq.Error{Code: "57014"}) {
+	if !isPgQueryCanceled(&pgconn.PgError{Code: "57014"}) {
 		t.Error("57014 (query_canceled) must be retryable")
 	}
-	if isPgQueryCanceled(&pq.Error{Code: "57000"}) {
+	if isPgQueryCanceled(&pgconn.PgError{Code: "57000"}) {
 		t.Error("57000 must not be classified as a lock-wait timeout")
 	}
 	if isPgQueryCanceled(errors.New("plain error")) {
@@ -433,31 +895,128 @@ func TestPostgresIntegration_Migrations(t *testing.T) {
 }
 
 // TestPostgresIntegration_TimeZoneForcedUTC verifies on a live server that
-// the dialect's DSN rewrite overrides an operator-supplied TimeZone: a DSN
-// carrying TimeZone=Europe/Paris must still open a UTC session (naive
-// timestamps and every expires_at-style comparison depend on it).
+// the dialect's DSN rewrite overrides every operator-supplied timezone source:
+// a DSN carrying TimeZone=Europe/Paris (URL or keyword form) must still open
+// a UTC session, and a PGTZ environment variable must lose to the
+// DSN-injected lowercase timezone=UTC (naive timestamps and every
+// expires_at-style comparison depend on it).
 func TestPostgresIntegration_TimeZoneForcedUTC(t *testing.T) {
 	dsn := skipIfNoDSN(t, "GOZONE_TEST_POSTGRES_DSN")
-	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
-		t.Skip("test DSN is not URL-form; the keyword-form append path is covered by unit tests")
-	}
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	tzDSN := (&postgresDialect{}).DSN(dsn + sep + "TimeZone=Europe%2FParis")
+	d := &postgresDialect{}
 
-	conn, err := sql.Open("postgres", tzDSN)
+	assertUTC := func(t *testing.T, rewritten string) {
+		t.Helper()
+		conn, err := sql.Open(d.DriverName(), rewritten)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer conn.Close() // #nosec G104 -- best-effort cleanup in test
+		var tz string
+		if err := conn.QueryRow("SHOW TIME ZONE").Scan(&tz); err != nil {
+			t.Fatalf("SHOW TIME ZONE: %v", err)
+		}
+		if tz != "UTC" {
+			t.Errorf("session timezone = %q, want UTC (operator timezone must be overridden)", tz)
+		}
+	}
+
+	t.Run("url form override", func(t *testing.T) {
+		if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+			t.Skip("test DSN is not URL-form")
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		assertUTC(t, d.DSN(dsn+sep+"TimeZone=Europe%2FParis"))
+	})
+
+	t.Run("keyword form override", func(t *testing.T) {
+		assertUTC(t, d.DSN(keywordDSNWithTZ(t, dsn)))
+	})
+
+	t.Run("PGTZ env overridden", func(t *testing.T) {
+		t.Setenv("PGTZ", "Europe/Paris")
+		assertUTC(t, d.DSN(dsn))
+	})
+}
+
+// keywordDSNWithTZ renders the test DSN in keyword form carrying an operator
+// timezone the rewrite must override: an existing keyword DSN gets a
+// mixed-case, space-padded TimeZone pair appended; a URL DSN is decomposed
+// into keyword pairs (values single-quoted so arbitrary passwords survive,
+// query parameters carried over so e.g. sslmode=disable keeps working).
+func keywordDSNWithTZ(t *testing.T, dsn string) string {
+	t.Helper()
+	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+		return dsn + " TimeZone = 'Europe/Paris'"
+	}
+	u, err := url.Parse(dsn)
 	if err != nil {
-		t.Fatalf("open: %v", err)
+		t.Fatalf("parse test DSN: %v", err)
 	}
-	defer conn.Close()
-	var tz string
-	if err := conn.QueryRow("SHOW TIME ZONE").Scan(&tz); err != nil {
-		t.Fatalf("SHOW TIME ZONE: %v", err)
+	quote := func(v string) string {
+		v = strings.ReplaceAll(v, `\`, `\\`)
+		v = strings.ReplaceAll(v, `'`, `\'`)
+		return "'" + v + "'"
 	}
-	if tz != "UTC" {
-		t.Errorf("session timezone = %q, want UTC (operator TimeZone must be overridden)", tz)
+	var pairs []string
+	if h := u.Hostname(); h != "" {
+		pairs = append(pairs, "host="+quote(h))
+	}
+	if p := u.Port(); p != "" {
+		pairs = append(pairs, "port="+quote(p))
+	}
+	if u.User != nil {
+		if name := u.User.Username(); name != "" {
+			pairs = append(pairs, "user="+quote(name))
+		}
+		if pw, ok := u.User.Password(); ok {
+			pairs = append(pairs, "password="+quote(pw))
+		}
+	}
+	if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+		pairs = append(pairs, "dbname="+quote(db))
+	}
+	for key, vals := range u.Query() {
+		if strings.EqualFold(key, "timezone") {
+			continue // the appended TimeZone pair covers the override
+		}
+		for _, v := range vals {
+			pairs = append(pairs, key+"="+quote(v))
+		}
+	}
+	pairs = append(pairs, "TimeZone = 'Europe/Paris'")
+	return strings.Join(pairs, " ")
+}
+
+// TestPostgresIntegration_QueryCanceledClassification proves on a live server
+// that a statement_timeout kill (SQLSTATE 57014) propagates through the pgx
+// stdlib driver and database/sql in a shape isPgQueryCanceled recognizes —
+// the classification the bounded advisory-lock waits rely on to retry a lock
+// wait instead of failing.
+func TestPostgresIntegration_QueryCanceledClassification(t *testing.T) {
+	dsn := skipIfNoDSN(t, "GOZONE_TEST_POSTGRES_DSN")
+	db := newIntegrationDB(t, "postgres", dsn)
+	ctx := context.Background()
+
+	// Pin one session: SET is session-scoped, and a pooled *sql.DB could run
+	// the two statements on different connections.
+	conn, err := db.Conn.Conn(ctx)
+	if err != nil {
+		t.Fatalf("pin connection: %v", err)
+	}
+	defer conn.Close() // #nosec G104 -- best-effort cleanup in test
+
+	if _, err := conn.ExecContext(ctx, "SET statement_timeout = 200"); err != nil {
+		t.Fatalf("set statement_timeout: %v", err)
+	}
+	_, err = conn.ExecContext(ctx, "SELECT pg_sleep(5)")
+	if err == nil {
+		t.Fatal("pg_sleep(5) under a 200ms statement_timeout must fail")
+	}
+	if !isPgQueryCanceled(err) {
+		t.Errorf("statement_timeout kill must classify as query_canceled (57014), got: %v", err)
 	}
 }
 
@@ -646,7 +1205,7 @@ func TestPostgresIntegration_AlreadyExistsToleratedPerStatement(t *testing.T) {
 	// setup — raw connection, hand-built tracking table, &DB with the
 	// postgresDialect.
 	dialect := &postgresDialect{}
-	conn, err := sql.Open("postgres", dialect.DSN(dsn))
+	conn, err := sql.Open(dialect.DriverName(), dialect.DSN(dsn))
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -751,13 +1310,14 @@ func TestPostgresIntegration_LockZoneSurvivesIdleTxTimeout(t *testing.T) {
 	db := newIntegrationDB(t, "postgres", dsn)
 
 	// Reopen a disposable pool whose sessions carry a 200ms
-	// idle_in_transaction_session_timeout. lib/pq forwards unrecognized URL
+	// idle_in_transaction_session_timeout. pgx forwards unrecognized URL
 	// query params to the server as startup runtime parameters
-	// (convertURL → Config.Runtime → startup packet), so a URL-form DSN can
-	// set the session GUC without touching the server configuration. The
-	// dialect DSN rewrite keeps unknown params (it only pins TimeZone=UTC).
-	// Only the lock phase runs on this pool, so the aggressive timeout never
-	// leaks into other tests.
+	// (Config.RuntimeParams → startup packet), so a URL-form DSN can set the
+	// session GUC without touching the server configuration. The dialect DSN
+	// rewrite keeps unknown params (it only pins timezone=UTC and injects
+	// the sslmode/exec-mode/host defaults when absent). Only the lock phase
+	// runs on this pool, so the aggressive timeout never leaks into other
+	// tests.
 	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
 		t.Skip("test DSN is not URL-form; the idle-timeout GUC cannot be set per-session")
 	}
@@ -766,7 +1326,7 @@ func TestPostgresIntegration_LockZoneSurvivesIdleTxTimeout(t *testing.T) {
 		sep = "&"
 	}
 	dialect := &postgresDialect{}
-	testPool, err := sql.Open("postgres", dialect.DSN(dsn+sep+"idle_in_transaction_session_timeout=200"))
+	testPool, err := sql.Open(dialect.DriverName(), dialect.DSN(dsn+sep+"idle_in_transaction_session_timeout=200"))
 	if err != nil {
 		t.Fatalf("open disposable pool: %v", err)
 	}

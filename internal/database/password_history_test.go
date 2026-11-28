@@ -14,9 +14,9 @@ import (
 func newHistoryTestDB(t *testing.T) (*DB, int64) {
 	t.Helper()
 	db := newTestDB(t)
-	// ExecReturnID, never a raw LastInsertId: lib/pq does not implement it
-	// (the portability convention), and this suite runs on the dialect
-	// matrix.
+	// ExecReturnID, never a raw LastInsertId: the pgx stdlib driver does not
+	// implement it (the portability convention), and this suite runs on the
+	// dialect matrix.
 	uid, err := db.ExecReturnID(context.Background(),
 		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, 'x', 'user', 1)`,
 		"histuser", "hist@test.local",

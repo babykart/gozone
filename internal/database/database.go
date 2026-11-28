@@ -23,7 +23,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // DB wraps the sql.DB connection pool with dialect-aware query rebinding.
@@ -47,8 +47,8 @@ type DB struct {
 //
 // The wrapping uses fmt.Errorf("%w: %w", ErrUniqueViolation, err) so that
 // errors.As against the underlying typed driver error (e.g. *mysql.MySQLError,
-// *pq.Error) still traverses the chain, preserving existing call sites that
-// surface the driver error to logs or typed branches.
+// *pgconn.PgError) still traverses the chain, preserving existing call sites
+// that surface the driver error to logs or typed branches.
 var ErrUniqueViolation = errors.New("unique constraint violation")
 
 // pingTimeout bounds the startup connectivity check: an unreachable database
@@ -230,7 +230,7 @@ func newWithOpener(cfg *config.DatabaseConfig, open openFunc, runMigrations bool
 
 	// The DSN is deliberately not logged: connection strings carry
 	// credentials (userinfo passwords, postgres password= values), and no
-	// redaction heuristic covers every form every driver accepts (lib/pq
+	// redaction heuristic covers every form every driver accepts (pgx
 	// allows whitespace around '=', quoted values, …). Driver name suffices.
 	logger.Info("connected to database", "driver", cfg.Driver)
 	return db, nil
@@ -308,7 +308,7 @@ func (db *DB) InsertSkipDuplicate(ctx context.Context, table string, columns, co
 //
 //   - On dialects supporting INSERT ... RETURNING (PostgreSQL, SQLite) the
 //     clause " RETURNING id" is appended and the id is read back via
-//     QueryRowContext. PostgreSQL's lib/pq does not implement
+//     QueryRowContext. PostgreSQL's pgx stdlib driver does not implement
 //     sql.Result.LastInsertId at all, so RETURNING is the only option there;
 //     routing SQLite through the same path also exercises it under the
 //     in-memory test suite.
@@ -895,7 +895,7 @@ func (tx *Tx) InsertSkipDuplicate(ctx context.Context, table string, columns, co
 
 // ExecReturnID runs an INSERT inside the transaction and returns the new row's
 // auto-generated "id" primary key. It is the transaction-scoped counterpart of
-// DB.ExecReturnID and abstracts the same lib/pq vs. LastInsertId portability
+// DB.ExecReturnID and abstracts the same pgx vs. LastInsertId portability
 // issue. See DB.ExecReturnID for the dialect strategy and the
 // query contract (INSERT without RETURNING; integer PK named "id").
 func (tx *Tx) ExecReturnID(ctx context.Context, query string, args ...any) (int64, error) {

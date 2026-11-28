@@ -18,7 +18,8 @@ import (
 
 // seedGroupGrant inserts a zone_group grant row so the seeded user holds
 // access to zoneID. IDs are retrieved portably (ExecReturnID) so the helper
-// works across the dbmatrix dialects (lib/pq has no LastInsertId).
+// works across the dbmatrix dialects (the pgx stdlib driver has no
+// LastInsertId).
 func seedGroupGrant(t *testing.T, db *database.DB, userID int64, zoneID string) {
 	t.Helper()
 	ctx := context.Background()

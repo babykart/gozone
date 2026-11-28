@@ -16,8 +16,8 @@ import (
 // to construct the membership row the middleware probes.
 func seedZoneAccess(t *testing.T, db *database.DB, userID int64, zoneID string) {
 	t.Helper()
-	// ExecReturnID, never a raw LastInsertId: lib/pq does not implement it,
-	// and these seeds must run on the PostgreSQL dialect matrix.
+	// ExecReturnID, never a raw LastInsertId: the pgx stdlib driver does not
+	// implement it, and these seeds must run on the PostgreSQL dialect matrix.
 	groupID, err := db.ExecReturnID(context.Background(), `INSERT INTO zone_groups (name, description) VALUES (?, '')`, "g-"+zoneID)
 	if err != nil {
 		t.Fatalf("seed zone_group: %v", err)

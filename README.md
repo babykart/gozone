@@ -90,6 +90,13 @@ An explicitly passed `--config` path must exist: a typo fails startup with an ac
 
 Supported drivers: `sqlite3`, `mysql`, `postgres`. Database passwords in DSNs are automatically redacted in logs.
 
+The PostgreSQL driver is `pgx` (jackc/pgx/v5 via its `database/sql` stdlib). Both keyword (`host=… port=… dbname=…`) and URL (`postgres://…`) DSNs are accepted; GoZone normalizes every DSN so the following resolved defaults apply **only when the parameter is absent** — an explicit value in the DSN always wins, with one exception: `timezone=UTC` is **always forced**, any explicit timezone spelling is overridden (naive timestamp columns require a UTC session; see the timezone bullet):
+
+- `sslmode=require` — encrypt without CA verification, matching the historical `lib/pq` default (pgx's own default, `prefer`, would silently fall back to plaintext). Set `sslmode=disable` explicitly for a plaintext connection, e.g. a local container.
+- `host=localhost` — an omitted host connects over TCP to localhost, as `lib/pq` did (pgx would otherwise probe unix-socket directories). **Caveat:** if you relied on the `PGHOST` environment variable with a hostless DSN, put the host in the DSN instead — connection-string settings take precedence over the environment.
+- `timezone=UTC` — the session always runs on UTC (naive `timestamp` columns are compared against UTC instants); this one is forced, overriding any `TimeZone`/`timezone`/`PGTZ` spelling you set.
+- `default_query_exec_mode=exec` — no named server-side prepared statements, keeping GoZone compatible with PgBouncer in transaction pooling mode (pgx's own default, `cache_statement`, is not). Set it explicitly to opt into statement caching.
+
 ### PowerDNS
 
 | YAML Path | Environment Variable | Default |

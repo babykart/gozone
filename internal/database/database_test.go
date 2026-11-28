@@ -733,7 +733,7 @@ func (cc *countingConn) Ping(context.Context) error {
 // TestNew_DoesNotLogDSN vérifie que la chaîne de connexion n'atteint jamais
 // le log de démarrage: les DSN portent des credentials (mot de passe
 // userinfo MySQL, password= PostgreSQL, y compris les formes à espaces ou
-// valeurs quotées acceptées par lib/pq) et aucune heuristique de masquage ne
+// valeurs quotées acceptées par pgx) et aucune heuristique de masquage ne
 // couvre toutes les syntaxes que les pilotes acceptent — le DSN n'est donc
 // pas journalisé du tout, seul le nom du pilote l'est.
 func TestNew_DoesNotLogDSN(t *testing.T) {
@@ -1206,7 +1206,8 @@ func assertZoneLockExcludesSecondDB(t *testing.T, driverName, dsn string) {
 // seedIntegrationUser inserts a user (the FK target for revoked_tokens.user_id)
 // on a MySQL/PostgreSQL integration DB and returns its id. The
 // "?" placeholders are rebound by ExecReturnID for the dialect, which also
-// abstracts id retrieval (lib/pq does not implement LastInsertId).
+// abstracts id retrieval (the pgx stdlib driver does not implement
+// LastInsertId).
 func seedIntegrationUser(t *testing.T, db *DB, username string) int64 {
 	t.Helper()
 	id, err := db.ExecReturnID(context.Background(),

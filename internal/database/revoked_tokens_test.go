@@ -16,8 +16,8 @@ func newRevokedTokensTestDB(t *testing.T) *DB {
 // CASCADE, so a valid user must exist before a token can be revoked for them.
 func seedUser(t *testing.T, db *DB, username string) int64 {
 	t.Helper()
-	// ExecReturnID, never a raw LastInsertId: lib/pq does not implement it,
-	// and these seeds must run on the PostgreSQL dialect matrix.
+	// ExecReturnID, never a raw LastInsertId: the pgx stdlib driver does not
+	// implement it, and these seeds must run on the PostgreSQL dialect matrix.
 	id, err := db.ExecReturnID(context.Background(),
 		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, 'x', 'user', 1)`,
 		username, username+"@test.local",
@@ -104,7 +104,7 @@ func TestRevokedTokens_CascadeOnUserDelete(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed a user (FK target) and revoke a token for them. ExecReturnID,
-	// never a raw LastInsertId: lib/pq does not implement it.
+	// never a raw LastInsertId: the pgx stdlib driver does not implement it.
 	uid, err := db.ExecReturnID(ctx,
 		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, 'x', 'user', 1)`,
 		"tokuser", "tok@test.local",

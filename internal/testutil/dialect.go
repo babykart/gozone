@@ -33,7 +33,7 @@ func mysqlDSNWithDB(dsn, db string) (string, error) {
 
 // postgresDSNWithDB returns the given PostgreSQL DSN with its database name
 // replaced by db. URL-style DSNs (postgres://…) are rewritten via net/url;
-// lib/pq also accepts key=value strings, but rewriting those reliably (the
+// pgx also accepts key=value strings, but rewriting those reliably (the
 // dbname key may be absent, present, or quoted) is not worth the complexity —
 // pass a URL-form DSN instead.
 func postgresDSNWithDB(dsn, db string) (string, error) {
@@ -82,7 +82,7 @@ func NewTestDBDialect(t *testing.T, driver, dsn string) *database.DB {
 		adminDriver = "mysql"
 		withDB = mysqlDSNWithDB
 	case "postgres", "postgresql":
-		adminDriver = "postgres"
+		adminDriver = "pgx"
 		withDB = postgresDSNWithDB
 	default:
 		t.Fatalf("unsupported dialect test driver %q (use mysql or postgres)", driver)

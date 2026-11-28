@@ -185,7 +185,7 @@ Use Go 1.22+ `r.PathValue("name")` to extract URL path parameters — **not** `c
 
 ### Database
 
-- **Three supported databases**: SQLite (`mattn/go-sqlite3`, requires CGO), MySQL/MariaDB (`go-sql-driver/mysql`) and PostgreSQL (`lib/pq`) — the `Dialect` interface (`internal/database/dialect.go`) abstracts the SQL differences (placeholder rebinding, upserts, migration locking)
+- **Three supported databases**: SQLite (`mattn/go-sqlite3`, requires CGO), MySQL/MariaDB (`go-sql-driver/mysql`) and PostgreSQL (`jackc/pgx/v5`, stdlib database/sql driver) — the `Dialect` interface (`internal/database/dialect.go`) abstracts the SQL differences (placeholder rebinding, upserts, migration locking)
 - No ORM — all queries are raw SQL, routed through the `*database.DB` context-aware helpers (`ExecContext`, `QueryContext`, `QueryRowContext`, `BeginTx`)
 - SQLite connections use `SetMaxOpenConns(1)` (serialized writes); MySQL/PostgreSQL do not
 - Migrations are content-hash versioned with per-dialect advisory locking; the statements live in `internal/database/{sqlite,mysql,postgres}_dialect.go`
@@ -220,7 +220,7 @@ The project currently uses:
 - **`node --test web/jstest/`** for the frontend logic in `app.js` (pure Node, no npm dependencies)
 - Standard Go `testing` package — no external test framework
 
-When seeding test rows, retrieve ids with `DB.ExecReturnID` (or the `insertReturnID` helper in `internal/handlers/handler_test.go`), never raw `Exec` + `result.LastInsertId()` — lib/pq does not implement `LastInsertId` and those seeds would break the dialect matrix.
+When seeding test rows, retrieve ids with `DB.ExecReturnID` (or the `insertReturnID` helper in `internal/handlers/handler_test.go`), never raw `Exec` + `result.LastInsertId()` — the pgx stdlib driver does not implement `LastInsertId` and those seeds would break the dialect matrix.
 
 ### Writing a New Test
 

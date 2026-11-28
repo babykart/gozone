@@ -53,7 +53,7 @@ func newLiveTestDB(t *testing.T, driver, dsn string) *DB {
 		adminDriver = "mysql"
 		withDB = mysqlTestDSNWithDB
 	case "postgres", "postgresql":
-		adminDriver = "postgres"
+		adminDriver = "pgx"
 		withDB = postgresTestDSNWithDB
 	default:
 		t.Fatalf("unsupported dialect test driver %q (use mysql or postgres)", driver)
@@ -112,8 +112,11 @@ func mysqlTestDSNWithDB(dsn, db string) (string, error) {
 }
 
 // postgresTestDSNWithDB replaces the database name of a URL-style
-// PostgreSQL DSN (lib/pq also accepts key=value strings, but rewriting
+// PostgreSQL DSN (pgx also accepts key=value strings, but rewriting
 // those reliably is not worth the complexity — pass a URL-form DSN).
+// The test connection itself goes through database.New, whose dialect
+// DSN rewrite additionally guarantees the resolved sslmode, query-exec
+// mode, timezone and host defaults on every connection.
 func postgresTestDSNWithDB(dsn, db string) (string, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
