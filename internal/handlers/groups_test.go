@@ -1809,8 +1809,8 @@ func attachGroupMember(t *testing.T, h *Handler, groupID, userID int64) {
 
 // seedPaginatedGroupFixture creates a group with n members (named
 // prefix-000..) and n zone grants (prefix-00.example...), returning the
-// group id. PDNS serves nothing: the empty zone list trips the
-// reconciliation circuit breaker, which keeps the grants.
+// group id. PDNS serves nothing: the edit page is read-only, so the
+// grants render as stored.
 func seedPaginatedGroupFixture(t *testing.T, h *Handler, prefix string, n int) int64 {
 	t.Helper()
 	groupID := seedGroup(t, h, prefix+"-group", "")
@@ -2119,11 +2119,11 @@ func TestEditGroupPage_RemoveLastItemOnPageClamps(t *testing.T) {
 	}
 }
 
-// TestEditGroupPage_ZoneTotalAfterReconciliation pins the ordering guarantee
-// of the zone table: it is fetched AFTER the PowerDNS reconciliation, so the
-// total and the page contents reflect the grants actually kept — an orphaned
-// grant (zone absent from PowerDNS) must be gone from both.
-func TestEditGroupPage_ZoneTotalAfterReconciliation(t *testing.T) {
+// TestEditGroupPage_ZoneTotalReflectsStoredGrants pins the read-only
+// contract of the zone table: it reflects the stored grants as-is, so the
+// total and the page contents include orphaned grants (zones absent from
+// PowerDNS) until the hourly background reconciliation job removes them.
+func TestEditGroupPage_ZoneTotalReflectsStoredGrants(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("kept.example."))
 	defer srv.Close()
@@ -2137,13 +2137,13 @@ func TestEditGroupPage_ZoneTotalAfterReconciliation(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, body)
 	}
-	if !strings.Contains(body, "ZonePage=1/1/1/10") {
-		t.Errorf("the zone total must reflect the reconciled grants (1, not 2), got: %s", body)
+	if !strings.Contains(body, "ZonePage=1/1/2/10") {
+		t.Errorf("the zone total must reflect the stored grants (2, orphaned included), got: %s", body)
 	}
 	if !strings.Contains(body, "kept.example.") {
-		t.Errorf("the surviving grant must render, got: %s", body)
+		t.Errorf("the live grant must render, got: %s", body)
 	}
-	if strings.Contains(body, "gone.example.") {
-		t.Errorf("the orphaned grant must not render after reconciliation, got: %s", body)
+	if !strings.Contains(body, "gone.example.") {
+		t.Errorf("the page is read-only: the orphaned grant must still render, got: %s", body)
 	}
 }

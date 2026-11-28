@@ -383,26 +383,15 @@ func (h *Handler) EditGroupPage(w http.ResponseWriter, r *http.Request) {
 	zonesAll, zonesErr := h.PDNS.ListZonesWithInfo(r.Context())
 	allZones, zonesTruncated := filterZonesWithInfoForSearch(zonesAll, zoneSearch)
 
-	// The assigned-zones table is fetched AFTER the reconciliation attempt
-	// below: the page bounds and the total must both reflect the grants
-	// actually kept, not rows the reconciliation is about to delete.
+	// The page is read-only: the assigned-zones table below reflects the
+	// stored grants as-is. Reconciliation of orphaned grants (zones deleted
+	// or renamed directly in PowerDNS) is owned by the hourly background job
+	// registered in cmd/server.go — a page view must never mutate grants.
 	if zonesErr != nil {
 		// PowerDNS is unreachable: the dropdown renders empty (previous
-		// behaviour) and the grant reconciliation is skipped — a failed zone
-		// list must never look like "all zones gone". The existing
-		// associations still render below, paginated as usual.
+		// behaviour). The existing associations still render below,
+		// paginated as usual.
 		logger.Error("failed to list zones for group edit", "group_id", groupID, "error", zonesErr)
-	} else {
-		// Opportunistic garbage collection: an admin opening the group page
-		// is the natural moment to drop grants for zones that vanished from
-		// PowerDNS (the hourly background job covers deployments where nobody
-		// visits). The reconciliation reads the zone list cache-bypassed (see
-		// ReconcileGroupZones), so it does not reuse the cached zonesAll
-		// fetched for the dropdown. Best-effort — a failure here must not
-		// block the page.
-		if _, err := h.ReconcileGroupZones(r.Context()); err != nil {
-			logger.Error("group zone grant reconciliation failed", "group_id", groupID, "error", err)
-		}
 	}
 	zones, zonePageInfo, err := h.getGroupZones(r.Context(), groupID, zonePage, zonePerPage)
 	if err != nil {

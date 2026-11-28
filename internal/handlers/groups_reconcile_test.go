@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/babykart/gozone/internal/models"
+	"github.com/babykart/gozone/internal/pdns"
 	"github.com/babykart/gozone/internal/testutil"
 )
 
@@ -326,14 +327,26 @@ func TestReconcileGroupZones_NoGrantsIsNoop(t *testing.T) {
 	}
 }
 
-func TestEditGroupPage_ReconcilesOnView(t *testing.T) {
+// TestEditGroupPage_NoSideEffects pins the read-only contract of the group
+// edit page: rendering it must not mutate the grant table — orphaned grants
+// are reconciled exclusively by the hourly background job (see the
+// startPeriodicJob registration in cmd/server.go), never by a page view. It
+// also pins that the page never performs the cache-bypassed zone-list fetch
+// the reconciliation needs: that round-trip belongs to the job too.
+func TestEditGroupPage_NoSideEffects(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("example.com."))
 	defer srv.Close()
 
+	// Count the authoritative (cache-bypassed) zone-list fetches the page
+	// triggers: a read-only page view must make none — that fetch is the
+	// reconciliation's cost, and it belongs to the hourly job only.
+	fresh := &freshListCounter{ZoneService: h.PDNS}
+	h.PDNS = fresh
+
 	gid := seedGroup(t, h, "ops", "")
 	seedGroupZoneGrant(t, h, gid, "example.com.")
-	seedGroupZoneGrant(t, h, gid, "stale.example.")
+	seedGroupZoneGrant(t, h, gid, "stale.example.") // orphaned: gone from PowerDNS
 
 	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
 	w := httptest.NewRecorder()
@@ -345,11 +358,61 @@ func TestEditGroupPage_ReconcilesOnView(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
-	if n := groupZoneGrantCount(t, h, "stale.example."); n != 0 {
-		t.Errorf("viewing the group edit page must drop orphaned grants, got %d rows", n)
+	if n := fresh.calls.Load(); n != 0 {
+		t.Errorf("a page view must not trigger the cache-bypassed zone-list fetch (hourly-job cost), got %d calls", n)
+	}
+	if n := groupZoneGrantCount(t, h, "stale.example."); n != 1 {
+		t.Errorf("the edit page is read-only: the orphaned grant must survive untouched, got %d rows", n)
 	}
 	if n := groupZoneGrantCount(t, h, "example.com."); n != 1 {
 		t.Errorf("grant for an existing zone must survive, got %d rows", n)
+	}
+	if n := len(grantRevocationAudits(t, h)); n != 0 {
+		t.Errorf("a page view must not journal any revocation, got %d audit rows", n)
+	}
+}
+
+// freshListCounter wraps the PDNS zone service to count authoritative
+// (cache-bypassed) zone-list fetches, so tests can assert that no HTTP
+// request path pays the reconciliation's round-trip cost.
+type freshListCounter struct {
+	pdns.ZoneService
+	calls atomic.Int32
+}
+
+func (c *freshListCounter) ListZonesWithInfoFresh(ctx context.Context) ([]models.ZoneWithInfo, error) {
+	c.calls.Add(1)
+	return c.ZoneService.ListZonesWithInfoFresh(ctx)
+}
+
+// TestEditGroupPage_RendersStoredGrants pins that the assigned-zones table
+// reflects the stored grants as-is: an orphaned grant (its zone is gone from
+// PowerDNS) still renders on the page. The page is read-only — the staleness
+// is corrected only by the hourly background reconciliation job, never by
+// viewing the page.
+func TestEditGroupPage_RendersStoredGrants(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("example.com."))
+	defer srv.Close()
+
+	gid := seedGroup(t, h, "ops", "")
+	seedGroupZoneGrant(t, h, gid, "example.com.")
+	seedGroupZoneGrant(t, h, gid, "stale.example.") // orphaned: gone from PowerDNS
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/groups/"+strconv.FormatInt(gid, 10)+"/edit", nil)
+	r.SetPathValue("group_id", strconv.FormatInt(gid, 10))
+	r = withUserContext(r, user)
+	h.EditGroupPage(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+	// The stub group_edit.html renders "Zones: {{range .GroupZones}}{{.}} {{end}}",
+	// so the stale stored grant must appear verbatim in the body.
+	if body := w.Body.String(); !strings.Contains(body, "stale.example.") {
+		t.Errorf("assigned-zones table must render the stored (stale) grant as-is, got: %s", body)
 	}
 }
 
@@ -368,8 +431,21 @@ func TestEditGroupPage_PDNSUnreachableKeepsGrants(t *testing.T) {
 	r = withUserContext(r, user)
 	h.EditGroupPage(w, r)
 
+	// The page must still render (200): an unreachable PowerDNS empties the
+	// zone dropdown but never blanks the page.
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with a degraded (empty) dropdown, got %d", w.Code)
+	}
 	if n := groupZoneGrantCount(t, h, "example.com."); n != 1 {
 		t.Errorf("grants must be untouched when PowerDNS is unreachable, got %d rows", n)
+	}
+	// Stored grants still render from the database while PowerDNS is down.
+	if !strings.Contains(w.Body.String(), "Zones: example.com.") {
+		t.Errorf("the stored grant must still render while PowerDNS is down, got: %s", w.Body.String())
+	}
+	// The dropdown source is unreachable, so the zone picker is empty.
+	if strings.Contains(w.Body.String(), "AllZones: example.com.") {
+		t.Errorf("the zone dropdown must be empty while PowerDNS is down, got: %s", w.Body.String())
 	}
 }
 
@@ -497,7 +573,8 @@ func TestReconcileGroupZones_OverlappingPassesNoDoubleAudit(t *testing.T) {
 		<-release
 
 		// Pass B shares pass A's database and PDNS mock — exactly what two
-		// overlapping reconciliations (hourly + admin page view) look like.
+		// overlapping hourly-job passes on instances sharing one database
+		// look like.
 		passB := &Handler{DB: h.DB, PDNS: h.PDNS}
 		n, err := passB.ReconcileGroupZones(ctx)
 		if err != nil {

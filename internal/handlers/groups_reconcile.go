@@ -28,9 +28,9 @@ var reconcileAfterEnumerationHook atomic.Pointer[func(ctx context.Context, zoneI
 // foreign-key relationship with it: a zone deleted or renamed directly in
 // PowerDNS leaves its grant rows behind forever — they clutter the group edit
 // page and inflate getUserAllowedZoneIDs. This reconciliation is the garbage
-// collection for those rows. It runs hourly from the server bootstrap and
-// opportunistically when an admin opens a group's edit page (which already
-// holds a fresh zone list).
+// collection for those rows. It runs only from the hourly background job
+// registered at server bootstrap (see the startPeriodicJob call in
+// cmd/server.go); the group edit page is read-only and never triggers it.
 //
 // Fail-safe by construction: when the zone list cannot be fetched the
 // reconciliation is skipped entirely — an unreachable PowerDNS must never be
@@ -152,11 +152,11 @@ func (h *Handler) reconcileGroupZones(ctx context.Context, zones []models.ZoneWi
 			}
 			zoneDeleted = true
 			// One audit row per revoked grant. The reconciliation has no
-			// authenticated user (hourly from the server bootstrap, or
-			// opportunistically from an admin page view), so the actor is
-			// the system: UserID 0 is written as NULL, matching the CLI's
-			// operator entries. Audit failures stay best-effort like the
-			// delete itself — they must never abort the pass.
+			// authenticated user (it runs from the hourly background job
+			// registered in cmd/server.go), so the actor is the system:
+			// UserID 0 is written as NULL, matching the CLI's operator
+			// entries. Audit failures stay best-effort like the delete
+			// itself — they must never abort the pass.
 			if err := logActivity(ctx, h.DB, activityEntry{
 				ZoneID:  zoneID,
 				Action:  "revoke_group_zone_grant",
