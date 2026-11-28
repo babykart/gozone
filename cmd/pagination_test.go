@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"html"
 	"net/url"
 	"strings"
 	"testing"
@@ -11,9 +12,10 @@ import (
 // TestPaginationPartial exercises the real pagination.html partial (the handler
 // tests use stub templates), checking that prev/next links carry the other
 // section's pagination state so record and activity-log pagination stay
-// independent, that the single-section case (zone list) carries nothing, and
-// that extra filter pairs (activity log: action/from/to) survive as separate,
-// readable query parameters.
+// independent, that the single-section case (zone list) carries nothing, that
+// extra filter pairs (activity log: action/from/to) survive as separate,
+// readable query parameters, and that filter values with special characters
+// are percent-encoded so they survive navigation byte-exact.
 func TestPaginationPartial(t *testing.T) {
 	tmpl, err := parseTemplates()
 	if err != nil {
@@ -106,6 +108,56 @@ func TestPaginationPartial(t *testing.T) {
 	}
 	if strings.Contains(out, "%3d") || strings.Contains(out, "%26") {
 		t.Errorf("dropdown searches must not be escaped into one opaque query value:\n%s", out)
+	}
+
+	// Special-character case (group edit dropdown search): a filter value
+	// containing "&", "+" and a space must reach the server byte-exact after
+	// a pagination click. The partial encodes values with urlquery — the same
+	// encoding the search parameter already uses — so the href carries the
+	// canonical percent-encoded form.
+	buf.Reset()
+	specialData := map[string]interface{}{
+		"PageInfo": handlers.PageInfo{Current: 2, PerPage: 10, TotalPages: 3, Total: 25},
+		"Label":    "members",
+		"Prefix":   "member",
+		"Extra":    url.Values{"uq": []string{"ali & co+b"}},
+	}
+	if err := tmpl.ExecuteTemplate(&buf, "pagination.html", specialData); err != nil {
+		t.Fatalf("execute special-char pagination: %v", err)
+	}
+	out = buf.String()
+	// urlquery("ali & co+b") = "ali+%26+co%2Bb" (space→+, &→%26, +→%2B).
+	// The attribute escaper renders "+" as "&#43;", so compare against the
+	// HTML-unescaped markup — exactly what the browser resolves the href to
+	// when the link is followed.
+	unescaped := html.UnescapeString(out)
+	if !strings.Contains(unescaped, "uq=ali+%26+co%2Bb") {
+		t.Errorf("special-char pagination must percent-encode the filter value:\n%s", out)
+	}
+	if strings.Contains(out, "uq=ali &") {
+		t.Errorf("special-char pagination must not render the raw unencoded value:\n%s", out)
+	}
+
+	// Round-trip: following the rendered Next link must hand the exact typed
+	// value back to the server. Unescape the HTML attribute, parse the URL,
+	// and read the uq query parameter.
+	next := controlElement(t, out, "Next →")
+	hrefStart := strings.Index(next, `href="`)
+	if hrefStart < 0 {
+		t.Fatalf("Next link has no href:\n%s", next)
+	}
+	hrefRest := next[hrefStart+len(`href="`):]
+	hrefEnd := strings.Index(hrefRest, `"`)
+	if hrefEnd < 0 {
+		t.Fatalf("Next link href has no closing quote:\n%s", next)
+	}
+	href := html.UnescapeString(hrefRest[:hrefEnd])
+	u, err := url.Parse(href)
+	if err != nil {
+		t.Fatalf("parse Next link href %q: %v", href, err)
+	}
+	if got := u.Query().Get("uq"); got != "ali & co+b" {
+		t.Errorf("round-trip uq = %q, want %q (href %q)", got, "ali & co+b", href)
 	}
 }
 
