@@ -166,7 +166,8 @@ func (t *SessionTracker) releaseGate(sessionID string, g *sessionGate) {
 }
 
 // evictIdleGates collects gates with no holders/waiters (refs==0) whose cache
-// entry is gone. Called from the cleanup pass under mu; a live gate (refs>0)
+// entry is gone. Takes mu itself: the caller must NOT hold mu when calling it
+// (sync.Mutex is non-reentrant). A live gate (refs>0)
 // always survives, and a collected gate is only recreated on demand.
 func (t *SessionTracker) evictIdleGates() {
 	t.mu.Lock()
@@ -411,30 +412,41 @@ func (t *SessionTracker) cleanup() {
 	for {
 		select {
 		case <-ticker.C:
-			// UTC: cache lastSeen values originate from UTC writes (Touch),
-			// and the purge below is DB-bound.
-			cutoff := time.Now().UTC().Add(-ttl)
-			t.mu.Lock()
-			for sid, e := range t.cache {
-				if e.lastSeen.Before(cutoff) {
-					delete(t.cache, sid)
-				}
-			}
-			t.evictIdleGates()
-			t.mu.Unlock()
-			// UTC cutoff feeds DELETE ... WHERE expires_at <= ?, matching how
-			// expires_at is written by SessionTouch/SessionInsert. The
-			// maintenance context is cancelled by Close, so a purge aborted
-			// mid-flight surfaces as an error instead of blocking the drain;
-			// the ticker path just logs and retries next tick.
-			if n, err := t.store.SessionPurgeExpired(t.ctx, time.Now().UTC()); err != nil {
-				logger.Error("session tracker: purge expired failed", "error", err)
-			} else if n > 0 {
-				logger.Info("session tracker: purged expired sessions", "deleted", n)
-			}
+			t.runMaintenance(ttl)
 		case <-t.stopCh:
 			return
 		}
+	}
+}
+
+// runMaintenance is one cleanup pass: evict stale cache entries and idle gates,
+// then purge expired session rows. It must NEVER be called while holding t.mu:
+// evictIdleGates locks the mutex itself and sync.Mutex is non-reentrant — the
+// v1.3.0 regression took mu and re-locked it here, deadlocking the tick
+// goroutine while holding mu, which hung every authenticated request in
+// gateFor and made Close() wait forever.
+func (t *SessionTracker) runMaintenance(ttl time.Duration) {
+	// UTC: cache lastSeen values originate from UTC writes (Touch),
+	// and the purge below is DB-bound.
+	cutoff := time.Now().UTC().Add(-ttl)
+	t.mu.Lock()
+	for sid, e := range t.cache {
+		if e.lastSeen.Before(cutoff) {
+			delete(t.cache, sid)
+		}
+	}
+	t.mu.Unlock()
+	// evictIdleGates takes mu itself; call it only after the unlock above.
+	t.evictIdleGates()
+	// UTC cutoff feeds DELETE ... WHERE expires_at <= ?, matching how
+	// expires_at is written by SessionTouch/SessionInsert. The
+	// maintenance context is cancelled by Close, so a purge aborted
+	// mid-flight surfaces as an error instead of blocking the drain;
+	// the ticker path just logs and retries next tick.
+	if n, err := t.store.SessionPurgeExpired(t.ctx, time.Now().UTC()); err != nil {
+		logger.Error("session tracker: purge expired failed", "error", err)
+	} else if n > 0 {
+		logger.Info("session tracker: purged expired sessions", "deleted", n)
 	}
 }
 

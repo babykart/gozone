@@ -1160,3 +1160,49 @@ func TestSessionTracker_ConcurrentTouchesRaceFree(t *testing.T) {
 		t.Error(e)
 	}
 }
+
+// TestSessionTracker_MaintenanceTickDoesNotDeadlock guards the v1.3.0
+// regression: the cleanup pass once took t.mu and then called evictIdleGates,
+// which locks the same non-reentrant mutex — the tick goroutine stayed blocked
+// holding mu, every subsequent Touch/FirstSeen/remember blocked in gateFor,
+// and Close() waited on t.done forever. The pass must run to completion while
+// mu is free. No defer Close: in the RED state a blocking Close would hang the
+// whole test binary until the go test timeout instead of failing fast here.
+func TestSessionTracker_MaintenanceTickDoesNotDeadlock(t *testing.T) {
+	db := newTestAuthDB(t)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Minute})
+	now := time.Now().UTC()
+
+	tickDone := make(chan struct{})
+	go func() {
+		tr.runMaintenance(sessionPurgeTickWindow(tr.policy))
+		close(tickDone)
+	}()
+	select {
+	case <-tickDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("maintenance tick deadlocked (took t.mu then re-locked it in evictIdleGates)")
+	}
+
+	touchDone := make(chan struct{})
+	go func() {
+		tr.Touch(context.Background(), "sid-post-tick", now, now)
+		close(touchDone)
+	}()
+	select {
+	case <-touchDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Touch blocked after a maintenance pass")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		tr.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked after a maintenance pass")
+	}
+}
