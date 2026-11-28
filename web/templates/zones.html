@@ -62,7 +62,7 @@
 </table>
 </div>
 {{if .Zones}}
-{{template "pagination.html" dict "PageInfo" .PageInfo "Search" .Search "Label" "zones" "Prefix" ""}}
+{{template "pagination.html" dict "PageInfo" .PageInfo "Search" .Search "Label" "zones" "Prefix" "" "AllCap" .AllCap}}
 {{end}}
 {{else}}
 <div class="empty-state">

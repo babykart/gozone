@@ -51,13 +51,15 @@ type PageInfo struct {
 }
 
 // zoneViewAllCap bounds the "All" (perPage = 0) view of the zone record
-// table. Every rendered row carries its own edit form, textarea inputs and
-// data-* attributes, so an uncapped "All" on a large zone produces tens of
-// megabytes of HTML and a heavy CPU/memory cost server-side; any zone member
-// can trigger it with the selector or a hand-edited URL. The cap keeps the
-// page bounded: "All" now means "at most 1000 rows per page", and the
-// per-page selector shows "All (max 1000)". It applies only to the records
-// pagination in ViewZone; the activity-log section caps itself.
+// table and of the zones list. Every rendered row carries its own edit form,
+// textarea inputs and data-* attributes (records) or action forms (zones),
+// so an uncapped "All" on a large zone — or a large zone list — produces
+// tens of megabytes of HTML and a heavy CPU/memory cost server-side; any
+// user can trigger it with the selector or a hand-edited URL. The cap keeps
+// the pages bounded: "All" now means "at most 1000 rows per page", and the
+// per-page selector shows "All (max 1000)". It applies to the records
+// pagination in ViewZone and the zones list in ListZones; the activity-log
+// section caps itself.
 const zoneViewAllCap = 1000
 
 // ZoneRecordRow is a single displayable record row in the zone view table.
@@ -302,6 +304,12 @@ func (h *Handler) ListZones(w http.ResponseWriter, r *http.Request) {
 	}
 
 	page, perPage := parsePaginationParams(r, 10)
+	// Clamp "All" (0) and oversized explicit values to the cap so the
+	// per-row action forms of a large zone list cannot be rendered in one
+	// request — the same bound as the zone view's record table.
+	if perPage == 0 || perPage > zoneViewAllCap {
+		perPage = zoneViewAllCap
+	}
 	paginated, pageInfo := paginate(zones, page, perPage)
 
 	data := map[string]interface{}{
@@ -309,6 +317,7 @@ func (h *Handler) ListZones(w http.ResponseWriter, r *http.Request) {
 		"User":     user,
 		"Zones":    paginated,
 		"PageInfo": pageInfo,
+		"AllCap":   zoneViewAllCap,
 		"Search":   search,
 		"IsAdmin":  user.IsAdmin(),
 	}

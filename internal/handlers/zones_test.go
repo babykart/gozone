@@ -1837,6 +1837,101 @@ func TestListZones_Search_CaseInsensitive(t *testing.T) {
 	}
 }
 
+// TestZonesPage_AllPerPageCapped pins the zones list (GET /zones, ListZones)
+// against the same unbounded-"All" problem the zone view's record table had:
+// every rendered row carries its own action forms and data-* attributes, so
+// PerPage=0 — or a hand-edited oversized PerPage — on a deployment with many
+// zones streamed the whole list in one response. The handler now clamps both
+// to zoneViewAllCap (1000) rows and reports the capped page state, and the
+// per-page selector receives AllCap so it can show "All (max 1000)".
+func TestZonesPage_AllPerPageCapped(t *testing.T) {
+	t.Parallel()
+	// The mock returns zoneViewAllCap+1 zones in a fixed order (ListZones
+	// does not sort) so rendered rows are countable and list order is
+	// deterministic. Each name carries exactly one ".example.com" suffix,
+	// so counting that suffix counts the rendered rows.
+	var zonesJSON strings.Builder
+	zonesJSON.WriteString("[")
+	for i := 1; i <= zoneViewAllCap+1; i++ {
+		if i > 1 {
+			zonesJSON.WriteString(",")
+		}
+		fmt.Fprintf(&zonesJSON, `{"id":"zone%d.example.com","name":"zone%d.example.com","kind":"Native"}`, i, i)
+	}
+	zonesJSON.WriteString("]")
+
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// The client prefixes paths with /api/v1, so match by suffix (the
+		// same shape dashboard_test.go uses) — an exact-path check would
+		// never match and silently serve an empty list.
+		if strings.HasSuffix(r.URL.Path, "/zones") {
+			w.Write([]byte(zonesJSON.String()))
+		} else {
+			w.Write([]byte(`[]`))
+		}
+	})
+	defer pdnsSrv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	doRequest := func(t *testing.T, query string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/zones"+query, nil)
+		r = r.WithContext(ctx)
+		h.ListZones(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", w.Code)
+		}
+		return w.Body.String()
+	}
+
+	renderedRows := func(body string) int {
+		return strings.Count(body, ".example.com")
+	}
+
+	// PerPage=0 ("All") clamps to the cap: 1000 rows on page 1 of 2.
+	body := doRequest(t, "?PerPage=0")
+	if n := renderedRows(body); n != zoneViewAllCap {
+		t.Errorf("PerPage=0: expected %d capped rows, got %d", zoneViewAllCap, n)
+	}
+	for _, want := range []string{"PerPage=1000", "Total=1001", "PageInfo=1/2", "AllCap=1000"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PerPage=0: output missing %q", want)
+		}
+	}
+	// Order is preserved: the mock's first zone renders first, and its
+	// 1001st zone is held back on page 2.
+	if !strings.Contains(body, "Zones zone1.example.com") {
+		t.Error("PerPage=0: first rendered row is not the mock's first zone")
+	}
+	if strings.Contains(body, "zone1001.example.com") {
+		t.Error("PerPage=0: mock zone 1001 must be absent from the capped page 1")
+	}
+
+	// An explicit PerPage above the cap clamps the same way.
+	body = doRequest(t, "?PerPage=1000000000")
+	if n := renderedRows(body); n != zoneViewAllCap {
+		t.Errorf("PerPage=1000000000: expected %d capped rows, got %d", zoneViewAllCap, n)
+	}
+	for _, want := range []string{"PerPage=1000", "Total=1001", "PageInfo=1/2"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("PerPage=1000000000: output missing %q", want)
+		}
+	}
+
+	// Normal page sizes are untouched.
+	body = doRequest(t, "?PerPage=50")
+	if n := renderedRows(body); n != 50 {
+		t.Errorf("PerPage=50: expected 50 rows, got %d", n)
+	}
+	if !strings.Contains(body, "PerPage=50") {
+		t.Error("PerPage=50: output missing PerPage=50")
+	}
+}
+
 func TestViewZone_ParallelPDNSCalls(t *testing.T) {
 	t.Parallel()
 	var active atomic.Int32
