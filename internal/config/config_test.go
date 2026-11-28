@@ -381,6 +381,67 @@ func TestValidate_EmptyAdminPassword(t *testing.T) {
 	})
 }
 
+// TestValidate_AdminFieldLengthLimit pins the 255-BYTE ceiling on the
+// free-form admin seed fields: admin.first_name, admin.last_name and
+// admin.email over 255 bytes fail validation with an error naming the
+// offending field, while values of exactly 255 bytes pass. The limit is
+// BYTE-based (len), so 130 × 'é' (260 bytes) is rejected even though it is
+// only 130 runes, and 127 × 'é' (254 bytes) passes.
+func TestValidate_AdminFieldLengthLimit(t *testing.T) {
+	base := func() *Config {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		return cfg
+	}
+
+	t.Run("oversized values rejected naming the field", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mutate  func(*Config)
+			wantErr string
+		}{
+			{"admin.first_name 256 bytes", func(c *Config) { c.Admin.FirstName = strings.Repeat("x", 256) }, "admin.first_name"},
+			{"admin.last_name 256 bytes", func(c *Config) { c.Admin.LastName = strings.Repeat("x", 256) }, "admin.last_name"},
+			{"admin.email 256 bytes", func(c *Config) { c.Admin.Email = strings.Repeat("a", 250) + "@x.com" }, "admin.email"},
+			{"admin.first_name multibyte 260 bytes", func(c *Config) { c.Admin.FirstName = strings.Repeat("é", 130) }, "admin.first_name"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := base()
+				tc.mutate(cfg)
+				err := cfg.validate()
+				if err == nil {
+					t.Fatalf("validate() must reject %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("error must name %q, got: %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+
+	t.Run("at-or-under-limit values accepted", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{"admin.first_name 255 bytes", func(c *Config) { c.Admin.FirstName = strings.Repeat("x", 255) }},
+			{"admin.last_name 255 bytes", func(c *Config) { c.Admin.LastName = strings.Repeat("x", 255) }},
+			{"admin.email 255 bytes", func(c *Config) { c.Admin.Email = strings.Repeat("a", 249) + "@x.com" }},
+			{"admin.first_name multibyte 254 bytes", func(c *Config) { c.Admin.FirstName = strings.Repeat("é", 127) }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := base()
+				tc.mutate(cfg)
+				if err := cfg.validate(); err != nil {
+					t.Fatalf("validate() must accept %s: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
 // TestLoad_EmptyAdminPassword drives the same guard end-to-end through Load:
 // only the config file can produce an empty admin.password (env overrides skip
 // empty values), so the YAML paths are what must surface the error.

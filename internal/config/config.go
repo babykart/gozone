@@ -925,6 +925,20 @@ func (cfg *Config) validate() error {
 		return fmt.Errorf("admin.password must not be empty: set admin.password in config.yaml or GOZONE_ADMIN_PASSWORD")
 	}
 
+	// admin.first_name/last_name/email are copied into the seeded admin's
+	// users row; reject oversized values at load time (naming the offending
+	// key) rather than letting the seed hit a VARCHAR(255) insert error on
+	// MySQL/PostgreSQL — SQLite would silently store them.
+	for _, f := range []struct{ key, value string }{
+		{"admin.first_name", cfg.Admin.FirstName},
+		{"admin.last_name", cfg.Admin.LastName},
+		{"admin.email", cfg.Admin.Email},
+	} {
+		if err := validators.ValidateTextFieldLength(f.key, f.value); err != nil {
+			return err
+		}
+	}
+
 	if err := cfg.validateOIDC(); err != nil {
 		return err
 	}
