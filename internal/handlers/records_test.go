@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/babykart/gozone/internal/dnsops"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
 	"github.com/babykart/gozone/internal/testutil"
@@ -2586,7 +2587,7 @@ func TestDedupRecordsByContent(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := dedupRecordsByContent(tc.in)
+			got := dnsops.DedupRecordsByContent(tc.in)
 			if len(got) != tc.want {
 				t.Errorf("got %d records (%+v), want %d", len(got), got, tc.want)
 			}
@@ -2766,7 +2767,7 @@ func TestPrepareRecordContent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotContent, gotPrio, _ := prepareRecordContent(tt.recordType, tt.content, tt.priority)
+			gotContent, gotPrio, _ := dnsops.PrepareRecordContent(tt.recordType, tt.content, tt.priority)
 			if gotContent != tt.wantContent {
 				t.Errorf("content = %q, want %q", gotContent, tt.wantContent)
 			}
@@ -2801,9 +2802,9 @@ func TestNormalizeRecordName(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		result := normalizeRecordName(tc.name, tc.zoneName)
+		result := dnsops.NormalizeRecordName(tc.name, tc.zoneName)
 		if result != tc.want {
-			t.Errorf("normalizeRecordName(%q, %q) = %q, want %q", tc.name, tc.zoneName, result, tc.want)
+			t.Errorf("dnsops.NormalizeRecordName(%q, %q) = %q, want %q", tc.name, tc.zoneName, result, tc.want)
 		}
 	}
 }
@@ -2850,109 +2851,8 @@ func TestBuildCommentPatch(t *testing.T) {
 	}
 }
 
-func TestBuildCommentsPatch(t *testing.T) {
-	t.Parallel()
-	tests := []struct {
-		name      string
-		existing  []models.Comment
-		clear     bool
-		newLines  []string
-		wantNil   bool
-		wantClear bool
-		wantCount int
-	}{
-		{
-			name:     "no_existing_no_new_no_clear",
-			existing: nil,
-			clear:    false,
-			newLines: nil,
-			wantNil:  true,
-		},
-		{
-			name:      "no_existing_with_new_no_clear",
-			existing:  nil,
-			clear:     false,
-			newLines:  []string{"first"},
-			wantCount: 1,
-		},
-		{
-			name:     "existing_preserved_when_no_new",
-			existing: []models.Comment{{Content: "old"}},
-			clear:    false,
-			newLines: nil,
-			wantNil:  true,
-		},
-		{
-			name:      "existing_appended_with_new",
-			existing:  []models.Comment{{Content: "old"}},
-			clear:     false,
-			newLines:  []string{"new"},
-			wantCount: 2,
-		},
-		{
-			name:      "multiple_new_lines",
-			existing:  []models.Comment{{Content: "old"}},
-			clear:     false,
-			newLines:  []string{"new1", "new2"},
-			wantCount: 3,
-		},
-		{
-			name:      "blank_new_lines_skipped",
-			existing:  []models.Comment{{Content: "old"}},
-			clear:     false,
-			newLines:  []string{"", "  ", "new"},
-			wantCount: 2,
-		},
-		{
-			name:      "clear_with_existing_purges",
-			existing:  []models.Comment{{Content: "old"}, {Content: "older"}},
-			clear:     true,
-			newLines:  nil,
-			wantClear: true,
-		},
-		{
-			name:      "clear_with_new_ignores_them",
-			existing:  []models.Comment{{Content: "old"}},
-			clear:     true,
-			newLines:  []string{"ignored"},
-			wantClear: true,
-		},
-		{
-			name:      "dedup_new_line_already_existing",
-			existing:  []models.Comment{{Content: "old"}},
-			clear:     false,
-			newLines:  []string{"old"},
-			wantCount: 1,
-		},
-		{
-			name:      "dedup_new_line_repeated_in_batch",
-			existing:  nil,
-			clear:     false,
-			newLines:  []string{"dup", "dup"},
-			wantCount: 1,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := buildCommentsPatch(tc.existing, tc.clear, tc.newLines...)
-			if tc.wantNil {
-				if got != nil {
-					t.Fatalf("expected nil patch, got %+v", got)
-				}
-				return
-			}
-			if got == nil {
-				t.Fatalf("expected non-nil patch, got nil")
-			}
-			if got.Clear != tc.wantClear {
-				t.Errorf("Clear = %v, want %v", got.Clear, tc.wantClear)
-			}
-			if len(got.Items) != tc.wantCount {
-				t.Errorf("len(Items) = %d, want %d (items=%+v)", len(got.Items), tc.wantCount, got.Items)
-			}
-		})
-	}
-}
+// (TestBuildCommentsPatch moved with the helper to the dnsops package — see
+// internal/dnsops/batch_helpers_test.go.)
 
 func TestCreateRecord_SendsComment(t *testing.T) {
 	t.Parallel()
@@ -3975,7 +3875,7 @@ func TestBulkDeleteRecords_NoSelection(t *testing.T) {
 // TestBulkDeleteRecords_ActivityLogUsesLogicalFormat is a snapshot-format regression
 // test: the activity-log snapshot for bulk-deleted MX records must store the
 // priority in a dedicated field (logical form) — not embedded in the content
-// string (wire form) — consistent with rrsetSnapshot used by single
+// string (wire form) — consistent with dnsops.RRSetSnapshot used by single
 // CreateRecord/UpdateRecord/DeleteRecord.
 func TestBulkDeleteRecords_ActivityLogUsesLogicalFormat(t *testing.T) {
 	t.Parallel()
@@ -4038,7 +3938,7 @@ func TestRRSetSnapshot_NormalizesMXPriority(t *testing.T) {
 			{Content: "10 mail.example.com.", Disabled: false},
 		},
 	}
-	got := rrsetSnapshot(rrset)
+	got := dnsops.RRSetSnapshot(rrset)
 	if !strings.Contains(got, `"priority":10`) {
 		t.Errorf("expected dedicated priority:10 in snapshot, got %s", got)
 	}
@@ -4046,7 +3946,7 @@ func TestRRSetSnapshot_NormalizesMXPriority(t *testing.T) {
 		t.Errorf("expected content without embedded priority, got %s", got)
 	}
 	if rrset.Records[0].Content != "10 mail.example.com." {
-		t.Errorf("rrsetSnapshot mutated the input content: %q", rrset.Records[0].Content)
+		t.Errorf("dnsops.RRSetSnapshot mutated the input content: %q", rrset.Records[0].Content)
 	}
 }
 
@@ -4062,7 +3962,7 @@ func TestRRSetSnapshot_IdempotentOnSplitInput(t *testing.T) {
 			{Content: "mail.example.com.", Priority: 20},
 		},
 	}
-	got := rrsetSnapshot(rrset)
+	got := dnsops.RRSetSnapshot(rrset)
 	if !strings.Contains(got, `"priority":20`) || !strings.Contains(got, `"content":"mail.example.com."`) {
 		t.Errorf("expected unchanged split form, got %s", got)
 	}
@@ -4085,7 +3985,7 @@ func TestRRSetSnapshot_SRVReadPathPreservesWeight(t *testing.T) {
 			{Content: "20 5060 sip.example.com.", Priority: 10, Disabled: false},
 		},
 	}
-	got := rrsetSnapshot(rrset)
+	got := dnsops.RRSetSnapshot(rrset)
 	if !strings.Contains(got, `"priority":10`) {
 		t.Errorf("expected priority 10 preserved, got %s", got)
 	}
@@ -4103,7 +4003,7 @@ func TestRRSetSnapshot_SRVReadPathPreservesWeight(t *testing.T) {
 			{Content: "10 20 5060 sip.example.com.", Disabled: false},
 		},
 	}
-	got = rrsetSnapshot(wire)
+	got = dnsops.RRSetSnapshot(wire)
 	if !strings.Contains(got, `"priority":10`) {
 		t.Errorf("expected embedded priority split out, got %s", got)
 	}
@@ -4124,7 +4024,7 @@ func TestRRSetSnapshot_NonPriorityUntouched(t *testing.T) {
 			{Content: "1.2.3.4"},
 		},
 	}
-	if got := rrsetSnapshot(rrset); !strings.Contains(got, `"content":"1.2.3.4"`) {
+	if got := dnsops.RRSetSnapshot(rrset); !strings.Contains(got, `"content":"1.2.3.4"`) {
 		t.Errorf("expected A content unchanged, got %s", got)
 	}
 }
@@ -4792,53 +4692,9 @@ func TestUpdateRecord_SRVWireRoundTrip(t *testing.T) {
 	}
 }
 
-// TestMergeBatchRRSets_CaseVariantExisting is the case-preserving-backend
-// regression guard for the batch path: PowerDNS returns the existing RRSet
-// under its original casing while the submitted rows are lowercased by
-// normalizeRecordName. The existing-map lookup must fold case — an exact
-// key match misses the RRSet, produces a bare REPLACE of the new row and
-// silently drops the existing sibling (and its TTL).
-func TestMergeBatchRRSets_CaseVariantExisting(t *testing.T) {
-	t.Parallel()
-	existing := []models.RRSet{
-		{
-			Name: "Mail.Example.COM.", Type: "MX", TTL: 300,
-			Records: []models.RecordInfo{{Content: "mail.example.com.", Priority: 10}},
-		},
-	}
-	newRRSets := []models.RRSet{
-		{
-			Name: "mail.example.com.", Type: "MX", TTL: 0,
-			Records: []models.RecordInfo{{Content: "mail.example.com.", Priority: 20}},
-		},
-	}
-
-	merged, err := mergeBatchRRSets(newRRSets, existing, false)
-	if err != nil {
-		t.Fatalf("mergeBatchRRSets: %v", err)
-	}
-	if len(merged) != 1 {
-		t.Fatalf("expected a single merged group, got %d: %+v", len(merged), merged)
-	}
-	for key, rr := range merged {
-		if rr.TTL != 300 {
-			t.Errorf("group %q: TTL = %d, want 300 inherited from the existing RRSet", key, rr.TTL)
-		}
-		if len(rr.Records) != 2 {
-			t.Fatalf("group %q: expected both the existing sibling and the new record, got %+v", key, rr.Records)
-		}
-		priorities := map[int]bool{}
-		for _, rec := range rr.Records {
-			if rec.Content != "mail.example.com." {
-				t.Errorf("group %q: unexpected record content %q", key, rec.Content)
-			}
-			priorities[rec.Priority] = true
-		}
-		if !priorities[10] || !priorities[20] {
-			t.Errorf("group %q: merged RRSet must carry priorities 10 (existing) and 20 (new), got %+v", key, priorities)
-		}
-	}
-}
+// (TestMergeBatchRRSets_CaseVariantExisting moved with the helper to the
+// dnsops package as TestMergeRRSets_CaseVariantExisting — see
+// internal/dnsops/batch_helpers_test.go.)
 
 // TestCollectBatchRows_RejectsOverBoundTTL pins the RFC 2181 §8 bound at the
 // batch row parser: an explicit TTL above 2147483647 must be rejected instead

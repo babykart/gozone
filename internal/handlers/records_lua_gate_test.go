@@ -13,16 +13,35 @@ import (
 
 // The LUA write gate (only DNS admins may write LUA records — the content is
 // executable Lua evaluated by the PowerDNS process) is enforced in the
-// dnsops service layer for REST/MCP writes, but the web UI has write paths
-// that bypass the service and call h.PDNS directly: batch-create, zone
-// import and bulk-delete. These tests pin the gate on those direct paths: a
-// plain user (zone grant assumed — the handler is invoked without the
-// CheckZoneAccess middleware, exactly like the existing web write tests)
-// must get HTTP 403 and the record must never reach PowerDNS.
+// dnsops service layer for every write transport, and the web bulk flows
+// (batch-create, zone import, bulk-delete) additionally keep their
+// historical early gate ahead of the service call. These tests pin the gate
+// on those web paths: a plain user holding a zone grant (so the service's
+// zone authorization passes and the refusal provably comes from the LUA
+// gate, not from zone denial) must get HTTP 403 and the record must never
+// reach PowerDNS.
 
 // luaGateContent is the canonical PowerDNS LUA record content: a query type
 // plus the quoted Lua snippet the server would execute.
 const luaGateContent = `A "ifportup(443, {'192.0.2.1'})"`
+
+// seedLuaGateZoneGrant grants userID access to zoneID through a zone group,
+// so the dnsops service's authorizeZone passes and a refusal can only come
+// from the LUA write gate. zoneID must be the exact identifier the handler
+// passes to the service: these tests invoke the handler without the
+// canonicalizing route middleware, so it is the raw {zone_id} path value
+// (CanAccessZone matches zone_group_zones.zone_id exactly). IDs are
+// retrieved portably (insertReturnID) for the dialect test matrix.
+func seedLuaGateZoneGrant(t *testing.T, h *Handler, userID int64, zoneID string) {
+	t.Helper()
+	groupID := insertReturnID(t, h.DB, "INSERT INTO zone_groups (name) VALUES ('lua-gate')")
+	if _, err := h.DB.Exec("INSERT INTO zone_group_members (group_id, user_id) VALUES (?, ?)", groupID, userID); err != nil {
+		t.Fatalf("seed zone_group_members: %v", err)
+	}
+	if _, err := h.DB.Exec("INSERT INTO zone_group_zones (group_id, zone_id) VALUES (?, ?)", groupID, zoneID); err != nil {
+		t.Fatalf("seed zone_group_zones: %v", err)
+	}
+}
 
 // TestBatchCreateRecords_LuaGateDenied: a plain user batch-creating a LUA
 // record is refused with 403 and no PATCH is sent to PowerDNS.
@@ -33,6 +52,7 @@ func TestBatchCreateRecords_LuaGateDenied(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainbatch", "pass", "user", true)
+	seedLuaGateZoneGrant(t, h, plainID, "example.com")
 	user := &models.User{ID: plainID, Username: "plainbatch", Role: "user"}
 
 	body := "name=www&type=LUA&ttl=3600&content=" + url.QueryEscape(luaGateContent)
@@ -61,6 +81,7 @@ func TestImportZone_LuaGateDenied(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainimport", "pass", "user", true)
+	seedLuaGateZoneGrant(t, h, plainID, "example.com.")
 	user := &models.User{ID: plainID, Username: "plainimport", Role: "user"}
 
 	bindContent := "www IN LUA " + luaGateContent + "\n"
@@ -96,6 +117,7 @@ func TestBulkDeleteRecords_LuaGateDenied(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainbulk", "pass", "user", true)
+	seedLuaGateZoneGrant(t, h, plainID, "example.com")
 	user := &models.User{ID: plainID, Username: "plainbulk", Role: "user"}
 
 	body := "name=www&type=LUA&original_content=" + url.QueryEscape(luaGateContent) + "&original_priority=0"
@@ -125,6 +147,7 @@ func TestBatchCreateRecords_LuaGateAllowsTypeA(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainctrl", "pass", "user", true)
+	seedLuaGateZoneGrant(t, h, plainID, "example.com")
 	user := &models.User{ID: plainID, Username: "plainctrl", Role: "user"}
 
 	body := "name=www&type=A&content=192.0.2.1"

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
-	"github.com/babykart/gozone/internal/pdns"
 	"github.com/babykart/gozone/internal/validators"
 )
 
@@ -64,7 +62,7 @@ func (h *Handler) CreateRecord(w http.ResponseWriter, r *http.Request) {
 	zoneID := r.PathValue("zone_id")
 
 	name := strings.TrimSpace(r.FormValue("name"))
-	recordType := canonicalRecordType(r.FormValue("type"))
+	recordType := dnsops.CanonicalRecordType(r.FormValue("type"))
 	content := strings.TrimSpace(r.FormValue("content"))
 	ttlStr := strings.TrimSpace(r.FormValue("ttl"))
 	priorityStr := strings.TrimSpace(r.FormValue("priority"))
@@ -98,7 +96,7 @@ func (h *Handler) CreateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name = normalizeRecordName(name, zoneID)
+	name = dnsops.NormalizeRecordName(name, zoneID)
 
 	if err := validators.ValidateRecordName(name); err != nil {
 		h.renderError(w, r, "Invalid record name: "+err.Error())
@@ -150,7 +148,7 @@ func (h *Handler) EditRecordPage(w http.ResponseWriter, r *http.Request) {
 	recordQuery := r.URL.Query()
 
 	recordName := recordQuery.Get("name")
-	recordType := canonicalRecordType(recordQuery.Get("type"))
+	recordType := dnsops.CanonicalRecordType(recordQuery.Get("type"))
 	recordContent := recordQuery.Get("content")
 	recordPriority, _ := strconv.Atoi(recordQuery.Get("priority"))
 
@@ -282,16 +280,16 @@ func (e *recordValidationError) Error() string { return e.Message }
 // ok=false means the error is not a recognized PowerDNS category: the caller
 // answers its own 500.
 func pdnsPlainStatus(err error) (int, string, bool) {
-	switch {
-	case errors.Is(err, pdns.ErrNotFound):
+	switch classifyPDNSError(err) {
+	case pdnsFailNotFound:
 		return http.StatusNotFound, "Zone or record not found", true
-	case errors.Is(err, pdns.ErrValidation):
+	case pdnsFailValidation:
 		return http.StatusBadRequest, "PowerDNS rejected one or more records as invalid.", true
-	case errors.Is(err, pdns.ErrConflict):
+	case pdnsFailConflict:
 		return http.StatusConflict, "PowerDNS reported a conflict for the requested change.", true
-	case errors.Is(err, pdns.ErrUnauthorized):
+	case pdnsFailUpstreamAuth:
 		return http.StatusBadGateway, "PowerDNS rejected the operation: its API credentials configured on this server are invalid.", true
-	case errors.Is(err, pdns.ErrLuaUpdatesDisabled):
+	case pdnsFailLuaDisabled:
 		return http.StatusBadRequest, "LUA record updates are disabled on the PowerDNS server.", true
 	default:
 		return 0, "", false
@@ -334,7 +332,7 @@ func buildEditRecordInput(r *http.Request) (dnsops.EditRecordInput, *recordValid
 		originalPriority = v
 	}
 
-	name = normalizeRecordName(name, zoneID)
+	name = dnsops.NormalizeRecordName(name, zoneID)
 
 	if err := validators.ValidateRecordName(name); err != nil {
 		return dnsops.EditRecordInput{}, &recordValidationError{Message: "Invalid record name: " + err.Error()}
@@ -440,22 +438,16 @@ func (h *Handler) writeRecordServiceErrorJSON(w http.ResponseWriter, r *http.Req
 
 // BatchCreateRecords creates multiple DNS records in a zone (POST /zones/{zone_id}/records/batch-create).
 //
-// The flow is split into three focused helpers so the handler stays a short,
-// readable outline:
-//   - collectBatchRows parses and validates the parallel form arrays;
-//   - mergeBatchRRSets merges the new rows into the existing RRSets by name+type;
-//   - finalizeBatchRRSets normalises content, deduplicates and assembles comments.
+// The handler only parses and validates the parallel form arrays
+// (collectBatchRows); the write itself — zone authorization, the per-zone
+// lock, the fetch→merge→finalise→PATCH sequence and the audit trail — lives
+// in the dnsops service (CreateRecordsBatch), so the web batch write converges
+// with the REST/MCP ones. The merge/finalise semantics are the ones this flow
+// implemented historically, moved verbatim to dnsops.MergeRRSets /
+// dnsops.FinalizeRRSets.
 func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 	zoneID := r.PathValue("zone_id")
-
-	// Serialize the fetch→merge→PATCH sequence against concurrent writers on
-	// the same zone, including writers served by another GoZone instance.
-	release, ok := h.lockZone(w, r, zoneID)
-	if !ok {
-		return
-	}
-	defer release()
 
 	if err := r.ParseForm(); err != nil {
 		zoneRedirect(w, r, zoneID, "/records/new")
@@ -483,36 +475,14 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
-	// administrators may write them. This direct path bypasses the dnsops
-	// service, so the gate runs here — before any PowerDNS call — with the
-	// same 403 shape renderRecordServiceError produces for ErrForbidden.
+	// administrators may write them. The service re-gates every batch write
+	// (defence-in-depth); this early check keeps the historical 403 shape on
+	// the web flow — before any PowerDNS call.
 	for _, rrset := range rrsets {
 		if err := dnsops.RequireLuaRecordWriter(user, rrset.Type); err != nil {
 			h.renderErrorStatus(w, r, http.StatusForbidden, "Only DNS administrators can manage LUA records")
 			return
 		}
-	}
-
-	existing, err := h.PDNS.ListRecords(r.Context(), zoneID)
-	if err != nil {
-		h.renderInternalError(w, r, "Failed to fetch existing records", err)
-		return
-	}
-
-	mergedMap, err := mergeBatchRRSets(rrsets, existing, false)
-	if err != nil {
-		h.renderError(w, r, err.Error())
-		return
-	}
-	merged, err := finalizeBatchRRSets(mergedMap, pendingComments, false)
-	if err != nil {
-		h.renderError(w, r, err.Error())
-		return
-	}
-
-	if err := h.PDNS.CreateRecords(r.Context(), zoneID, merged); err != nil {
-		h.renderInternalError(w, r, "Failed to create records", err)
-		return
 	}
 
 	// A single summary entry instead of one activity_logs row per form row —
@@ -523,31 +493,76 @@ func (h *Handler) BatchCreateRecords(w http.ResponseWriter, r *http.Request) {
 	// alongside the submitted row count. The before/after images are bounded
 	// snapshots of the touched RRSets: the pre-batch zone state for the
 	// submitted keys and the post-merge write payload.
-	batchRecordCount := 0
-	for _, rr := range merged {
-		batchRecordCount += len(rr.Records)
+	audit := dnsops.BatchAudit{
+		Action: "create_record",
+		Details: func(existing, patch []models.RRSet) string {
+			batchRecordCount := 0
+			for _, rr := range patch {
+				batchRecordCount += len(rr.Records)
+			}
+			_, oldAffected, oldShown := dnsops.RRSetsBeforeImage(existing, rrsets)
+			_, newShown := dnsops.RRSetsAfterImage(patch)
+			details := fmt.Sprintf("Created %d records across %d record sets (batch of %d rows)", batchRecordCount, len(patch), len(logEntries))
+			if oldShown < oldAffected {
+				details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
+			}
+			if newShown < len(patch) {
+				details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+			}
+			return details
+		},
 	}
-	oldValue, oldAffected, oldShown := rrsetsBeforeImage(existing, rrsets)
-	newValue, newShown := rrsetsAfterImage(merged)
-	details := fmt.Sprintf("Created %d records across %d record sets (batch of %d rows)", batchRecordCount, len(merged), len(logEntries))
-	if oldShown < oldAffected {
-		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
-	}
-	if newShown < len(merged) {
-		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(merged))
-	}
-	if err := logActivity(r.Context(), h.DB, activityEntry{
-		UserID:   user.ID,
-		ZoneID:   zoneID,
-		Action:   "create_record",
-		Details:  details,
-		OldValue: oldValue,
-		NewValue: newValue,
-	}); err != nil {
-		logger.Error("failed to log create_record activity", "zone_id", zoneID, "error", err)
+	if err := h.Ops.CreateRecordsBatch(r.Context(), user, zoneID, rrsets, pendingComments, audit); err != nil {
+		h.renderBatchServiceError(w, r, zoneID, err, "Failed to create records")
+		return
 	}
 
 	zoneRedirect(w, r, zoneID, "")
+}
+
+// renderBatchServiceError maps a dnsops batch-write service error onto the
+// HTML error responses of the batch-create, template-apply and import flows.
+// patchMsg names the failed write for the StagePatch 500 (the flows word it
+// differently). The mapping reproduces each flow's historical responses: a
+// merge/finalise validation error stays a 400 with the helper's message,
+// PowerDNS stage failures keep their renderInternalError messages, a lock
+// failure reproduces lockZone's contention UX (the lock lives inside the
+// service now), a zone-access lookup fault is a generic 500 (never a 403,
+// never internals), and a service-level ErrForbidden is a zone-authorization
+// denial — the early LUA gates own the LUA wording — so it maps to the plain
+// zone-access 403.
+func (h *Handler) renderBatchServiceError(w http.ResponseWriter, r *http.Request, zoneID string, err error, patchMsg string) {
+	if errors.Is(err, dnsops.ErrForbidden) {
+		h.renderErrorStatus(w, r, http.StatusForbidden, "You do not have access to this zone")
+		return
+	}
+	var se *dnsops.StageError
+	if errors.As(err, &se) {
+		switch se.Stage {
+		case dnsops.StageLock:
+			// Replicates lockZone's failure UX: a 409 conflict for
+			// contention, the internal-error page otherwise.
+			logger.Error("failed to acquire zone lock", "zone_id", zoneID, "error", err)
+			status, msg := zoneLockErrorResponse(err)
+			if status == http.StatusConflict {
+				http.Error(w, msg, status)
+				return
+			}
+			h.renderInternalError(w, r, msg, err)
+			return
+		case dnsops.StageFetch:
+			h.renderInternalError(w, r, "Failed to fetch existing records", err)
+			return
+		case dnsops.StagePatch:
+			h.renderInternalError(w, r, patchMsg, err)
+			return
+		case dnsops.StageZoneAccess:
+			h.renderInternalError(w, r, "Zone access check failed", err)
+			return
+		}
+	}
+	// A merge/finalise validation failure is returned unwrapped: 400.
+	h.renderError(w, r, err.Error())
 }
 
 // batchLogEntry captures the user-facing details of one submitted record row
@@ -556,14 +571,6 @@ type batchLogEntry struct {
 	recordType string
 	name       string
 	content    string
-}
-
-// batchPendingComment is one row's comment textarea text plus its explicit
-// "clear" flag. Rows that merge into the same RRSet contribute their comments
-// together, and the per-row clear signal must survive the merge.
-type batchPendingComment struct {
-	text  string
-	clear bool
 }
 
 // collectBatchRows parses and validates the parallel name/type/content/...
@@ -579,23 +586,23 @@ type batchPendingComment struct {
 // activity log records what the user actually typed. Priority 0 is a valid MX
 // value, so the presence check ("0 provided" vs "not provided") is the
 // empty-string test, not a > 0 test.
-func collectBatchRows(names, types, contents, ttls, priorities, comments, commentClears []string, zoneID string) ([]models.RRSet, []batchLogEntry, map[string][]batchPendingComment, error) {
+func collectBatchRows(names, types, contents, ttls, priorities, comments, commentClears []string, zoneID string) ([]models.RRSet, []batchLogEntry, map[string][]dnsops.PendingComment, error) {
 	count := min(len(names), len(types), len(contents))
 
 	var rrsets []models.RRSet
 	var logs []batchLogEntry
-	pending := make(map[string][]batchPendingComment)
+	pending := make(map[string][]dnsops.PendingComment)
 
 	for i := 0; i < count; i++ {
 		name := strings.TrimSpace(names[i])
-		recordType := canonicalRecordType(types[i])
+		recordType := dnsops.CanonicalRecordType(types[i])
 		content := strings.TrimSpace(contents[i])
 
 		if name == "" || recordType == "" || content == "" {
 			continue
 		}
 
-		name = normalizeRecordName(name, zoneID)
+		name = dnsops.NormalizeRecordName(name, zoneID)
 
 		if err := validators.ValidateRecordName(name); err != nil {
 			return nil, nil, nil, fmt.Errorf("invalid record name '%s': %w", name, err)
@@ -657,308 +664,15 @@ func collectBatchRows(names, types, contents, ttls, priorities, comments, commen
 		logs = append(logs, batchLogEntry{recordType: recordType, name: name, content: content})
 
 		// The pending map lives in the same canonical key space as the
-		// merged map (finalizeBatchRRSets looks these up by the merged
+		// merged map (dnsops.FinalizeRRSets looks these up by the merged
 		// key), so it must use RRSetKey too — not a raw "name|type".
 		key := dnsops.RRSetKey(name, recordType)
 		if rowComment != "" || rowCommentClear {
-			pending[key] = append(pending[key], batchPendingComment{text: rowComment, clear: rowCommentClear})
+			pending[key] = append(pending[key], dnsops.PendingComment{Text: rowComment, Clear: rowCommentClear})
 		}
 	}
 
 	return rrsets, logs, pending, nil
-}
-
-// mergeBatchRRSets groups the new one-record RRSets by name+type and merges
-// them into the existing RRSets fetched from PowerDNS, so a batch that adds
-// several records to the same RRSet (or to an existing one) produces a single
-// merged RRSet per name+type.
-//
-// TTL semantics: PowerDNS applies one TTL per RRSet, so rows of the same
-// group that both carry an EXPLICIT TTL must agree — a conflict is returned
-// as an error instead of the first row's value silently winning. When any row
-// of the group carries an explicit TTL it applies to the merged RRSet; when
-// none does, the existing RRSet's TTL is kept — inheriting the submission
-// default here would silently rewrite the siblings' TTL. The explicitTTL flag
-// marks callers whose rows ALWAYS carry a deliberate, validated TTL (zone
-// imports resolve absent TTLs to an effective value upstream): there, a
-// parsed 0 is a real no-cache TTL, not the batch-form "unset" sentinel.
-// Returns the merged RRSets keyed by "name|type".
-func mergeBatchRRSets(newRRSets []models.RRSet, existing []models.RRSet, explicitTTL bool) (map[string]*models.RRSet, error) {
-	existingMap := make(map[string]*models.RRSet)
-	for i := range existing {
-		existingMap[dnsops.RRSetKey(existing[i].Name, existing[i].Type)] = &existing[i]
-	}
-
-	merged := make(map[string]*models.RRSet)
-	// explicit[key] is the TTL the operator typed on the rows of that group
-	// (0 = no explicit TTL yet). It is tracked separately from the RRSet TTL
-	// because a merged-in existing RRSet carries its own TTL that the rows
-	// never voted on.
-	explicit := make(map[string]int)
-	for _, newRR := range newRRSets {
-		key := dnsops.RRSetKey(newRR.Name, newRR.Type)
-		if _, seen := explicit[key]; seen {
-			// Subsequent row of an already-started group.
-			if explicitTTL || newRR.TTL > 0 {
-				if e := explicit[key]; !explicitTTL && e > 0 && newRR.TTL != e {
-					return nil, fmt.Errorf("conflicting TTLs (%d and %d) for %s record %s: records in one RRSet share a single TTL — use the same value on every row", e, newRR.TTL, newRR.Type, newRR.Name)
-				}
-				explicit[key] = newRR.TTL
-				if m := merged[key]; m != nil {
-					m.TTL = newRR.TTL
-				}
-			}
-			if m := merged[key]; m != nil {
-				m.Records = append(m.Records, newRR.Records...)
-			}
-			continue
-		}
-		explicit[key] = newRR.TTL
-		if ex, ok := existingMap[key]; ok {
-			clone := *ex
-			// Defensive bulk append: the imported records were validated as
-			// non-empty content, so the per-record merge loop could never
-			// match a record to replace — it degenerated to an O(k²) copy.
-			records := make([]models.RecordInfo, 0, len(clone.Records)+len(newRR.Records))
-			records = append(records, clone.Records...)
-			records = append(records, newRR.Records...)
-			clone.Records = records
-			if explicitTTL || newRR.TTL > 0 {
-				clone.TTL = newRR.TTL
-			}
-			merged[key] = &clone
-		} else {
-			merged[key] = &newRR
-		}
-	}
-	return merged, nil
-}
-
-// splitEmbeddedPriorities returns a copy of rrsets with any MX/SRV priority
-// embedded in the wire content moved back into the record's Priority field
-// (PowerDNS read form). Callers whose RRSets arrive in wire form (zone
-// imports, templates) must split before mergeBatchRRSets/finalizeBatchRRSets,
-// because the final normalisation pass re-embeds the priority and is not
-// idempotent for MX/SRV. The input slices are never mutated.
-func splitEmbeddedPriorities(rrsets []models.RRSet) []models.RRSet {
-	out := make([]models.RRSet, 0, len(rrsets))
-	for _, rr := range rrsets {
-		clone := rr
-		clone.Records = append([]models.RecordInfo(nil), rr.Records...)
-		for i := range clone.Records {
-			if p, c, ok := models.SplitPriority(clone.Type, clone.Records[i].Content); ok {
-				clone.Records[i].Priority = p
-				clone.Records[i].Content = c
-			}
-		}
-		out = append(out, clone)
-	}
-	return out
-}
-
-// finalizeBatchRRSets prepares each merged RRSet for the PowerDNS write:
-// normalises record content/priority, drops records that produced identical
-// wire content (PowerDNS rejects duplicates — e.g. duplicate batch rows, or a
-// new row duplicating an existing record; MX/SRV priority is embedded in the
-// content so targets with different priorities are kept), and assembles the
-// comment patch from the per-row pending comments merged with any comments
-// already on the RRSet (PowerDNS PATCH comments REPLACE the list). It mutates
-// the RRSets in merged in place and returns them as a slice; the caller also
-// reads merged (by key) for the activity-log snapshot, which therefore
-// reflects the finalised, post-normalisation record set. Map iteration order
-// is non-deterministic, but each RRSet is sent as an independent PATCH so the
-// order does not matter.
-func finalizeBatchRRSets(merged map[string]*models.RRSet, pending map[string][]batchPendingComment, explicitTTL bool) ([]models.RRSet, error) {
-	var out []models.RRSet
-	for key, rr := range merged {
-		// Last-resort TTL resolution: a merged RRSet that neither inherited an
-		// existing TTL (new RRSet) nor carried an explicit one still needs a
-		// positive value for PowerDNS. Callers with explicitTTL rows resolve
-		// their TTLs upstream, so a 0 there is deliberate and must be kept.
-		if rr.TTL <= 0 && !explicitTTL {
-			rr.TTL = defaultRecordTTL
-		}
-		for i := range rr.Records {
-			normalized, prio, err := prepareRecordContent(rr.Type, rr.Records[i].Content, rr.Records[i].Priority)
-			if err != nil {
-				// A divergent record discards the WHOLE pending patch: a
-				// partial batch must never reach PowerDNS.
-				return nil, err
-			}
-			rr.Records[i].Content, rr.Records[i].Priority = normalized, prio
-		}
-		rr.Records = dedupRecordsByContent(rr.Records)
-
-		var existing []models.Comment
-		if rr.Comments != nil {
-			existing = rr.Comments.Items
-		}
-		if userComments := pending[key]; len(userComments) > 0 {
-			lines := make([]string, 0, len(userComments))
-			clear := false
-			for _, uc := range userComments {
-				lines = append(lines, uc.text)
-				if uc.clear {
-					clear = true
-				}
-			}
-			rr.Comments = buildCommentsPatch(existing, clear, lines...)
-		}
-		out = append(out, *rr)
-	}
-	return out, nil
-}
-
-// rrsetSnapshot serialises an RRSet to JSON for storage in activity_logs,
-// rendered in the logical API representation (priority as a dedicated field,
-// content without the leading priority prefix) so the activity-log "View
-// change" matches the REST API payload and the zone view rather than the
-// PowerDNS wire format.
-//
-// The write-path callers pass an RRSet already processed by
-// prepareRecordContent, which embeds MX/SRV priority into the content (PDNS
-// rejects a separate priority element in a PATCH); SplitPriority reverses that
-// for display. The read-path callers pass an RRSet straight from ListRecords,
-// which already splits the priority — SplitPriority is idempotent, so applying
-// it uniformly keeps Before and After consistent within a single entry.
-//
-// It returns an empty string for a nil RRSet (e.g. create on a new RRSet or
-// delete when the RRSet could not be fetched).
-// rrsetSnapshot renders an RRSet as the JSON audit before/after image; the
-// implementation lives in the dnsops service layer (dnsops.RRSetSnapshot) so
-// REST, web and MCP audits share one format.
-func rrsetSnapshot(rrset *models.RRSet) string {
-	return dnsops.RRSetSnapshot(rrset)
-}
-
-const (
-	// auditSnapshotMaxSets caps how many RRSets one audit before/after image
-	// snapshots into an activity_logs value column.
-	auditSnapshotMaxSets = 100
-	// auditSnapshotMaxBytes caps the serialized size of one audit
-	// before/after image so a huge write cannot blow up the activity_logs
-	// row.
-	auditSnapshotMaxBytes = 48 * 1024
-)
-
-// rrsetsBeforeImage builds the bounded audit snapshot of the pre-write zone
-// state: the JSON-array serialization (single-encoded) of the existing
-// RRSets whose canonical key matches an incoming key. It stops before
-// exceeding EITHER auditSnapshotMaxSets entries OR auditSnapshotMaxBytes
-// serialized bytes (accounting for the JSON array framing: 2 + sum(len) +
-// (n-1)), so the result is always valid JSON. It returns the snapshot (""
-// when nothing fits), the number of affected existing RRSets, and how many
-// were included.
-func rrsetsBeforeImage(existing, incoming []models.RRSet) (oldValue string, affected, shown int) {
-	incomingKeys := make(map[string]struct{}, len(incoming))
-	for i := range incoming {
-		incomingKeys[dnsops.RRSetKey(incoming[i].Name, incoming[i].Type)] = struct{}{}
-	}
-
-	var snaps []json.RawMessage
-	total := 2 // "[" + "]"
-	capped := false
-	for i := range existing {
-		key := dnsops.RRSetKey(existing[i].Name, existing[i].Type)
-		if _, ok := incomingKeys[key]; !ok {
-			continue
-		}
-		affected++
-		if capped || len(snaps) >= auditSnapshotMaxSets {
-			// A cap is reached: stop including snapshots but keep counting
-			// the affected RRSets, so the details can report the real total.
-			continue
-		}
-		snap := rrsetSnapshot(&existing[i])
-		if snap == "" {
-			continue // defensive: never place an invalid/empty element
-		}
-		size := len(snap)
-		if len(snaps) > 0 {
-			size++ // "," separator
-		}
-		if total+size > auditSnapshotMaxBytes {
-			capped = true
-			continue
-		}
-		snaps = append(snaps, json.RawMessage(snap))
-		total += size
-	}
-	if len(snaps) == 0 {
-		return "", affected, 0
-	}
-	data, err := json.Marshal(snaps)
-	if err != nil {
-		return "", affected, 0
-	}
-	return string(data), affected, len(snaps)
-}
-
-// rrsetsAfterImage builds the bounded audit snapshot of the post-merge write
-// payload: the JSON-array serialization of the RRSets sent to PowerDNS,
-// under the same entry/byte budget and framing math as the before-image (so
-// the result is always valid JSON). It returns the snapshot ("" when nothing
-// fits) and how many RRSets were included; the caller compares shown against
-// len(rrsets) to note the truncation in the activity details.
-func rrsetsAfterImage(rrsets []models.RRSet) (newValue string, shown int) {
-	var snaps []json.RawMessage
-	total := 2 // "[" + "]"
-	for i := range rrsets {
-		if len(snaps) >= auditSnapshotMaxSets {
-			break
-		}
-		snap := rrsetSnapshot(&rrsets[i])
-		if snap == "" {
-			continue // defensive: never place an invalid/empty element
-		}
-		size := len(snap)
-		if len(snaps) > 0 {
-			size++ // "," separator
-		}
-		if total+size > auditSnapshotMaxBytes {
-			// Stop at the first overflow: the snapshot stays a prefix of the
-			// written RRSets, deterministic like the before-image.
-			break
-		}
-		snaps = append(snaps, json.RawMessage(snap))
-		total += size
-	}
-	if len(snaps) == 0 {
-		return "", 0
-	}
-	data, err := json.Marshal(snaps)
-	if err != nil {
-		return "", 0
-	}
-	return string(data), len(snaps)
-}
-
-// prepareRecordContent normalises record content for the PDNS PATCH API,
-// returning the wire content and the value to store in RecordInfo.Priority.
-// MX/SRV priority is embedded in the content (and the separate Priority element
-// cleared, since PDNS rejects it); TXT/SPF content is quoted. When MX/SRV
-// content already embeds a priority that conflicts with the provided one, it
-// returns a *dnsops.PriorityConflictError and zero values. See the codec in
-// internal/models for the per-type rules. The implementation lives in the
-// dnsops service layer (dnsops.PrepareRecordContent) so REST, web and MCP
-// writes produce the same wire content.
-func prepareRecordContent(recordType, content string, priority int) (string, int, error) {
-	return dnsops.PrepareRecordContent(recordType, content, priority)
-}
-
-// dedupRecordsByContent removes records with identical wire content within an
-// RRSet. DNS RRs in an RRSet are a set — duplicates are meaningless and
-// PowerDNS rejects them. The first occurrence wins (preserving its Disabled
-// flag and priority). Call this after prepareRecordContent so that inputs
-// canonicalising to the same content (e.g. a CNAME target with and without a
-// trailing dot, or duplicate batch rows) collapse correctly; for MX/SRV the
-// priority is embedded in the content, so targets with different priorities
-// are kept.
-// dedupRecordsByContent removes records with identical wire content within
-// an RRSet; the implementation lives in the dnsops service layer
-// (dnsops.DedupRecordsByContent).
-func dedupRecordsByContent(records []models.RecordInfo) []models.RecordInfo {
-	return dnsops.DedupRecordsByContent(records)
 }
 
 // buildCommentPatch constructs a *CommentPatch from a multi-line textarea value
@@ -988,79 +702,9 @@ func buildCommentPatch(text string, clear bool) *models.CommentPatch {
 	return &models.CommentPatch{Items: items}
 }
 
-// buildCommentsPatch constructs the patch for an RRSet that previously held
-// `existing` comments and now gains the given user-provided lines. PowerDNS
-// REPLACES the entire comment list when the `comments` field is present, so
-// existing comments are echoed back (with deduplication against the new lines)
-// unless clear=true (which emits an empty array and purges everything).
-//
-//   - clear=true                                  -> Clear patch (purge)
-//   - clear=false and no new lines                -> nil (preserve; field omitted)
-//   - clear=false and at least one new line       -> Items patch (replace)
-func buildCommentsPatch(existing []models.Comment, clear bool, newLines ...string) *models.CommentPatch {
-	if clear {
-		return &models.CommentPatch{Clear: true}
-	}
-	cleaned := make([]string, 0, len(newLines))
-	for _, line := range newLines {
-		if line = strings.TrimSpace(line); line != "" {
-			cleaned = append(cleaned, line)
-		}
-	}
-	if len(cleaned) == 0 {
-		return nil
-	}
-	out := make([]models.Comment, 0, len(existing)+len(cleaned))
-	out = append(out, existing...)
-	for _, line := range cleaned {
-		// Deduplicate against both the preserved existing list and earlier
-		// new lines so replaying the same batch never grows the list.
-		dup := false
-		for _, c := range out {
-			if c.Content == line {
-				dup = true
-				break
-			}
-		}
-		if dup {
-			continue
-		}
-		out = append(out, models.Comment{Content: line})
-	}
-	return &models.CommentPatch{Items: out}
-}
-
-// normalizeRecordName ensures a user-supplied record name is fully qualified
-// with trailing dot for the PDNS PATCH API. PDNS requires canonical names
-// (e.g., "www.example.com."). Names without trailing dot are treated as
-// relative to the zone. "@" is mapped to the zone name.
-// normalizeRecordName canonicalises a record name against its zone; the
-// implementation lives in the dnsops service layer
-// (dnsops.NormalizeRecordName) so REST, web and MCP paths canonicalise
-// identically.
-func normalizeRecordName(name, zoneName string) string {
-	return dnsops.NormalizeRecordName(name, zoneName)
-}
-
-// canonicalRecordType normalises a user-submitted record type to the canonical
-// uppercase form PowerDNS uses. Validation is deliberately case-insensitive
-// ("a" is accepted like "A"), but every downstream comparison — the RRSet merge
-// against the existing records, the wire-format spec lookup (priority
-// embedding, quoting, trailing dots) and the delete patch keys — is
-// case-sensitive; an unnormalised type would miss the existing RRSet and send
-// a REPLACE carrying only the new record, wiping the siblings. Applied at
-// every entry point: web forms, batch rows, REST API payloads, deletes and the
-// template editor.
-// canonicalRecordType normalises a user-submitted record type to the
-// canonical uppercase form; the implementation lives in the dnsops service
-// layer (dnsops.CanonicalRecordType).
-func canonicalRecordType(recordType string) string {
-	return dnsops.CanonicalRecordType(recordType)
-}
-
 func parseRecordForm(r *http.Request) (name, recordType, content string, ttl, priority int, disabled bool, err error) {
 	name = strings.TrimSpace(r.FormValue("name"))
-	recordType = canonicalRecordType(r.FormValue("type"))
+	recordType = dnsops.CanonicalRecordType(r.FormValue("type"))
 	content = strings.TrimSpace(r.FormValue("content"))
 	ttlStr := strings.TrimSpace(r.FormValue("ttl"))
 	priorityStr := strings.TrimSpace(r.FormValue("priority"))
@@ -1113,14 +757,14 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 	defer release()
 
 	recordName := strings.TrimSpace(r.FormValue("name"))
-	recordType := canonicalRecordType(r.FormValue("type"))
+	recordType := dnsops.CanonicalRecordType(r.FormValue("type"))
 
 	if recordName == "" || recordType == "" {
 		h.renderError(w, r, "Record name and type are required")
 		return
 	}
 
-	recordName = normalizeRecordName(recordName, zoneID)
+	recordName = dnsops.NormalizeRecordName(recordName, zoneID)
 	if err := validators.ValidateRecordName(recordName); err != nil {
 		h.renderError(w, r, "Invalid record name: "+err.Error())
 		return
@@ -1153,9 +797,9 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// removal identifies the single record to drop by content+priority, matching
-	// the recordIdentity used on the PowerDNS read path (SplitPriority has
+	// the RecordIdentity used on the PowerDNS read path (SplitPriority has
 	// already detached the priority for MX/SRV).
-	removal := map[string]map[recordIdentity]struct{}{
+	removal := map[string]map[dnsops.RecordIdentity]struct{}{
 		dnsops.RRSetKey(recordName, recordType): {
 			{Content: content, Priority: priority}: {},
 		},
@@ -1176,7 +820,7 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	patch, _, _, err := buildRemovalPatch(allRecords, removal)
+	patch, _, _, err := dnsops.BuildRemovalPatch(allRecords, removal)
 	if err != nil {
 		h.renderError(w, r, err.Error())
 		return
@@ -1191,109 +835,29 @@ func (h *Handler) DeleteRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "delete_record", Details: fmt.Sprintf("Deleted %s record %s", recordType, recordName), OldValue: rrsetSnapshot(oldRRSet)}); err != nil {
+	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "delete_record", Details: fmt.Sprintf("Deleted %s record %s", recordType, recordName), OldValue: dnsops.RRSetSnapshot(oldRRSet)}); err != nil {
 		logger.Error("failed to log delete_record activity", "zone_id", zoneID, "error", err)
 	}
 
 	zoneRedirect(w, r, zoneID, "")
 }
 
-// recordIdentity uniquely identifies a single record within an RRSet on the
-// PowerDNS read path: content is the post-SplitPriority value and priority is
-// the detached priority (0 for non-priority types). Two MX records pointing at
-// the same target differ only by priority, so both fields are required.
-type recordIdentity struct {
-	Content  string
-	Priority int
-}
-
-// buildRemovalPatch computes the RRSet PATCH body needed to drop the records
-// identified by removal (keyed "name|type" -> set of record identities) from
-// allRecords. When every record of an RRSet is selected the whole RRSet is
-// removed with changetype DELETE; otherwise the RRSet is REPLACEd with the
-// remaining records, re-encoding MX/SRV priority into the content (PowerDNS
-// rejects a separate priority element in a PATCH) and re-applying FQDN/quote
-// normalisation idempotently.
-//
-// It also returns a snapshot of the records actually removed (for the activity
-// log) and the total count. RRSets referenced by removal whose selected
-// records no longer exist (stale rows) are skipped. allRecords is not mutated.
-// A priority-embedding conflict on a remaining record surfaces as an error so
-// the caller can reject the whole removal instead of PATCHing a corrupt set.
-func buildRemovalPatch(allRecords []models.RRSet, removal map[string]map[recordIdentity]struct{}) (patch []models.RRSet, removedSnapshot []models.RRSet, totalRemoved int, err error) {
-	for i := range allRecords {
-		rr := allRecords[i]
-		key := dnsops.RRSetKey(rr.Name, rr.Type)
-		drop, ok := removal[key]
-		if !ok {
-			continue
-		}
-
-		var remaining, removed []models.RecordInfo
-		for _, rec := range rr.Records {
-			if _, hit := drop[recordIdentity{Content: rec.Content, Priority: rec.Priority}]; hit {
-				removed = append(removed, rec)
-			} else {
-				remaining = append(remaining, rec)
-			}
-		}
-		if len(removed) == 0 {
-			// Selection referenced nothing that still exists (stale row); skip.
-			continue
-		}
-
-		if len(remaining) == 0 {
-			patch = append(patch, models.RRSet{Name: rr.Name, Type: rr.Type, ChangeType: "DELETE"})
-		} else {
-			for j := range remaining {
-				normalized, prio, perr := prepareRecordContent(rr.Type, remaining[j].Content, remaining[j].Priority)
-				if perr != nil {
-					return nil, nil, 0, perr
-				}
-				remaining[j].Content, remaining[j].Priority = normalized, prio
-			}
-			patch = append(patch, models.RRSet{
-				Name:       rr.Name,
-				Type:       rr.Type,
-				TTL:        rr.TTL,
-				ChangeType: "REPLACE",
-				Records:    remaining,
-			})
-		}
-
-		removedSnapshot = append(removedSnapshot, models.RRSet{
-			Name:    rr.Name,
-			Type:    rr.Type,
-			TTL:     rr.TTL,
-			Records: removed,
-		})
-		totalRemoved += len(removed)
-	}
-	return patch, removedSnapshot, totalRemoved, nil
-}
-
 // BulkDeleteRecords deletes several records from a zone in a single PATCH
 // (POST /zones/{zone_id}/records/bulk-delete).
 //
 // The selection is transmitted as parallel form arrays (name, type,
-// original_content, original_priority) — one tuple per selected row. Records
-// are grouped by name+type. When every record of an RRSet is selected the whole
-// RRSet is removed with changetype DELETE; otherwise the RRSet is REPLACEd with
-// the remaining records. Because PowerDNS rejects a separate priority element
-// in a PATCH, remaining records are re-encoded via prepareRecordContent so
-// MX/SRV priority is embedded back into the content. Returns JSON so the
-// AJAX caller can refresh the page on success.
+// original_content, original_priority) — one tuple per selected row. The
+// handler parses and validates the rows (including the per-row LUA gate,
+// whose 403 must stay ahead of any later row's 400); the write itself —
+// zone authorization, the per-zone lock, the fetch→removal-patch→PATCH
+// sequence and the audit trail — lives in the dnsops service
+// (DeleteRecordsBatch). When every record of an RRSet is selected the whole
+// RRSet is removed with changetype DELETE; otherwise the RRSet is REPLACEd
+// with the remaining records. Returns JSON so the AJAX caller can refresh
+// the page on success.
 func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 	user := middleware.GetUser(r)
 	zoneID := r.PathValue("zone_id")
-
-	// Serialize the fetch→patch sequence against concurrent writers on the
-	// same zone, including writers served by another GoZone instance.
-	release, ok := h.lockZoneAPI(w, r, zoneID)
-	if !ok {
-		return
-	}
-	defer release()
 
 	if err := r.ParseForm(); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid form data"})
@@ -1313,12 +877,11 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 		count = len(types)
 	}
 
-	// removal[name|type] -> set of record identities to drop.
-	removal := make(map[string]map[recordIdentity]struct{})
+	selections := make([]dnsops.RecordSelection, 0, count)
 	processed := 0
 	for i := 0; i < count; i++ {
 		name := strings.TrimSpace(names[i])
-		recordType := canonicalRecordType(types[i])
+		recordType := dnsops.CanonicalRecordType(types[i])
 		if name == "" || recordType == "" {
 			continue
 		}
@@ -1327,13 +890,14 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// LUA records carry executable Lua evaluated by PowerDNS: only DNS
-		// administrators may delete them. This direct path bypasses the
-		// dnsops service, so the gate runs here — before any PowerDNS call.
+		// administrators may delete them. The per-row gate must run here —
+		// ahead of any later row's validation (a malformed later row must
+		// not turn the refusal into a 400) and before any PowerDNS call.
 		if err := dnsops.RequireLuaRecordWriter(user, recordType); err != nil {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only DNS administrators can manage LUA records"})
 			return
 		}
-		name = normalizeRecordName(name, zoneID)
+		name = dnsops.NormalizeRecordName(name, zoneID)
 		if err := validators.ValidateRecordName(name); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid record name: " + err.Error()})
 			return
@@ -1358,11 +922,7 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		key := dnsops.RRSetKey(name, recordType)
-		if removal[key] == nil {
-			removal[key] = make(map[recordIdentity]struct{})
-		}
-		removal[key][recordIdentity{Content: content, Priority: priority}] = struct{}{}
+		selections = append(selections, dnsops.RecordSelection{Name: name, Type: recordType, Content: content, Priority: priority})
 		processed++
 	}
 
@@ -1371,25 +931,54 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	allRecords, err := h.PDNS.ListRecords(r.Context(), zoneID)
+	totalRemoved, err := h.Ops.DeleteRecordsBatch(r.Context(), user, zoneID, selections)
 	if err != nil {
-		logger.Error("BulkDeleteRecords: failed to list records", "zone_id", zoneID, "error", err)
-		if status, msg, ok := pdnsPlainStatus(err); ok {
+		h.writeBulkDeleteServiceError(w, r, zoneID, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success": true,
+		"deleted": totalRemoved,
+	})
+}
+
+// writeBulkDeleteServiceError maps a dnsops.DeleteRecordsBatch error onto the
+// bulk-delete JSON responses. The mapping reproduces the flow's historical
+// behaviour: a removal-build validation error stays a 400 with the helper's
+// message, the PowerDNS stage failures keep their log lines and
+// pdnsPlainStatus mapping, a lock failure reproduces lockZoneAPI's JSON
+// contention response (the lock lives inside the service now), a zone-access
+// lookup fault is a generic 500 (never a 403, never internals), and a
+// service-level ErrForbidden is a zone-authorization denial — the per-row
+// LUA gates own the LUA wording — so it maps to the plain zone-access 403.
+func (h *Handler) writeBulkDeleteServiceError(w http.ResponseWriter, r *http.Request, zoneID string, err error) {
+	if errors.Is(err, dnsops.ErrForbidden) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You do not have access to this zone"})
+		return
+	}
+	var se *dnsops.StageError
+	if errors.As(err, &se) {
+		switch se.Stage {
+		case dnsops.StageLock:
+			// Replicates lockZoneAPI's failure UX: a 409 JSON error for
+			// contention, a 500 otherwise.
+			logger.Error("failed to acquire zone lock", "zone_id", zoneID, "error", err)
+			status, msg := zoneLockErrorResponse(err)
 			writeJSON(w, status, map[string]string{"error": msg})
 			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to fetch records"})
-		return
-	}
-
-	patch, removedSnapshot, totalRemoved, err := buildRemovalPatch(allRecords, removal)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-
-	if len(patch) > 0 {
-		if err := h.PDNS.PatchRecords(r.Context(), zoneID, patch); err != nil {
+		case dnsops.StageZoneAccess:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Zone access check failed"})
+			return
+		case dnsops.StageFetch:
+			logger.Error("BulkDeleteRecords: failed to list records", "zone_id", zoneID, "error", err)
+			if status, msg, ok := pdnsPlainStatus(err); ok {
+				writeJSON(w, status, map[string]string{"error": msg})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to fetch records"})
+			return
+		case dnsops.StagePatch:
 			logger.Error("BulkDeleteRecords: PatchRecords failed", "zone_id", zoneID, "error", err)
 			if status, msg, ok := pdnsPlainStatus(err); ok {
 				writeJSON(w, status, map[string]string{"error": msg})
@@ -1399,17 +988,6 @@ func (h *Handler) BulkDeleteRecords(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	snapshotJSON := ""
-	if b, err := json.Marshal(removedSnapshot); err == nil {
-		snapshotJSON = string(b)
-	}
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "delete_record", Details: fmt.Sprintf("Bulk deleted %d record(s) across %d RRSet(s)", totalRemoved, len(removedSnapshot)), OldValue: snapshotJSON}); err != nil {
-		logger.Error("failed to log bulk delete_record activity", "zone_id", zoneID, "error", err)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success": true,
-		"deleted": totalRemoved,
-	})
+	// A removal-build validation failure is returned unwrapped: 400.
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 }

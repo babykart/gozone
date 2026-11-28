@@ -497,8 +497,9 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
-	// administrators may write them. This direct path bypasses the dnsops
-	// service, so the gate runs here — before any PowerDNS call.
+	// administrators may write them. This early gate preserves the
+	// flow-specific 403 before any PowerDNS call; the dnsops service
+	// repeats the gate for defense-in-depth.
 	user := middleware.GetUser(r)
 	for _, rs := range rrsets {
 		if err := dnsops.RequireLuaRecordWriter(user, rs.Type); err != nil {
@@ -515,54 +516,37 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 	// only ADDS records that are not already there. The template RRSets are
 	// in wire form (priority embedded); detach the priority back to the
 	// read-path form first, because the final pass re-embeds it and is not
-	// idempotent for MX/SRV.
-	release, ok := h.lockZone(w, r, zoneID)
-	if !ok {
-		return
-	}
-	defer release()
-	existing, err := h.PDNS.ListRecords(r.Context(), zoneID)
-	if err != nil {
-		h.renderInternalError(w, r, "Failed to fetch existing records", err)
-		return
-	}
-	templateReadForm := splitEmbeddedPriorities(rrsets)
-	merged, err := mergeBatchRRSets(templateReadForm, existing, false)
-	if err != nil {
-		h.renderError(w, r, err.Error())
-		return
-	}
-	patch, err := finalizeBatchRRSets(merged, nil, false)
-	if err != nil {
-		h.renderError(w, r, err.Error())
-		return
-	}
-
-	if err := h.PDNS.CreateRecords(r.Context(), zoneID, patch); err != nil {
-		h.renderInternalError(w, r, "Failed to create records from template", err)
-		return
-	}
+	// idempotent for MX/SRV. The write itself (authorization, per-zone lock,
+	// fetch→merge→PATCH, audit) lives in the dnsops service.
+	templateReadForm := dnsops.SplitEmbeddedPriorities(rrsets)
 
 	// The audit row names the template by its label and carries bounded
 	// before/after snapshots of the touched RRSets: the pre-apply zone state
 	// for the template's keys and the post-merge write payload. The counts
 	// describe what PowerDNS actually received (after merge/dedup), matching
 	// the batch-create summary convention.
-	oldValue, oldAffected, oldShown := rrsetsBeforeImage(existing, rrsets)
-	newValue, newShown := rrsetsAfterImage(patch)
-	patchRecordCount := 0
-	for _, rr := range patch {
-		patchRecordCount += len(rr.Records)
+	audit := dnsops.BatchAudit{
+		Action: "apply_template",
+		Details: func(existing, patch []models.RRSet) string {
+			patchRecordCount := 0
+			for _, rr := range patch {
+				patchRecordCount += len(rr.Records)
+			}
+			_, oldAffected, oldShown := dnsops.RRSetsBeforeImage(existing, rrsets)
+			_, newShown := dnsops.RRSetsAfterImage(patch)
+			details := fmt.Sprintf("Applied template %s: %d record(s) across %d record set(s)", templateLabel, patchRecordCount, len(patch))
+			if oldShown < oldAffected {
+				details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
+			}
+			if newShown < len(patch) {
+				details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+			}
+			return details
+		},
 	}
-	details := fmt.Sprintf("Applied template %s: %d record(s) across %d record set(s)", templateLabel, patchRecordCount, len(patch))
-	if oldShown < oldAffected {
-		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
-	}
-	if newShown < len(patch) {
-		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
-	}
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "apply_template", Details: details, OldValue: oldValue, NewValue: newValue}); err != nil {
-		logger.Error("failed to log activity", "error", err)
+	if err := h.Ops.CreateRecordsBatch(r.Context(), user, zoneID, templateReadForm, nil, audit); err != nil {
+		h.renderBatchServiceError(w, r, zoneID, err, "Failed to create records from template")
+		return
 	}
 	zoneRedirect(w, r, zoneID, "")
 }
@@ -665,7 +649,7 @@ func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, record
 		// Rows may predate the canonical-type entry normalisation, so
 		// uppercase here too: the wire-format spec lookup and the grouping
 		// key below are case-sensitive.
-		rtype := canonicalRecordType(r.Type)
+		rtype := dnsops.CanonicalRecordType(r.Type)
 		name := replacer.Replace(r.Name)
 		content := replacer.Replace(r.Content)
 
@@ -699,7 +683,7 @@ func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, record
 			// aggregated missing-variable error below stays the primary
 			// diagnosis.
 			var err error
-			content, priority, err = prepareRecordContent(rtype, content, r.Priority)
+			content, priority, err = dnsops.PrepareRecordContent(rtype, content, r.Priority)
 			if err != nil {
 				return nil, fmt.Errorf("template %q, record %d (%s %s): %w", templateLabel, i+1, rtype, r.Name, err)
 			}
@@ -729,7 +713,7 @@ func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, record
 // body that carries two RRSets with the same name and type, and templates
 // legitimately hold several rows for one RRSet (the built-in definitions have
 // two @ NS lines, one per nameserver) — ungrouped, the whole template was
-// rejected with a 422. Mirrors mergeBatchRRSets / groupBindRecords. The first
+// rejected with a 422. Mirrors dnsops.MergeRRSets / groupBindRecords. The first
 // row's TTL wins (getTemplateRecords returns rows in a deterministic ORDER
 // BY), and records that canonicalise to identical wire content are dropped:
 // PowerDNS also rejects duplicate records inside an RRSet.
@@ -749,7 +733,7 @@ func groupTemplateRRSets(rrsets []models.RRSet) []models.RRSet {
 		out = append(out, rr)
 	}
 	for i := range out {
-		out[i].Records = dedupRecordsByContent(out[i].Records)
+		out[i].Records = dnsops.DedupRecordsByContent(out[i].Records)
 	}
 	return out
 }
@@ -818,7 +802,7 @@ func parseTemplateRecordForm(r *http.Request, templateIDStr string) (models.Zone
 		return models.ZoneTemplateRecord{}, errInvalidTemplateID
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
-	rtype := canonicalRecordType(r.FormValue("type"))
+	rtype := dnsops.CanonicalRecordType(r.FormValue("type"))
 	content := strings.TrimSpace(r.FormValue("content"))
 
 	ttlStr := strings.TrimSpace(r.FormValue("ttl"))

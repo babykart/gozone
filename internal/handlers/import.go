@@ -38,9 +38,9 @@ import (
 //
 // Both modes fetch the pre-import zone state under the lock (the before-image)
 // and audit bounded before/after snapshots of the affected RRSets — capped at
-// auditSnapshotMaxSets entries and auditSnapshotMaxBytes bytes (see
-// rrsetsBeforeImage/rrsetsAfterImage in records.go), with any truncation noted
-// in the activity details.
+// 100 entries and 48 KiB per image (see dnsops.RRSetsBeforeImage /
+// dnsops.RRSetsAfterImage), with any truncation noted in the activity
+// details.
 func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 	zoneID := r.PathValue("zone_id")
 
@@ -104,10 +104,10 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// LUA records carry executable Lua evaluated by PowerDNS: only DNS
-	// administrators may import them. This direct path bypasses the dnsops
-	// service, so the gate runs here — before any PowerDNS call. The parsed
-	// RRSets are grouped by then, so the offending set is reported by
-	// name/type rather than by file line.
+	// administrators may import them. This early gate preserves the
+	// flow-specific 403 (naming the offending set by name/type, since the
+	// parsed RRSets are grouped by then) before any PowerDNS call; the
+	// dnsops service repeats the gate for defense-in-depth.
 	user := middleware.GetUser(r)
 	for _, rs := range rrsets {
 		if err := dnsops.RequireLuaRecordWriter(user, rs.Type); err != nil {
@@ -116,58 +116,16 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Parsing runs outside the lock; the fetch→merge→PATCH sequence itself is
-	// serialized against concurrent writers on the same zone (web
-	// create/update, batch, REST, MCP, imports on other instances). Without
-	// the lock, a create whose fetch→merge lands around this PATCH silently
-	// loses either the imported RRSet or the new record.
-	release, ok := h.lockZone(w, r, zoneID)
-	if !ok {
-		return
-	}
-	defer release()
-
-	// Both modes need the pre-import zone state: merge mode merges into it,
-	// and the audit trail snapshots it. A failure here aborts the import
-	// before any PATCH and before any audit row.
-	existing, err := h.PDNS.ListRecords(r.Context(), zoneID)
-	if err != nil {
-		h.renderInternalError(w, r, "Failed to fetch existing records", err)
-		return
-	}
-
-	oldValue, affected, shown := rrsetsBeforeImage(existing, rrsets)
-
+	// The write itself — zone authorization, the per-zone lock, the
+	// fetch→merge→PATCH sequence and the audit trail — lives in the dnsops
+	// service (ImportRecordsBatch), serialized against concurrent writers on
+	// the same zone (web create/update, batch, REST, MCP, imports on other
+	// instances). Without the lock, a create whose fetch→merge lands around
+	// this PATCH silently loses either the imported RRSet or the new record.
 	mode := r.FormValue("mode")
 	if mode != "replace" {
 		mode = "merge"
 	}
-
-	var patch []models.RRSet
-	if mode == "replace" {
-		// Historical REPLACE semantics, unchanged write shape: the parsed
-		// wire-form RRSets describe the complete desired state of every
-		// RRSet they touch.
-		patch = rrsets
-	} else {
-		patch, err = buildImportMergePatch(rrsets, existing)
-		if err != nil {
-			h.renderError(w, r, err.Error())
-			return
-		}
-	}
-
-	// Route every PowerDNS failure through renderInternalError so the raw
-	// upstream error text (which may quote SQL fragments or internal paths on a
-	// backend failure) never reaches the user; pdnsUserFacingStatus maps each
-	// sentinel to a fixed, category-level message and the cause is logged
-	// server-side.
-	if err := h.PDNS.CreateRecords(r.Context(), zoneID, patch); err != nil {
-		h.renderInternalError(w, r, "Failed to create records", err)
-		return
-	}
-
-	logger.Info("Zone imported", "zone", zoneID, "format", format, "mode", mode, "count", len(rrsets), "user", user.Username)
 
 	// A single summary entry instead of one activity_logs row per RRSet: a
 	// 10 MiB import can carry thousands of RRSets, and each row was its own
@@ -175,59 +133,33 @@ func (h *Handler) ImportZone(w http.ResponseWriter, r *http.Request) {
 	// whole application behind the loop and drowned the zone's activity view.
 	// The after-image snapshots the exact post-merge payload PowerDNS
 	// received, under the same bounds as the before-image.
-	recordCount := 0
-	for _, rs := range rrsets {
-		recordCount += len(rs.Records)
+	audit := dnsops.BatchAudit{
+		Action: "import_zone",
+		Details: func(existing, patch []models.RRSet) string {
+			recordCount := 0
+			for _, rs := range rrsets {
+				recordCount += len(rs.Records)
+			}
+			_, affected, shown := dnsops.RRSetsBeforeImage(existing, rrsets)
+			_, newShown := dnsops.RRSetsAfterImage(patch)
+			details := fmt.Sprintf("Imported %d RRSets (%d records) from %s zone file (%s mode)", len(rrsets), recordCount, strings.ToUpper(format), mode)
+			if shown < affected {
+				details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", shown, affected)
+			}
+			if newShown < len(patch) {
+				details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+			}
+			return details
+		},
 	}
-	newValue, newShown := rrsetsAfterImage(patch)
-	details := fmt.Sprintf("Imported %d RRSets (%d records) from %s zone file (%s mode)", len(rrsets), recordCount, strings.ToUpper(format), mode)
-	if shown < affected {
-		details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", shown, affected)
+	if err := h.Ops.ImportRecordsBatch(r.Context(), user, zoneID, rrsets, mode, audit); err != nil {
+		h.renderBatchServiceError(w, r, zoneID, err, "Failed to create records")
+		return
 	}
-	if newShown < len(patch) {
-		details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
-	}
-	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zoneID, Action: "import_zone", Details: details, OldValue: oldValue, NewValue: newValue}); err != nil {
-		logger.Error("failed to log import_zone activity", "zone_id", zoneID, "error", err)
-	}
+
+	logger.Info("Zone imported", "zone", zoneID, "format", format, "mode", mode, "count", len(rrsets), "user", user.Username)
 
 	zoneRedirect(w, r, zoneID, "")
-}
-
-// buildImportMergePatch merges the parsed (wire-form) import RRSets into the
-// existing zone state, exactly like BatchCreateRecords and ApplyTemplateToZone:
-// split embedded MX/SRV priorities back to the read form, merge under the
-// canonical RRSetKey, then a single final normalisation/dedup pass. On top of
-// the plain merge, an imported SOA whose name+type already exists in the zone
-// replaces the existing SOA RRSet — the zone file carries the authoritative
-// serial, so the old SOA record must never survive. When the imported SOA
-// carries no comments, the existing SOA comments are kept (a nil comment patch
-// would be omitted from the PATCH, but carrying them keeps the audit and the
-// sent state consistent).
-func buildImportMergePatch(rrsets, existing []models.RRSet) ([]models.RRSet, error) {
-	converted := splitEmbeddedPriorities(rrsets)
-	mergedMap, err := mergeBatchRRSets(converted, existing, true)
-	if err != nil {
-		return nil, err
-	}
-
-	for i := range rrsets {
-		if !strings.EqualFold(rrsets[i].Type, "SOA") {
-			continue
-		}
-		key := dnsops.RRSetKey(rrsets[i].Name, rrsets[i].Type)
-		clone := rrsets[i]
-		if clone.Comments == nil {
-			if prev := mergedMap[key]; prev != nil {
-				clone.Comments = prev.Comments
-			}
-		}
-		// Assigning unconditionally also covers a brand-new SOA: the merge
-		// already put the imported records at that key.
-		mergedMap[key] = &clone
-	}
-
-	return finalizeBatchRRSets(mergedMap, nil, true)
 }
 
 func detectFormat(filename string) string {
@@ -442,7 +374,7 @@ func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, e
 		// e.g. "10 20 5 5060 target") must not be silently re-embedded — that
 		// would drop a token from the wire content. Reject the line with the
 		// conflict message while the other lines still import.
-		if _, _, perr := prepareRecordContent(rec.rtype, rest, prio); perr != nil {
+		if _, _, perr := dnsops.PrepareRecordContent(rec.rtype, rest, prio); perr != nil {
 			skipped = append(skipped, skippedLine{Line: bl.text, Reason: perr.Error()})
 			continue
 		}
@@ -702,7 +634,7 @@ func parseBindLine(line, origin string, defaultTTL int) (bindRecord, error) {
 	// spellings (`WWW` vs `www`) group into ONE RRSet. Two REPLACE patches
 	// for the same case-insensitive RRSet would otherwise be sent in
 	// replace mode (422 or silent last-wins record loss). The CSV path
-	// already lowercases via normalizeRecordName; this aligns BIND with it.
+	// already lowercases via dnsops.NormalizeRecordName; this aligns BIND with it.
 	recName := dnsops.FoldName(resolveBindName(name, origin))
 
 	return bindRecord{
@@ -832,10 +764,10 @@ func groupBindRecords(raw []bindRecord) []models.RRSet {
 		for _, r := range recs {
 			// BIND data is already in wire format (priority embedded, TXT
 			// quoted). Extract the embedded priority first so
-			// prepareRecordContent re-embeds it correctly and applies
+			// dnsops.PrepareRecordContent re-embeds it correctly and applies
 			// FQDN-target / multi-FQDN-field trailing-dot normalization.
 			prio, rest, _ := models.SplitPriority(r.rtype, r.data)
-			normalized, _, _ := prepareRecordContent(r.rtype, rest, prio)
+			normalized, _, _ := dnsops.PrepareRecordContent(r.rtype, rest, prio)
 			records = append(records, models.RecordInfo{
 				Content:  normalized,
 				Disabled: false,
@@ -859,7 +791,7 @@ func groupBindRecords(raw []bindRecord) []models.RRSet {
 // zoneID resolves the record names:
 // relative names and the "@" apex shorthand are canonicalised against the
 // zone, exactly like the BIND path (resolveBindName) and the web/API write
-// paths (normalizeRecordName).
+// paths (dnsops.NormalizeRecordName).
 func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedLine, error) {
 	rows, err := reader.ReadAll()
 	if err != nil {
@@ -870,8 +802,8 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 	}
 
 	// zoneFold is the canonical zone apex every accepted record name must
-	// equal or sit under. normalizeRecordName keeps already-absolute names
-	// verbatim, so the in-zone check below is what stops an out-of-zone
+	// equal or sit under. dnsops.NormalizeRecordName keeps already-absolute
+	// names verbatim, so the in-zone check below is what stops an out-of-zone
 	// absolute name in the name column from reaching PowerDNS. The fold
 	// matches NormalizeRecordName's lowercasing.
 	zoneFold := strings.ToLower(zoneID)
@@ -964,7 +896,7 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 		// (trailing dot) is kept. The previous bare trailing-dot append
 		// turned "www" into the TLD "www." and "@" into "@.", which
 		// PowerDNS rejects — failing the whole PATCH.
-		name = normalizeRecordName(name, zoneID)
+		name = dnsops.NormalizeRecordName(name, zoneID)
 
 		// In-zone enforcement, same contract as the BIND path: an absolute
 		// name outside the zone is skipped with an out-of-zone reason rather
@@ -980,7 +912,7 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 		// priority divergence between embedded and column priority is
 		// reported as a skipped row (with the conflict message), like every
 		// other per-row validation failure — the remaining rows still import.
-		csvContent, csvPriority, perr := prepareRecordContent(rtype, content, priority)
+		csvContent, csvPriority, perr := dnsops.PrepareRecordContent(rtype, content, priority)
 		if perr != nil {
 			skipped = append(skipped, skippedLine{Line: strings.Join(row, ","), Reason: perr.Error()})
 			continue

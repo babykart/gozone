@@ -43,15 +43,7 @@ func (h *Handler) lockZone(w http.ResponseWriter, r *http.Request, zoneID string
 	return release, true
 }
 
-// lockZoneAPI acquires the zone lock for a JSON handler. On failure it writes
-// a JSON error — 409 for contention, 500 otherwise — and reports false.
-func (h *Handler) lockZoneAPI(w http.ResponseWriter, r *http.Request, zoneID string) (func(), bool) {
-	release, err := h.zoneLocks.Lock(r.Context(), zoneID)
-	if err != nil {
-		logger.Error("failed to acquire zone lock", "zone_id", zoneID, "error", err)
-		status, msg := zoneLockErrorResponse(err)
-		writeJSON(w, status, map[string]string{"error": msg})
-		return nil, false
-	}
-	return release, true
-}
+// (The JSON twin of lockZone used to live here; the bulk-delete flow — its
+// last caller — now takes the per-zone lock inside the dnsops service, and
+// writeBulkDeleteServiceError reproduces the same 409/500 JSON mapping from
+// the service's StageLock error.)
