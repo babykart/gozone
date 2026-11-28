@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1547,5 +1548,144 @@ func TestDeleteUser_InvalidUserID(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "Invalid user ID") {
 		t.Errorf("expected 'Invalid user ID' in the error page, got: %s", w.Body.String())
+	}
+}
+
+// TestCreateUser_FieldLengthLimit pins the 255-BYTE ceiling on the free-form
+// first_name/last_name fields of the create-user form: an oversized value
+// must be refused through the renderError path (HTTP 400) before any row or
+// audit entry is written, while values at or under the limit are stored
+// verbatim. The limit is BYTE-based (len), so 130 × 'é' (260 bytes) is
+// rejected even though it is only 130 runes, and 127 × 'é' (254 bytes) passes.
+func TestCreateUser_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		firstName string
+		lastName  string
+		wantOK    bool
+	}{
+		{"create_first_name_256_bytes", strings.Repeat("x", 256), "User", false},
+		{"create_last_name_256_bytes", "Updated", strings.Repeat("x", 256), false},
+		{"create_first_name_multibyte_260_bytes", strings.Repeat("é", 130), "User", false},
+		{"create_last_name_multibyte_260_bytes", "Updated", strings.Repeat("é", 130), false},
+		{"create_first_name_255_bytes_boundary", strings.Repeat("x", 255), "User", true},
+		{"create_last_name_255_bytes_boundary", "Updated", strings.Repeat("x", 255), true},
+		{"create_first_name_multibyte_254_bytes", strings.Repeat("é", 127), "User", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			admin := seedAdminUser(t, h)
+			ctx := context.WithValue(context.Background(), middleware.UserContextKey, admin)
+
+			form := url.Values{
+				"username":   {"newuser"},
+				"email":      {"new@example.com"},
+				"password":   {"testpass"},
+				"role":       {"user"},
+				"first_name": {tc.firstName},
+				"last_name":  {tc.lastName},
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/users/create", strings.NewReader(form.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = r.WithContext(ctx)
+			h.CreateUser(w, r)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				var count int
+				h.DB.QueryRow("SELECT COUNT(*) FROM users WHERE username='newuser'").Scan(&count)
+				if count != 0 {
+					t.Errorf("%s: no user row may be created for an oversized field, got %d", tc.name, count)
+				}
+				h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_user'").Scan(&count)
+				if count != 0 {
+					t.Errorf("%s: no create_user audit row may be written for an oversized field, got %d", tc.name, count)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			var firstName, lastName string
+			h.DB.QueryRow("SELECT first_name, last_name FROM users WHERE username='newuser'").Scan(&firstName, &lastName)
+			if firstName != tc.firstName || lastName != tc.lastName {
+				t.Errorf("%s: stored name = %q/%q, want the submitted values verbatim", tc.name, firstName, lastName)
+			}
+		})
+	}
+}
+
+// TestUpdateUser_FieldLengthLimit is the update twin of the create-user field
+// length limit: an oversized first_name/last_name must be refused with the
+// renderError 400 page and leave the stored values untouched, while in-limit
+// values are stored verbatim.
+func TestUpdateUser_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		firstName string
+		lastName  string
+		wantOK    bool
+	}{
+		{"update_first_name_256_bytes", strings.Repeat("x", 256), "User", false},
+		{"update_last_name_256_bytes", "Updated", strings.Repeat("x", 256), false},
+		{"update_first_name_multibyte_260_bytes", strings.Repeat("é", 130), "User", false},
+		{"update_last_name_multibyte_260_bytes", "Updated", strings.Repeat("é", 130), false},
+		{"update_first_name_255_bytes_boundary", strings.Repeat("x", 255), "User", true},
+		{"update_last_name_255_bytes_boundary", "Updated", strings.Repeat("x", 255), true},
+		{"update_first_name_multibyte_254_bytes", strings.Repeat("é", 127), "User", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			admin := seedAdminUser(t, h)
+			h.DB.Exec(
+				`INSERT INTO users (username, email, password_hash, first_name, last_name, role) VALUES (?, ?, ?, ?, ?, ?)`,
+				"user2", "user2@example.com", "hash", "OrigFirst", "OrigLast", "user",
+			)
+
+			ctx := context.WithValue(context.Background(), middleware.UserContextKey, admin)
+
+			form := url.Values{
+				"email":      {"user2@example.com"},
+				"first_name": {tc.firstName},
+				"last_name":  {tc.lastName},
+				"role":       {"user"},
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/users/2/update", strings.NewReader(form.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.SetPathValue("user_id", "2")
+			r = r.WithContext(ctx)
+			h.UpdateUser(w, r)
+
+			var firstName, lastName string
+			h.DB.QueryRow("SELECT first_name, last_name FROM users WHERE id=2").Scan(&firstName, &lastName)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				if firstName != "OrigFirst" || lastName != "OrigLast" {
+					t.Errorf("%s: stored name must stay unchanged after rejection, got %q/%q", tc.name, firstName, lastName)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			if firstName != tc.firstName || lastName != tc.lastName {
+				t.Errorf("%s: stored name = %q/%q, want the submitted values verbatim", tc.name, firstName, lastName)
+			}
+		})
 	}
 }

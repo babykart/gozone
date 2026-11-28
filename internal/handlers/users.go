@@ -173,6 +173,14 @@ func (h *Handler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		h.renderError(w, r, err.Error())
 		return
 	}
+	if err := validators.ValidateTextFieldLength("first name", firstName); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("last name", lastName); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
 	if err := validators.ValidateRole(role); err != nil {
 		h.renderError(w, r, "Invalid role: "+err.Error())
 		return
@@ -304,6 +312,14 @@ func (h *Handler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	if err := validators.ValidateEmail(email); err != nil {
 		h.renderError(w, r, "Invalid email: "+err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("first name", firstName); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("last name", lastName); err != nil {
+		h.renderError(w, r, err.Error())
 		return
 	}
 	if newPassword != "" {

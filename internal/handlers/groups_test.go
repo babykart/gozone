@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -2145,5 +2146,124 @@ func TestEditGroupPage_ZoneTotalReflectsStoredGrants(t *testing.T) {
 	}
 	if !strings.Contains(body, "gone.example.") {
 		t.Errorf("the page is read-only: the orphaned grant must still render, got: %s", body)
+	}
+}
+
+// TestCreateGroup_FieldLengthLimit pins the 255-BYTE ceiling on the free-form
+// name/description fields of the group-create form: an oversized value must
+// be refused through the renderError path (HTTP 400) before any zone_groups
+// row is written, while values at or under the limit are stored verbatim. The
+// limit is BYTE-based (len), so 130 × 'é' (260 bytes) is rejected even though
+// it is only 130 runes, and 127 × 'é' (254 bytes) passes.
+func TestCreateGroup_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		groupName   string
+		description string
+		wantOK      bool
+	}{
+		{"create_name_256_bytes", strings.Repeat("x", 256), "my description", false},
+		{"create_description_256_bytes", "test-group", strings.Repeat("x", 256), false},
+		{"create_name_multibyte_260_bytes", strings.Repeat("é", 130), "my description", false},
+		{"create_description_multibyte_260_bytes", "test-group", strings.Repeat("é", 130), false},
+		{"create_name_255_bytes_boundary", strings.Repeat("x", 255), "my description", true},
+		{"create_description_255_bytes_boundary", "test-group", strings.Repeat("x", 255), true},
+		{"create_name_multibyte_254_bytes", strings.Repeat("é", 127), "my description", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+			defer srv.Close()
+
+			user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+			form := url.Values{"name": {tc.groupName}, "description": {tc.description}}
+			w := httptest.NewRecorder()
+			r := withUserContext(httptest.NewRequest(http.MethodPost, "/groups/create", strings.NewReader(form.Encode())), user)
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			h.CreateGroup(w, r)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				var count int
+				h.DB.QueryRow("SELECT COUNT(*) FROM zone_groups").Scan(&count)
+				if count != 0 {
+					t.Errorf("%s: no zone_groups row may be created for an oversized field, got %d", tc.name, count)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			var name, description string
+			h.DB.QueryRow("SELECT name, description FROM zone_groups").Scan(&name, &description)
+			if name != tc.groupName || description != tc.description {
+				t.Errorf("%s: stored group = %q/%q, want the submitted values verbatim", tc.name, name, description)
+			}
+		})
+	}
+}
+
+// TestUpdateGroup_FieldLengthLimit is the update twin of the group field
+// length limit: an oversized name/description must be refused with the
+// renderError 400 page and leave the stored values untouched, while in-limit
+// values are stored verbatim.
+func TestUpdateGroup_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		groupName   string
+		description string
+		wantOK      bool
+	}{
+		{"update_name_256_bytes", strings.Repeat("x", 256), "new description", false},
+		{"update_description_256_bytes", "new-name", strings.Repeat("x", 256), false},
+		{"update_name_multibyte_260_bytes", strings.Repeat("é", 130), "new description", false},
+		{"update_description_multibyte_260_bytes", "new-name", strings.Repeat("é", 130), false},
+		{"update_name_255_bytes_boundary", strings.Repeat("x", 255), "new description", true},
+		{"update_description_255_bytes_boundary", "new-name", strings.Repeat("x", 255), true},
+		{"update_name_multibyte_254_bytes", strings.Repeat("é", 127), "new description", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+			defer srv.Close()
+
+			groupID := seedGroup(t, h, "original-name", "orig-description")
+
+			user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+			form := url.Values{"name": {tc.groupName}, "description": {tc.description}}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/groups/"+strconv.FormatInt(groupID, 10)+"/update", strings.NewReader(form.Encode()))
+			r.SetPathValue("group_id", strconv.FormatInt(groupID, 10))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = withUserContext(r, user)
+			h.UpdateGroup(w, r)
+
+			var name, description string
+			h.DB.QueryRow("SELECT name, description FROM zone_groups WHERE id = ?", groupID).Scan(&name, &description)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				if name != "original-name" || description != "orig-description" {
+					t.Errorf("%s: stored group must stay unchanged after rejection, got %q/%q", tc.name, name, description)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			if name != tc.groupName || description != tc.description {
+				t.Errorf("%s: stored group = %q/%q, want the submitted values verbatim", tc.name, name, description)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -1759,5 +1760,124 @@ func TestDeleteTemplateRecord_NotFound(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "Template record not found") {
 		t.Errorf("expected 'Template record not found' in the error page, got: %s", w.Body.String())
+	}
+}
+
+// TestCreateTemplate_FieldLengthLimit pins the 255-BYTE ceiling on the
+// free-form name/description fields of the template-create form: an oversized
+// value must be refused through the renderError path (HTTP 400) before any
+// zone_templates row is written, while values at or under the limit are
+// stored verbatim. The limit is BYTE-based (len), so 130 × 'é' (260 bytes) is
+// rejected even though it is only 130 runes, and 127 × 'é' (254 bytes) passes.
+func TestCreateTemplate_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		templateName string
+		description  string
+		wantOK       bool
+	}{
+		{"create_name_256_bytes", strings.Repeat("x", 256), "A web template", false},
+		{"create_description_256_bytes", "web-template", strings.Repeat("x", 256), false},
+		{"create_name_multibyte_260_bytes", strings.Repeat("é", 130), "A web template", false},
+		{"create_description_multibyte_260_bytes", "web-template", strings.Repeat("é", 130), false},
+		{"create_name_255_bytes_boundary", strings.Repeat("x", 255), "A web template", true},
+		{"create_description_255_bytes_boundary", "web-template", strings.Repeat("x", 255), true},
+		{"create_name_multibyte_254_bytes", strings.Repeat("é", 127), "A web template", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+			defer srv.Close()
+
+			user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+			form := url.Values{"name": {tc.templateName}, "description": {tc.description}}
+			w := httptest.NewRecorder()
+			r := withUserContext(httptest.NewRequest(http.MethodPost, "/templates/create", strings.NewReader(form.Encode())), user)
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			h.CreateTemplate(w, r)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				var count int
+				h.DB.QueryRow("SELECT COUNT(*) FROM zone_templates").Scan(&count)
+				if count != 0 {
+					t.Errorf("%s: no zone_templates row may be created for an oversized field, got %d", tc.name, count)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			var name, description string
+			h.DB.QueryRow("SELECT name, description FROM zone_templates").Scan(&name, &description)
+			if name != tc.templateName || description != tc.description {
+				t.Errorf("%s: stored template = %q/%q, want the submitted values verbatim", tc.name, name, description)
+			}
+		})
+	}
+}
+
+// TestUpdateTemplate_FieldLengthLimit is the update twin of the template
+// field length limit: an oversized name/description must be refused with the
+// renderError 400 page and leave the stored values untouched, while in-limit
+// values are stored verbatim.
+func TestUpdateTemplate_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		templateName string
+		description  string
+		wantOK       bool
+	}{
+		{"update_name_256_bytes", strings.Repeat("x", 256), "new desc", false},
+		{"update_description_256_bytes", "new-name", strings.Repeat("x", 256), false},
+		{"update_name_multibyte_260_bytes", strings.Repeat("é", 130), "new desc", false},
+		{"update_description_multibyte_260_bytes", "new-name", strings.Repeat("é", 130), false},
+		{"update_name_255_bytes_boundary", strings.Repeat("x", 255), "new desc", true},
+		{"update_description_255_bytes_boundary", "new-name", strings.Repeat("x", 255), true},
+		{"update_name_multibyte_254_bytes", strings.Repeat("é", 127), "new desc", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+			defer srv.Close()
+
+			templateID := seedTemplate(t, h, "old-name", "old-desc")
+
+			user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+			form := url.Values{"name": {tc.templateName}, "description": {tc.description}}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/templates/"+strconv.FormatInt(templateID, 10)+"/update", strings.NewReader(form.Encode()))
+			r.SetPathValue("template_id", strconv.FormatInt(templateID, 10))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = withUserContext(r, user)
+			h.UpdateTemplate(w, r)
+
+			var name, description string
+			h.DB.QueryRow("SELECT name, description FROM zone_templates WHERE id = ?", templateID).Scan(&name, &description)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d", tc.name, w.Code)
+				}
+				if name != "old-name" || description != "old-desc" {
+					t.Errorf("%s: stored template must stay unchanged after rejection, got %q/%q", tc.name, name, description)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("%s: expected 303 for an in-limit value, got %d (body: %s)", tc.name, w.Code, w.Body.String())
+			}
+			if name != tc.templateName || description != tc.description {
+				t.Errorf("%s: stored template = %q/%q, want the submitted values verbatim", tc.name, name, description)
+			}
+		})
 	}
 }

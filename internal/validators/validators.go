@@ -419,6 +419,27 @@ func ValidateEmail(email string) error {
 	return nil
 }
 
+// maxTextFieldBytes is the uniform upstream cap for free-form text fields
+// (names, descriptions, e-mail addresses written to users/api_keys/
+// zone_groups/zone_templates). 255 bytes always fits the VARCHAR(255)
+// columns on MySQL (utf8mb4 counts characters) and PostgreSQL regardless of
+// multi-byte content, and keeps TEXT columns (descriptions) away from the
+// 64 KiB strict-mode ceiling. A uniform product limit: one rule for every
+// free-form field, enforced before the database sees the value — SQLite
+// would store anything while the other dialects return an insert error.
+const maxTextFieldBytes = 255
+
+// ValidateTextFieldLength reports whether value fits within
+// maxTextFieldBytes. The unit is bytes, not runes (mirroring the password
+// max-length convention): a multi-byte value can be under the cap in
+// characters while over it in bytes.
+func ValidateTextFieldLength(field string, value string) error {
+	if len(value) > maxTextFieldBytes {
+		return fmt.Errorf("%s must not exceed %d bytes", field, maxTextFieldBytes)
+	}
+	return nil
+}
+
 // roleWhitelist is the set of roles recognised by GoZone. Kept in sync with
 // the user_create.html / user_edit.html role <select> options and
 // models.User.CanManageDNS.

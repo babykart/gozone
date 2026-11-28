@@ -129,6 +129,14 @@ func (h *Handler) CreateTemplate(w http.ResponseWriter, r *http.Request) {
 		h.renderError(w, r, "Template name is required")
 		return
 	}
+	if err := validators.ValidateTextFieldLength("template name", name); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("description", description); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
 
 	id, err := h.DB.ExecReturnID(r.Context(),
 		"INSERT INTO zone_templates (name, description) VALUES (?, ?)",
@@ -212,6 +220,14 @@ func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 
 	if name == "" {
 		h.renderError(w, r, "Template name is required")
+		return
+	}
+	if err := validators.ValidateTextFieldLength("template name", name); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("description", description); err != nil {
+		h.renderError(w, r, err.Error())
 		return
 	}
 

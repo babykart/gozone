@@ -16,6 +16,7 @@ import (
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
+	"github.com/babykart/gozone/internal/validators"
 )
 
 func hashAPIKey(rawKey string) string {
@@ -220,6 +221,10 @@ func (h *Handler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	description := strings.TrimSpace(r.FormValue("description"))
 	if description == "" {
 		description = "API Key"
+	}
+	if err := validators.ValidateTextFieldLength("description", description); err != nil {
+		h.renderError(w, r, err.Error())
+		return
 	}
 
 	expiryDays, err := parseAPIKeyExpiryDays(r.FormValue("expires_in"))

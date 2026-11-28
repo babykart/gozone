@@ -15,6 +15,7 @@ import (
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/middleware"
 	"github.com/babykart/gozone/internal/models"
+	"github.com/babykart/gozone/internal/validators"
 )
 
 type groupInfo struct {
@@ -150,6 +151,14 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 
 	if name == "" {
 		h.renderError(w, r, "Group name is required")
+		return
+	}
+	if err := validators.ValidateTextFieldLength("group name", name); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("description", description); err != nil {
+		h.renderError(w, r, err.Error())
 		return
 	}
 
@@ -447,6 +456,14 @@ func (h *Handler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 
 	if name == "" {
 		h.renderError(w, r, "Group name is required")
+		return
+	}
+	if err := validators.ValidateTextFieldLength("group name", name); err != nil {
+		h.renderError(w, r, err.Error())
+		return
+	}
+	if err := validators.ValidateTextFieldLength("description", description); err != nil {
+		h.renderError(w, r, err.Error())
 		return
 	}
 

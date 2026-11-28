@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -917,4 +918,65 @@ func countAPIKeys(t *testing.T, db *database.DB, userID int64) int {
 		t.Fatalf("count api keys: %v", err)
 	}
 	return n
+}
+
+// TestCreateAPIKey_FieldLengthLimit pins the 255-BYTE ceiling on the free-form
+// description field: an oversized description is refused through the
+// renderError path (HTTP 400) and no key row is inserted, while a description
+// at or under the limit is stored verbatim. The limit is BYTE-based (len), so
+// 130 × 'é' (260 bytes) is rejected even though it is only 130 runes.
+func TestCreateAPIKey_FieldLengthLimit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		description string
+		wantOK      bool
+	}{
+		{"description_256_bytes", strings.Repeat("x", 256), false},
+		{"description_multibyte_260_bytes", strings.Repeat("é", 130), false},
+		{"description_255_bytes_boundary", strings.Repeat("x", 255), true},
+		{"description_multibyte_254_bytes", strings.Repeat("é", 127), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+			user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+			ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+			form := url.Values{
+				"description": {tc.description},
+				"expires_in":  {"30"},
+				"scope":       {"api:write"},
+			}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/profile/api-keys/create", strings.NewReader(form.Encode()))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = r.WithContext(ctx)
+			h.CreateAPIKey(w, r)
+
+			if !tc.wantOK {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("%s: expected 400 (renderError path), got %d (redirect: %s)", tc.name, w.Code, w.Header().Get("Location"))
+				}
+				if got := countAPIKeys(t, h.DB, user.ID); got != 0 {
+					t.Errorf("%s: no api_keys row may be inserted for an oversized description, got %d", tc.name, got)
+				}
+				return
+			}
+
+			if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "flash=created") {
+				t.Fatalf("%s: expected 303 flash=created for an in-limit description, got %d -> %s", tc.name, w.Code, w.Header().Get("Location"))
+			}
+			var stored string
+			if err := h.DB.QueryRow("SELECT description FROM api_keys WHERE user_id = ?", user.ID).Scan(&stored); err != nil {
+				t.Fatalf("select description: %v", err)
+			}
+			if stored != tc.description {
+				t.Errorf("%s: stored description is %d bytes, want the submitted %d bytes verbatim", tc.name, len(stored), len(tc.description))
+			}
+		})
+	}
 }

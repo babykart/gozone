@@ -1008,3 +1008,38 @@ func TestValidateRecordContent_LUA(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateTextFieldLength pins the 255-BYTE ceiling on free-form text
+// fields: the limit counts bytes (len), not runes, so a multi-byte value can
+// be under the cap in characters while over it in bytes. The error message
+// must name the field and state the byte limit.
+func TestValidateTextFieldLength(t *testing.T) {
+	tests := []struct {
+		name    string
+		field   string
+		value   string
+		wantErr bool
+	}{
+		{"empty value is accepted", "first name", "", false},
+		{"255 ASCII bytes accepted", "first name", strings.Repeat("x", 255), false},
+		{"256 ASCII bytes rejected", "first name", strings.Repeat("x", 256), true},
+		{"127 multi-byte runes (254 bytes) accepted", "description", strings.Repeat("é", 127), false},
+		{"128 multi-byte runes (256 bytes) rejected", "description", strings.Repeat("é", 128), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTextFieldLength(tt.field, tt.value)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateTextFieldLength(%q, %d bytes) error = %v, wantErr = %v", tt.field, len(tt.value), err, tt.wantErr)
+			}
+			if tt.wantErr {
+				if !strings.Contains(err.Error(), tt.field) {
+					t.Errorf("error must name the field %q, got %q", tt.field, err)
+				}
+				if !strings.Contains(err.Error(), "must not exceed 255 bytes") {
+					t.Errorf("error must state the byte limit, got %q", err)
+				}
+			}
+		})
+	}
+}
