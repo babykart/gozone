@@ -47,16 +47,50 @@ func TestHTTPError_TypedSentinels(t *testing.T) {
 }
 
 func TestHTTPError_LuaUpdatesDisabled(t *testing.T) {
-	body := []byte(`{"error":"Undefined but needed argument: 'enable-lua-record-updates'"}`)
-	err := httpError(http.StatusInternalServerError, body)
-	if !errors.Is(err, ErrLuaUpdatesDisabled) {
-		t.Errorf("expected error to match ErrLuaUpdatesDisabled, got %v", err)
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr error
+	}{
+		// PowerDNS Auth >= 5.1 refuses LUA writes with HTTP 422 and a message
+		// that names the refusal without quoting the setting.
+		{"unprocessable lua refusal", http.StatusUnprocessableEntity, `{"error":"Update of Lua records is not allowed"}`, ErrLuaUpdatesDisabled},
+		{"unprocessable lua refusal with type prefix", http.StatusUnprocessableEntity, `{"error":"IN LUA: update of Lua records is not allowed"}`, ErrLuaUpdatesDisabled},
+		// Detection is status-agnostic: the same message under a 400 or a 500
+		// (without the setting name) is the same refusal.
+		{"bad request lua refusal", http.StatusBadRequest, `{"error":"Update of Lua records is not allowed"}`, ErrLuaUpdatesDisabled},
+		{"internal lua refusal without setting name", http.StatusInternalServerError, `{"error":"update of Lua records is not allowed"}`, ErrLuaUpdatesDisabled},
+		// Legacy shape: older builds answer 500 quoting the setting name.
+		{"internal setting name", http.StatusInternalServerError, `{"error":"Undefined but needed argument: 'enable-lua-record-updates'"}`, ErrLuaUpdatesDisabled},
+		// False-positive guards: a 422 whose message merely echoes the setting
+		// name (e.g. a record owner named after it) or carries the refusal
+		// phrase mid-message is an ordinary validation failure, not the LUA
+		// gate.
+		{"unprocessable echoed setting name stays validation", http.StatusUnprocessableEntity, `{"error":"RRset enable-lua-record-updates.example.com. IN A: invalid address"}`, ErrValidation},
+		{"unprocessable echoed setting name via Undefined argument stays validation", http.StatusUnprocessableEntity, `{"error":"Undefined but needed argument: 'enable-lua-record-updates'"}`, ErrValidation},
+		{"refusal phrase mid-message stays validation", http.StatusUnprocessableEntity, `{"error":"record 'lua records is not allowed'.static.test.com. rejected: bad owner"}`, ErrValidation},
+		// A plain 422 without either marker stays a validation error.
+		{"unprocessable plain", http.StatusUnprocessableEntity, `{"error":"Could not parse"}`, ErrValidation},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := httpError(tt.status, []byte(tt.body))
+			if !errors.Is(err, tt.wantErr) {
+				t.Errorf("expected error to match %v, got %v", tt.wantErr, err)
+			}
+			if tt.wantErr == ErrLuaUpdatesDisabled && errors.Is(err, ErrValidation) {
+				t.Errorf("LUA refusal must not also match ErrValidation: %v", err)
+			}
+		})
 	}
 
-	// A plain 500 without the magic string should stay a plain error.
-	err = httpError(http.StatusInternalServerError, []byte(`{"error":"database is down"}`))
-	if errors.Is(err, ErrLuaUpdatesDisabled) {
-		t.Errorf("expected plain 500 not to match ErrLuaUpdatesDisabled, got %v", err)
+	// A plain 500 without either marker should stay a plain error.
+	err := httpError(http.StatusInternalServerError, []byte(`{"error":"database is down"}`))
+	for _, sentinel := range []error{ErrNotFound, ErrValidation, ErrConflict, ErrUnauthorized, ErrLuaUpdatesDisabled} {
+		if errors.Is(err, sentinel) {
+			t.Errorf("expected plain 500 not to match %v, got %v", sentinel, err)
+		}
 	}
 }
 

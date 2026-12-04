@@ -29,8 +29,9 @@ var (
 	ErrUnauthorized = errors.New("unauthorized")
 
 	// ErrLuaUpdatesDisabled indicates that the PowerDNS server refused the
-	// operation because the enable-lua-record-updates configuration setting is
-	// not enabled (HTTP 500 with a specific message).
+	// operation because LUA record updates are disabled. PowerDNS Auth >= 5.1
+	// answers HTTP 422 with "Update of Lua records is not allowed"; older
+	// builds answered HTTP 500 quoting the enable-lua-record-updates setting.
 	ErrLuaUpdatesDisabled = errors.New("LUA record updates disabled")
 )
 
@@ -39,17 +40,32 @@ var (
 // of the sentinel errors above.
 //
 // The user-facing message is extracted from PowerDNS's JSON error body
-// ({"error": "..."}) so callers never paste raw JSON into a response (m46). The
-// raw body is still consulted for substring-based detection (e.g. the
-// enable-lua-record-updates marker).
+// ({"error": "..."}) so callers never paste raw JSON into a response (m46).
+// The LUA-write refusal is detected on that extracted message (anchored
+// suffix); the raw body is still consulted for the legacy 500 shape quoting
+// the enable-lua-record-updates setting.
 func httpError(status int, body []byte) error {
 	raw := string(body)
 	detail := extractErrorMessage(body)
 	if detail == "" {
 		detail = http.StatusText(status)
 	}
+	lower := strings.ToLower(raw)
 
 	switch {
+	// The LUA-write refusal is detected before the generic status branches so
+	// it is not swallowed by the 400/422 validation mapping. PowerDNS Auth
+	// >= 5.1 answers 422 with a message ending in "Update of Lua records is
+	// not allowed" (optionally prefixed with the offending query type, e.g.
+	// "IN LUA: ..."); anchoring on the message suffix avoids false positives
+	// where an unrelated validation error merely echoes record content
+	// containing the phrase. The legacy 500 shape quoting the
+	// enable-lua-record-updates setting keeps its raw-body substring check,
+	// gated to 500 so a 422 echoing a record owner named after the setting
+	// still classifies as validation.
+	case strings.HasSuffix(strings.ToLower(detail), "lua records is not allowed"),
+		status == http.StatusInternalServerError && strings.Contains(lower, "enable-lua-record-updates"):
+		return fmt.Errorf("%w: status %d: %s", ErrLuaUpdatesDisabled, status, detail)
 	case status == http.StatusNotFound:
 		return fmt.Errorf("%w: status %d: %s", ErrNotFound, status, detail)
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
@@ -58,8 +74,6 @@ func httpError(status int, body []byte) error {
 		return fmt.Errorf("%w: status %d: %s", ErrConflict, status, detail)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return fmt.Errorf("%w: status %d: %s", ErrUnauthorized, status, detail)
-	case status == http.StatusInternalServerError && strings.Contains(strings.ToLower(raw), "enable-lua-record-updates"):
-		return fmt.Errorf("%w: status %d: %s", ErrLuaUpdatesDisabled, status, detail)
 	default:
 		return fmt.Errorf("unexpected status %d: %s", status, detail)
 	}
