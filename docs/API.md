@@ -300,6 +300,14 @@ curl -X POST \
   -H "Content-Type: application/json" \
   -d '{"name":"1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0","type":"PTR","ttl":3600,"records":[{"content":"host6.example.com."}]}' \
   http://localhost:8080/api/v1/zones/0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa/records
+
+# LUA record (dynamic answer computed by PowerDNS Lua) — wire form is "[scope] <QTYPE> \"script\"",
+# so the script's double quotes are JSON-escaped; a script without quotes is quoted whole by GoZone
+curl -X POST \
+  -H "X-API-Key: gozone_yourkey" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"*.8.0.1.example.com.","type":"LUA","ttl":3600,"records":[{"content":"PTR \"createReverse6('%33%.static.example.com.')\""}]}' \
+  http://localhost:8080/api/v1/zones/example.com/records
 ```
 
 > **POST appends, PUT replaces.** `POST /records` **merges** the supplied record(s) into any existing RRSet with the same `name` + `type`: sibling records already present are preserved, and the new ones are appended. This matches the web UI's "Add record" flow and the REST convention `POST = create/append`. To **replace** an entire RRSet (discarding its existing records), use `PUT /records`, which sends a PowerDNS `REPLACE`. Because POST reads the current RRSet before writing, adding a record to a busy RRSet is not atomic against a concurrent writer — for deterministic results use GET → modify → PUT.
@@ -320,7 +328,7 @@ curl -X POST \
 
 For SRV records the content must be the bare `weight port target` form: if it embeds a leading priority, that value must equal `records[].priority`, otherwise the write is rejected with `400 VALIDATION_ERROR`.
 
-> **LUA records.** A LUA record's content is executable Lua evaluated by the PowerDNS process, so two extra rules apply. PowerDNS must have LUA records enabled — the global `enable-lua-records` setting or the `ENABLE-LUA-RECORDS` zone metadata — otherwise the write fails upstream. And in GoZone only DNS administrators (admins and operators) may create, edit, delete or import LUA records: a group-granted zone user is refused on every write path — HTTP `403` on the REST API and the web UI, a `FORBIDDEN` MCP error — even for a zone they can otherwise manage.
+> **LUA records.** A LUA record's content is executable Lua evaluated by the PowerDNS process, so two extra rules apply. PowerDNS must have LUA records enabled — the global `enable-lua-records` setting or the `ENABLE-LUA-RECORDS` zone metadata — otherwise the write fails upstream. On PowerDNS Auth 5.1+ the API additionally refuses LUA writes unless `enable-lua-record-updates=yes` is set in `pdns.conf` (GoZone surfaces that refusal as `400 LUA_UPDATES_DISABLED`). And in GoZone only DNS administrators (admins and operators) may create, edit, delete or import LUA records: a group-granted zone user is refused on every write path — HTTP `403` on the REST API and the web UI, a `FORBIDDEN` MCP error — even for a zone they can otherwise manage.
 
 The `comments` array is omitted from the PATCH payload when left empty or absent, which tells PowerDNS to keep the RRSet's existing comments untouched. When provided, it *replaces* the entire comment list for the RRSet (PowerDNS `comments` semantics), so include every comment you want to keep. Every comment item carries an `account` field — PowerDNS rejects items missing the key on PATCH — emitted as `""` when no account was set; `modified_at` stays optional and PowerDNS fills in the server-side default when omitted.
 
