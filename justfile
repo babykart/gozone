@@ -85,7 +85,7 @@ docker-down:
 # Auto generate the next release
 auto-gen-rel:
     #!/usr/bin/env sh
-    _TAG=v$({{ require("git-cliff") }} --bumped-version)
+    _TAG=$({{ require("git-cliff") }} --bumped-version)
     {{ require("git-cliff") }} --unreleased --tag ${_TAG} -o
     {{ require("git") }} commit -a -s -S -m "chore(release): prepare for ${_TAG}"
     {{ require("git") }} tag -s ${_TAG} -m "${_TAG}"
