@@ -86,7 +86,7 @@ An explicitly passed `--config` path must exist: a typo fails startup with an ac
 |-----------|---------------------|---------|
 | `database.driver` | `GOZONE_DB_DRIVER` | `sqlite3` |
 | `database.dsn` | `GOZONE_DB_DSN` | `./data/gozone.db` |
-| `database.max_open_conns` | `GOZONE_DB_MAX_OPEN_CONNS` | `25` (per pool) |
+| `database.max_open_conns` | `GOZONE_DB_MAX_OPEN_CONNS` | `25` (per pool; on network drivers must be `0` or ≥ 2 — `1` is refused at startup) |
 
 Supported drivers: `sqlite3`, `mysql`, `postgres`. Database passwords in DSNs are automatically redacted in logs.
 

@@ -55,7 +55,7 @@ server:
 database:
   driver: "sqlite3"
   dsn: "./data/gozone.db"
-  # max_open_conns: 25  # per pool; network DBs open two pools per replica
+  # max_open_conns: 25  # per pool; network DBs open two pools per replica; network drivers accept 0 (dialect default) or >= 2 — 1 is refused at startup (the migration lock pins one pool connection)
 
 powerdns:
   api_url: "http://localhost:8081"

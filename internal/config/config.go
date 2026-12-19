@@ -245,7 +245,9 @@ type DatabaseConfig struct {
 	// the dialect default (25 for mysql/postgres, 1 for sqlite3). Negative
 	// values are rejected at load, as is a non-zero value paired with the
 	// sqlite3 driver in the config file: SQLite's single-connection pool is
-	// a documented correctness design, not a tuning knob.
+	// a documented correctness design, not a tuning knob. On network drivers,
+	// 1 is also rejected at load because the migration lock pins one pool
+	// connection; 0 keeps the dialect default.
 	MaxOpenConns int `yaml:"max_open_conns"`
 }
 
@@ -816,6 +818,18 @@ func (cfg *Config) validate() error {
 
 	if cfg.Database.MaxOpenConns < 0 {
 		return fmt.Errorf("invalid database.max_open_conns %d: must be non-negative (0 uses the dialect default)", cfg.Database.MaxOpenConns)
+	}
+
+	// A single-connection pool cannot run the migration phase on network
+	// databases: the migration lock pins one pool connection for the whole
+	// run, so the next startup query would wait forever on the exhausted
+	// pool (no timeout, no log). SQLite is exempt — its dialect pins the
+	// single-connection pool by design and its migration lock is a no-op.
+	switch cfg.Database.Driver {
+	case "mysql", "mariadb", "postgres", "postgresql":
+		if cfg.Database.MaxOpenConns == 1 {
+			return fmt.Errorf("invalid database.max_open_conns 1 for driver %q: the migration lock pins one pool connection, so the next startup query would block forever; use 0 (the dialect default, 25) or at least 2", cfg.Database.Driver)
+		}
 	}
 
 	if cfg.Activity.RetentionDays < 0 {

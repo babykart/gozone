@@ -2027,3 +2027,86 @@ oidc:
 		}
 	})
 }
+
+// TestValidate_MaxOpenConnsSingleConnectionNetworkDriver pins the startup-
+// deadlock guard for network databases: database.max_open_conns=1 leaves only
+// one pool connection, which (*DB).migrate() pins for the migration lock while
+// its next query waits forever on the same pool. Validation must reject 1 for
+// mysql/mariadb/postgres/postgresql with an actionable remedy, while keeping 0
+// (dialect default, 25) and >=2 valid.
+func TestValidate_MaxOpenConnsSingleConnectionNetworkDriver(t *testing.T) {
+	base := func() *Config {
+		cfg := DefaultConfig()
+		cfg.Server.SecretKey = strings.Repeat("k", 64)
+		return cfg
+	}
+
+	tests := []struct {
+		name         string
+		driver       string
+		maxOpenConns int
+		wantErr      bool
+	}{
+		{"mysql single connection rejected", "mysql", 1, true},
+		{"mariadb single connection rejected", "mariadb", 1, true},
+		{"postgres single connection rejected", "postgres", 1, true},
+		{"postgresql single connection rejected", "postgresql", 1, true},
+		{"sqlite3 single connection accepted", "sqlite3", 1, false},
+		{"mysql zero uses dialect default", "mysql", 0, false},
+		{"mysql two connections accepted", "mysql", 2, false},
+		{"postgres dialect default accepted", "postgres", 25, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Database.Driver = tt.driver
+			cfg.Database.MaxOpenConns = tt.maxOpenConns
+
+			err := cfg.validate()
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("validate() must accept driver %q with max_open_conns=%d: %v", tt.driver, tt.maxOpenConns, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validate() must reject driver %q with max_open_conns=%d: the migration lock pins one pool connection, so the next startup query blocks forever (got nil)", tt.driver, tt.maxOpenConns)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, "max_open_conns") {
+				t.Errorf("error must name max_open_conns, got: %v", err)
+			}
+			if !strings.Contains(msg, tt.driver) {
+				t.Errorf("error must name driver %q, got: %v", tt.driver, err)
+			}
+			if !strings.Contains(msg, "at least 2") {
+				t.Errorf("error must state the remedy (use 0 for the dialect default or at least 2), got: %v", err)
+			}
+		})
+	}
+}
+
+// TestLoad_EnvMaxOpenConnsOneRejectedForNetworkDriver drives the same guard
+// through the operator-facing environment path: a config file selects mysql
+// without a max_open_conns key, and GOZONE_DB_MAX_OPEN_CONNS=1 must fail Load
+// instead of booting into the single-connection migration deadlock.
+func TestLoad_EnvMaxOpenConnsOneRejectedForNetworkDriver(t *testing.T) {
+	content := fmt.Sprintf(`
+server:
+  secret_key: %q
+database:
+  driver: mysql
+  dsn: "user:pass@tcp(127.0.0.1:3306)/gozone"
+`, strings.Repeat("k", 64))
+	path := writeTempConfig(t, content)
+
+	t.Setenv("GOZONE_DB_MAX_OPEN_CONNS", "1")
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load must reject GOZONE_DB_MAX_OPEN_CONNS=1 for driver \"mysql\": the migration lock pins one pool connection, so startup would block forever (got nil error)")
+	}
+	if !strings.Contains(err.Error(), "max_open_conns") {
+		t.Errorf("error must name max_open_conns, got: %v", err)
+	}
+}
