@@ -735,6 +735,65 @@ www IN A 5.6.7.8`
 	}
 }
 
+// TestImportZone_ReplaceModeDeduplicatesDuplicateLines pins the replace mode
+// dedup contract end-to-end for both upload formats: repeated BIND lines or
+// repeated CSV rows within one RRSet collapse to their first occurrence
+// instead of sending duplicate records to PowerDNS (which rejects them).
+func TestImportZone_ReplaceModeDeduplicatesDuplicateLines(t *testing.T) {
+	t.Parallel()
+	existing := []models.RRSet{
+		{
+			Name: "www.example.com.", Type: "A", TTL: 300,
+			Records: []models.RecordInfo{{Content: "1.2.3.4", Disabled: false}},
+		},
+	}
+
+	t.Run("bind", func(t *testing.T) {
+		var patched []models.RRSet
+		h, srv := newTestHandlerWithPDNS(t, importCaptureMock(t, existing, &patched))
+		defer srv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+		bindContent := `$ORIGIN example.com.
+$TTL 3600
+www IN A 5.6.7.8
+www IN A 5.6.7.8
+www IN A 9.9.9.9`
+
+		w := postImport(t, h, "example.com.", importBody("test.zone", "text/plain", bindContent, "replace"))
+		assertImportRedirect(t, w)
+
+		www := findPatchedRRSet(patched, "www.example.com.", "A")
+		if www == nil {
+			t.Fatalf("PATCH carries no www/A RRSet: %+v", patched)
+		}
+		assertRecordContents(t, www, []string{"5.6.7.8", "9.9.9.9"})
+	})
+
+	t.Run("csv", func(t *testing.T) {
+		var patched []models.RRSet
+		h, srv := newTestHandlerWithPDNS(t, importCaptureMock(t, existing, &patched))
+		defer srv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+		csvContent := "name,type,ttl,content\n" +
+			"www.example.com.,A,3600,5.6.7.8\n" +
+			"www.example.com.,A,3600,5.6.7.8\n" +
+			"www.example.com.,A,3600,9.9.9.9"
+
+		w := postImport(t, h, "example.com.", importBody("test.csv", "text/csv", csvContent, "replace"))
+		assertImportRedirect(t, w)
+
+		www := findPatchedRRSet(patched, "www.example.com.", "A")
+		if www == nil {
+			t.Fatalf("PATCH carries no www/A RRSet: %+v", patched)
+		}
+		assertRecordContents(t, www, []string{"5.6.7.8", "9.9.9.9"})
+	})
+}
+
 // TestImportZone_SOASingletonMerge pins the SOA overlay contract of merge
 // mode: the imported SOA fully replaces the existing SOA RRSet (exactly one
 // SOA record survives, with the imported serial and TTL), while a nil
