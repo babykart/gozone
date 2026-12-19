@@ -212,7 +212,11 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 	gate.mu.Lock()
 	defer t.releaseGate(sessionID, gate)
 
+	// Read under mu: the gate only serializes one session, while other
+	// sessions' goroutines mutate the cache map concurrently.
+	t.mu.Lock()
 	e, ok := t.cache[sessionID]
+	t.mu.Unlock()
 	if !ok {
 		allowed := true
 		e, allowed = t.loadOrSeed(ctx, sessionID, iat, now)

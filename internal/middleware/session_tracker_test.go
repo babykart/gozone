@@ -1161,6 +1161,61 @@ func TestSessionTracker_ConcurrentTouchesRaceFree(t *testing.T) {
 	}
 }
 
+// TestSessionTracker_TouchDistinctSessionsRaceFree guards the cache map read in
+// Touch: t.mu must be held when reading t.cache because the per-session gate
+// only serializes requests for the SAME session. When goroutines Touch distinct
+// sessions concurrently, one goroutine's cache miss writes t.cache under t.mu
+// while another goroutine's cache hit reads t.cache — without t.mu that is a
+// data race and can crash the process with "fatal error: concurrent map read
+// and map write". Run with -race to verify.
+func TestSessionTracker_TouchDistinctSessionsRaceFree(t *testing.T) {
+	db := newTestAuthDB(t)
+	tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour})
+	// In-memory store hooks keep the loop tight on cache access instead of
+	// serializing every goroutine behind SQLite's single connection, so the
+	// race detector reliably observes concurrent cross-session map access.
+	store := newFakeSessionStore(db)
+	store.getFn = func(context.Context, string) (database.SessionLifetime, bool, error) {
+		return database.SessionLifetime{}, false, nil
+	}
+	store.insertFn = func(context.Context, string, time.Time, time.Time, time.Time) error {
+		return nil
+	}
+	tr.store = store
+	defer tr.Close()
+	ctx := context.Background()
+	iat := time.Now().UTC().Add(-time.Minute)
+	t0 := iat.Add(time.Minute)
+
+	const goroutines = 8
+	const sessionsPerGoroutine = 32
+	const touchesPerSession = 3
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errCh := make(chan string, goroutines*sessionsPerGoroutine*touchesPerSession)
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < sessionsPerGoroutine; i++ {
+				sid := fmt.Sprintf("race-%d-%d", g, i)
+				for k := 0; k < touchesPerSession; k++ {
+					if !tr.Touch(ctx, sid, iat, t0.Add(time.Duration(k)*time.Second)) {
+						errCh <- fmt.Sprintf("fresh session %s denied", sid)
+					}
+				}
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Error(e)
+	}
+}
+
 // TestSessionTracker_MaintenanceTickDoesNotDeadlock guards the v1.3.0
 // regression: the cleanup pass once took t.mu and then called evictIdleGates,
 // which locks the same non-reentrant mutex — the tick goroutine stayed blocked
