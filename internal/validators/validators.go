@@ -743,36 +743,73 @@ func ValidateRecordContent(recordType, content string) error {
 		return nil
 	case "NAPTR":
 		// RFC 3403: <order> <pref> <flags> <service> <regexp> <replacement>.
-		parts := strings.Fields(content)
-		if len(parts) != 6 {
+		// Quote-aware tokenization: flags, service and regexp are
+		// character-strings the codec quotes on the wire (a quoted regexp
+		// containing spaces counts as one field, and any of the three may be
+		// an empty "" string), and the replacement may be the root label ".".
+		tokens, quoted, err := splitQuotedTokensFlagged(content, true)
+		if err != nil {
+			return fmt.Errorf("NAPTR content: %w", err)
+		}
+		if len(tokens) != 6 {
 			return fmt.Errorf("NAPTR content must have exactly 6 fields: order preference flags service regexp replacement")
 		}
-		if err := validateUintField(parts[0], "NAPTR order", 16); err != nil {
+		// Quoting is only valid in the character-string positions (flags,
+		// service, regexp); a quoted value in a numeric or domain-name
+		// position would keep its quotes through normalization and corrupt
+		// the wire form.
+		for _, idx := range []int{0, 1, 5} {
+			if quoted[idx] {
+				name := "NAPTR order"
+				if idx == 1 {
+					name = "NAPTR preference"
+				} else if idx == 5 {
+					name = "NAPTR replacement"
+				}
+				return fmt.Errorf("%s must not be quoted", name)
+			}
+		}
+		if err := validateUintField(tokens[0], "NAPTR order", 16); err != nil {
 			return err
 		}
-		if err := validateUintField(parts[1], "NAPTR preference", 16); err != nil {
+		if err := validateUintField(tokens[1], "NAPTR preference", 16); err != nil {
 			return err
 		}
 		// The replacement may be the root label "." — the standard ENUM/SIP
 		// form when the regexp field already carries the complete
 		// substitution and no target name is needed.
-		if err := validateDomainTarget(parts[5]); err != nil {
+		if err := validateDomainTarget(tokens[5]); err != nil {
 			return fmt.Errorf("NAPTR replacement: %w", err)
 		}
 		return nil
 	case "URI":
-		// RFC 7553: <priority> <weight> <target>.
-		parts := strings.Fields(content)
-		if len(parts) < 3 {
-			return fmt.Errorf("URI content must have at least 3 fields: priority weight target")
+		// RFC 7553: <priority> <weight> <target>. Quote-aware tokenization:
+		// the target may be a quoted string containing spaces, and extra
+		// unquoted tokens (or unclosed quotes) are rejected here instead of
+		// being silently re-tokenized by the codec into a malformed record.
+		tokens, quoted, err := splitQuotedTokensFlagged(content, false)
+		if err != nil {
+			return fmt.Errorf("URI content: %w", err)
 		}
-		if err := validateUintField(parts[0], "URI priority", 16); err != nil {
+		if len(tokens) != 3 {
+			return fmt.Errorf("URI content must have exactly 3 fields: priority weight target")
+		}
+		// Only the target is a character-string; quoting the numeric fields
+		// would keep the quotes through normalization and corrupt the wire
+		// form.
+		if quoted[0] {
+			return fmt.Errorf("URI priority must not be quoted")
+		}
+		if quoted[1] {
+			return fmt.Errorf("URI weight must not be quoted")
+		}
+		if err := validateUintField(tokens[0], "URI priority", 16); err != nil {
 			return err
 		}
-		if err := validateUintField(parts[1], "URI weight", 16); err != nil {
+		if err := validateUintField(tokens[1], "URI weight", 16); err != nil {
 			return err
 		}
-		if strings.Trim(strings.Join(parts[2:], " "), `"`) == "" {
+		if strings.TrimSpace(tokens[2]) == "" {
 			return fmt.Errorf("URI target must not be empty")
 		}
 		return nil
@@ -996,9 +1033,9 @@ func ValidateRecordTTL(ttl int) error {
 // splitLUARawTokens splits content into tokens separated by spaces AND tabs,
 // PRESERVING the surrounding double quotes of quoted strings, so callers that
 // must tell a quoted string from a bare token (the LUA grammar) can. It is
-// the shared tokenizer: splitQuotedTokens is a thin adapter that strips the
-// quotes for its legacy CAA/HINFO callers. A token is either a bare run or a
-// double-quoted string. Escape handling mirrors the wire codec in
+// the shared strict tokenizer: splitQuotedTokens is a thin adapter that strips
+// the quotes for its legacy CAA/HINFO callers. A token is either a bare run or
+// a double-quoted string. Escape handling mirrors the wire codec in
 // internal/models/recordtype.go (splitQuotedFields/quoteFieldIfNeeded):
 // backslash escapes the next byte ONLY inside a quoted string (\" is an
 // escaped literal quote, \\ a literal backslash); in a bare run a backslash
@@ -1006,9 +1043,17 @@ func ValidateRecordTTL(ttl int) error {
 // for a separator would otherwise validate here but split into two fields at
 // the wire codec, producing content PowerDNS can reject. Malformed quoting —
 // an unterminated quote, a quote glued inside or onto a bare token, a
-// non-whitespace byte glued after a closing quote, or an empty quoted
-// string — is an error rather than a silent re-tokenization.
+// non-whitespace byte glued after a closing quote, or (unless allowEmpty is
+// set on scanQuotedTokens) an empty quoted string — is an error rather than a
+// silent re-tokenization.
 func splitLUARawTokens(content string) ([]string, error) {
+	return scanQuotedTokens(content, false)
+}
+
+// scanQuotedTokens owns the scanning and error semantics shared by
+// splitLUARawTokens and splitQuotedTokens. When allowEmpty is true, an empty
+// quoted string ("") is kept as an empty token; when false it is an error.
+func scanQuotedTokens(content string, allowEmpty bool) ([]string, error) {
 	var tokens []string
 	i := 0
 	for i < len(content) {
@@ -1033,7 +1078,7 @@ func splitLUARawTokens(content string) ([]string, error) {
 			if !closed {
 				return nil, fmt.Errorf("unterminated quoted string")
 			}
-			if i-start == 2 {
+			if !allowEmpty && i-start == 2 {
 				return nil, fmt.Errorf("quoted string must not be empty")
 			}
 			if i < len(content) && content[i] != ' ' && content[i] != '\t' {
@@ -1057,23 +1102,44 @@ func splitLUARawTokens(content string) ([]string, error) {
 // splitQuotedTokens splits content into tokens separated by spaces AND tabs,
 // returning the CONTENT of each double-quoted string with its surrounding
 // quotes stripped (escaped bytes inside are kept verbatim). It is an adapter
-// over splitLUARawTokens, which owns the scanning and error semantics.
+// over scanQuotedTokens in strict mode (empty quoted strings are rejected).
 func splitQuotedTokens(content string) ([]string, error) {
-	raw, err := splitLUARawTokens(content)
+	return splitQuotedTokensAllowEmpty(content, false)
+}
+
+// splitQuotedTokensAllowEmpty is splitQuotedTokens with control over empty
+// quoted strings. NAPTR passes allowEmpty=true because RFC 3403 flags,
+// service and regexp are character-strings that are routinely empty (e.g.
+// `100 10 "s" "SIP+D2U" "" repl.example.com.`).
+func splitQuotedTokensAllowEmpty(content string, allowEmpty bool) ([]string, error) {
+	tokens, _, err := splitQuotedTokensFlagged(content, allowEmpty)
+	return tokens, err
+}
+
+// splitQuotedTokensFlagged also reports whether each token was a quoted
+// string, so callers can reject quoting in positions that are not
+// character-strings (numeric fields and domain names must stay bare — a
+// quoted value there would survive normalization and corrupt the wire
+// form). The scanner guarantees a bare token never carries quotes, and a
+// quoted string always arrives quote-bracketed, so the flag is exact.
+func splitQuotedTokensFlagged(content string, allowEmpty bool) ([]string, []bool, error) {
+	raw, err := scanQuotedTokens(content, allowEmpty)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tokens := make([]string, len(raw))
+	quoted := make([]bool, len(raw))
 	for i, tok := range raw {
 		// A bare token can never start or end with a quote (the scanner
 		// errors on quotes inside or glued onto bare runs), so a token
 		// bracketed by quotes is exactly one quoted string.
 		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
 			tok = tok[1 : len(tok)-1]
+			quoted[i] = true
 		}
 		tokens[i] = tok
 	}
-	return tokens, nil
+	return tokens, quoted, nil
 }
 
 // validateLUAContent checks the PowerDNS LUA record grammar:

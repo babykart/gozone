@@ -145,7 +145,12 @@ func PrepareRecordContent(recordType, content string, priority int) (string, int
 		return models.QuoteContent(recordType, content), priority, nil
 	case models.TypeIsFQDNTarget(recordType):
 		// CNAME/NS/PTR/ALIAS/DNAME/AFSDB/NAPTR: the entire content or the
-		// last space-separated field is a DNS name target.
+		// last space-separated field is a DNS name target. NAPTR also has
+		// quoted character-strings (flags/service/regexp), so quote those
+		// fields first before dotting the replacement.
+		if models.TypeHasQuotedFields(recordType) {
+			content = models.QuoteContentFields(content, models.QuotedFieldIndices(recordType))
+		}
 		return models.EnsureTrailingDot(content), priority, nil
 	case models.TypeHasFQDNFields(recordType):
 		// SOA/RP/MINFO/NSEC: specific fields are FQDNs but not in the last

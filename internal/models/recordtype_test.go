@@ -392,9 +392,9 @@ func TestEmbeddedPriority(t *testing.T) {
 }
 
 // TestQuoteContentFields pins the per-field wire quoting for CAA (value),
-// HINFO (cpu/os) and URI (target): a bare field is escaped and wrapped, an
-// already-quoted field — possibly containing spaces — passes through
-// untouched, and out-of-range indices are skipped.
+// HINFO (cpu/os), URI (target) and NAPTR (flags/service/regexp): a bare field
+// is escaped and wrapped, an already-quoted field — possibly containing
+// spaces — passes through untouched, and out-of-range indices are skipped.
 func TestQuoteContentFields(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -408,6 +408,10 @@ func TestQuoteContentFields(t *testing.T) {
 		{"HINFO already quoted", `"Intel Xeon" "Linux 6.1"`, []int{0, 1}, `"Intel Xeon" "Linux 6.1"`},
 		{"URI bare target", "10 1 https://example.com/", []int{2}, `10 1 "https://example.com/"`},
 		{"URI quoted target", `10 1 "https://example.com/path with space"`, []int{2}, `10 1 "https://example.com/path with space"`},
+		{"NAPTR bare flags service regexp", "100 10 s SIP+D2U /^x$/y/ repl.example.com.", []int{2, 3, 4}, `100 10 "s" "SIP+D2U" "/^x$/y/" repl.example.com.`},
+		{"NAPTR quoted regexp with spaces", `100 10 s SIP+D2U "/^x$ y/" repl.example.com.`, []int{2, 3, 4}, `100 10 "s" "SIP+D2U" "/^x$ y/" repl.example.com.`},
+		{"NAPTR already quoted with empty regexp", `100 10 "su" "SIP+D2U" "" repl.example.com.`, []int{2, 3, 4}, `100 10 "su" "SIP+D2U" "" repl.example.com.`},
+		{"NAPTR bare fields with empty quoted regexp", `100 10 s SIP+D2U "" .`, []int{2, 3, 4}, `100 10 "s" "SIP+D2U" "" .`},
 		{"escapes inside bare field", `0 issue val"ue\1`, []int{2}, `0 issue "val\"ue\\1"`},
 		{"out-of-range index skipped", "10 1", []int{2}, "10 1"},
 		{"no indices", "anything", nil, "anything"},
@@ -419,8 +423,11 @@ func TestQuoteContentFields(t *testing.T) {
 			}
 		})
 	}
-	if !TypeHasQuotedFields("CAA") || !TypeHasQuotedFields("HINFO") || !TypeHasQuotedFields("URI") {
-		t.Error("CAA, HINFO and URI must declare quoted fields")
+	if !TypeHasQuotedFields("CAA") || !TypeHasQuotedFields("HINFO") || !TypeHasQuotedFields("URI") || !TypeHasQuotedFields("NAPTR") {
+		t.Error("CAA, HINFO, URI and NAPTR must declare quoted fields")
+	}
+	if got := QuotedFieldIndices("NAPTR"); len(got) != 3 || got[0] != 2 || got[1] != 3 || got[2] != 4 {
+		t.Errorf("QuotedFieldIndices(NAPTR) = %v, want [2 3 4]", got)
 	}
 	if TypeHasQuotedFields("TXT") || TypeHasQuotedFields("A") {
 		t.Error("TXT (whole-content quoting) and A must not declare per-field quoting")

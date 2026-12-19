@@ -40,8 +40,9 @@ type recordTypeSpec struct {
 	// quotedFieldIndices lists the zero-based indices of space-separated
 	// fields that are character-strings PowerDNS requires wrapped in double
 	// quotes in its wire format: the CAA value (field 2, RFC 8659), the
-	// HINFO cpu/os (fields 0 and 1, RFC 1035) and the URI target (field 2,
-	// RFC 7553). Quoting is applied via QuoteContentFields, which is
+	// HINFO cpu/os (fields 0 and 1, RFC 1035), the URI target (field 2,
+	// RFC 7553) and the NAPTR flags/service/regexp (fields 2, 3 and 4,
+	// RFC 3403). Quoting is applied via QuoteContentFields, which is
 	// quote-aware so a value already quoted — possibly containing spaces —
 	// survives untouched.
 	quotedFieldIndices []int
@@ -62,7 +63,7 @@ var recordTypeSpecs = map[string]recordTypeSpec{
 	"PTR":   {fqdnTarget: true},
 	"ALIAS": {fqdnTarget: true},
 	"AFSDB": {fqdnTarget: true},
-	"NAPTR": {fqdnTarget: true},
+	"NAPTR": {fqdnTarget: true, quotedFieldIndices: []int{2, 3, 4}},
 	"SOA":   {fqdnFieldIndices: []int{0, 1}},
 	"RP":    {fqdnFieldIndices: []int{0, 1}},
 	"LUA":   {lua: true},
@@ -234,7 +235,7 @@ func EnsureTrailingDotFields(content string, indices []int) string {
 
 // TypeHasQuotedFields reports whether recordType has specific space-separated
 // fields that PowerDNS requires as quoted character-strings (CAA value,
-// HINFO cpu/os, URI target).
+// HINFO cpu/os, URI target, NAPTR flags/service/regexp).
 func TypeHasQuotedFields(recordType string) bool {
 	return len(specFor(recordType).quotedFieldIndices) > 0
 }
@@ -248,7 +249,8 @@ func QuotedFieldIndices(recordType string) []int {
 // QuoteContentFields wraps the given space-separated fields of the content in
 // double quotes, for types whose PowerDNS wire format carries quoted
 // character-strings in specific positions (CAA value, HINFO cpu/os, URI
-// target). Tokenization is quote-aware: a field already opening with a quote
+// target, NAPTR flags/service/regexp). Tokenization is quote-aware: a field
+// already opening with a quote
 // extends to its closing quote — spaces inside stay in the field, and the
 // field is left unchanged — while an unquoted field is escaped and wrapped.
 // Fields outside the content range are skipped.

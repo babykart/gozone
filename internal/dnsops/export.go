@@ -81,7 +81,7 @@ func FormatRecordContent(rtype, content string, priority int) string {
 		return models.JoinPriority(rtype, priority, content)
 	}
 	if models.TypeHasQuotedFields(rtype) {
-		// CAA/HINFO/URI already arrive in wire form (values quoted); the
+		// CAA/HINFO/URI/NAPTR already arrive in wire form (values quoted); the
 		// pass-through keeps already-quoted fields intact and is a no-op in
 		// practice, kept for symmetry with PrepareRecordContent.
 		return models.QuoteContentFields(content, models.QuotedFieldIndices(rtype))
