@@ -288,6 +288,85 @@ func TestCreateZone_NilUserDeniedBeforeSideEffects(t *testing.T) {
 	}
 }
 
+// TestCreateZone_PurgesStaleGroupGrants pins the recreate contract: a
+// successful create immediately drops any lingering grant rows for the
+// canonical zone id (granted in advance or orphaned by an out-of-band PDNS
+// delete), while a failed PDNS create leaves existing grants untouched.
+func TestCreateZone_PurgesStaleGroupGrants(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("purges stale grants on success", func(t *testing.T) {
+		srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(models.Zone{ID: "back.example.", Name: "back.example.", Kind: "Native"})
+		})
+		defer srv.Close()
+		db := testutil.NewTestDB(t)
+		s := New(db, client)
+
+		adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+		admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
+		seedGroupGrant(t, db, adminID, "back.example.")
+
+		// Mixed-case, dotless input: the purge keys on the canonical zone ID.
+		zone, err := s.CreateZone(ctx, admin, models.ZoneCreateRequest{Name: "Back.Example", Kind: "Native"}, SourceAPI)
+		if err != nil {
+			t.Fatalf("CreateZone: %v", err)
+		}
+		if zone.ID != "back.example." {
+			t.Fatalf("unexpected zone: %+v", zone)
+		}
+
+		var grants int
+		if err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM zone_group_zones WHERE zone_id='back.example.'`).Scan(&grants); err != nil {
+			t.Fatalf("count grants: %v", err)
+		}
+		if grants != 0 {
+			t.Fatalf("lingering grant rows after recreate: %d", grants)
+		}
+
+		var details string
+		var userID int64
+		if err := db.QueryRowContext(ctx,
+			`SELECT details, user_id FROM activity_logs WHERE action='create_zone' AND zone_id='back.example.'`).Scan(&details, &userID); err != nil {
+			t.Fatalf("audit row: %v", err)
+		}
+		if details != "Created zone back.example. (kind: Native) via API" {
+			t.Fatalf("unexpected audit details: %q", details)
+		}
+		if userID != adminID {
+			t.Fatalf("audit user_id = %d, want %d", userID, adminID)
+		}
+	})
+
+	t.Run("keeps grants when PDNS create fails", func(t *testing.T) {
+		srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		defer srv.Close()
+		db := testutil.NewTestDB(t)
+		s := New(db, client)
+
+		adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+		admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
+		seedGroupGrant(t, db, adminID, "back.example.")
+
+		if _, err := s.CreateZone(ctx, admin, models.ZoneCreateRequest{Name: "Back.Example", Kind: "Native"}, SourceAPI); err == nil {
+			t.Fatal("expected CreateZone to fail when PowerDNS fails")
+		}
+
+		var grants int
+		if err := db.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM zone_group_zones WHERE zone_id='back.example.'`).Scan(&grants); err != nil {
+			t.Fatalf("count grants: %v", err)
+		}
+		if grants != 1 {
+			t.Fatalf("failed create must not purge existing grants, got %d rows", grants)
+		}
+	})
+}
+
 func TestDeleteZone_PurgesGrantsAndAudits(t *testing.T) {
 	var deletePath string
 	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {

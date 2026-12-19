@@ -86,8 +86,10 @@ func (s *Service) GetZone(ctx context.Context, user *models.User, zoneID string)
 // CreateZone creates a zone (admin-only at the service level, in addition to
 // any transport-side RequireAdmin gate). The request must already be
 // validated by the caller (domain name, kind, nameservers); this method
-// canonicalises name and nameservers, performs the PowerDNS call and writes
-// the audit entry. src labels the audit trail ("via API").
+// canonicalises name and nameservers, performs the PowerDNS call, writes
+// the audit entry and immediately purges the zone's group grants (no
+// lingering access until the hourly reconciliation). src labels the audit
+// trail ("via API").
 func (s *Service) CreateZone(ctx context.Context, user *models.User, req models.ZoneCreateRequest, src Source) (*models.Zone, error) {
 	if err := requireAdmin(user); err != nil {
 		return nil, err
@@ -116,6 +118,8 @@ func (s *Service) CreateZone(ctx context.Context, user *models.User, req models.
 	}); err != nil {
 		logger.Error("failed to log create_zone activity", "zone_id", zone.ID, "error", err)
 	}
+
+	PurgeZoneGroupGrants(ctx, s.DB, zone.ID)
 	return zone, nil
 }
 
