@@ -1256,3 +1256,47 @@ func TestParseBindZone_OwnerNamesCaseFolded(t *testing.T) {
 		})
 	}
 }
+
+// TestParseBindZone_RFC2317EscapedZoneID pins that importing into a zone whose
+// PowerDNS ID is escaped (0=2F25.2.0.192.in-addr.arpa.) resolves relative and
+// apex owners against the REAL zone name (0/25.2.0.192.in-addr.arpa.), never
+// the escaped ID, and accepts the "/" owner labels.
+func TestParseBindZone_RFC2317EscapedZoneID(t *testing.T) {
+	t.Parallel()
+	const zoneID = "0=2F25.2.0.192.in-addr.arpa."
+	cases := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "default origin from zone id",
+			data: "$TTL 3600\nwww 300 IN A 192.0.2.1\n@ 300 IN A 192.0.2.2",
+		},
+		{
+			name: "explicit unescaped $ORIGIN",
+			data: "$ORIGIN 0/25.2.0.192.in-addr.arpa.\n$TTL 3600\nwww 300 IN A 192.0.2.1\n@ 300 IN A 192.0.2.2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rrsets, skipped, err := parseBindZone([]byte(tc.data), zoneID)
+			if err != nil {
+				t.Fatalf("parseBindZone: %v", err)
+			}
+			if len(skipped) != 0 {
+				t.Fatalf("expected zero skipped lines, got %+v", skipped)
+			}
+			if len(rrsets) != 2 {
+				t.Fatalf("expected 2 rrsets, got %d: %+v", len(rrsets), rrsets)
+			}
+			if rrsets[0].Name != "www.0/25.2.0.192.in-addr.arpa." || rrsets[0].Type != "A" ||
+				len(rrsets[0].Records) != 1 || rrsets[0].Records[0].Content != "192.0.2.1" {
+				t.Errorf("relative owner: got %+v, want www.0/25.2.0.192.in-addr.arpa. A 192.0.2.1", rrsets[0])
+			}
+			if rrsets[1].Name != "0/25.2.0.192.in-addr.arpa." || rrsets[1].Type != "A" ||
+				len(rrsets[1].Records) != 1 || rrsets[1].Records[0].Content != "192.0.2.2" {
+				t.Errorf("apex owner: got %+v, want 0/25.2.0.192.in-addr.arpa. A 192.0.2.2", rrsets[1])
+			}
+		})
+	}
+}

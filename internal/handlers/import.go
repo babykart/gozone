@@ -257,7 +257,7 @@ func validateParsedRecord(rtype, name, contentBare string, priority, ttl int) er
 // lines or directives that could not be converted into records (so the caller
 // can reject an incomplete upload instead of silently dropping part of it).
 func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, error) {
-	origin := zoneID
+	origin := models.UnescapeZoneID(zoneID)
 	if !strings.HasSuffix(origin, ".") {
 		origin += "."
 	}
@@ -806,7 +806,7 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 	// names verbatim, so the in-zone check below is what stops an out-of-zone
 	// absolute name in the name column from reaching PowerDNS. The fold
 	// matches NormalizeRecordName's lowercasing.
-	zoneFold := strings.ToLower(zoneID)
+	zoneFold := strings.ToLower(models.UnescapeZoneID(zoneID))
 	if !strings.HasSuffix(zoneFold, ".") {
 		zoneFold += "."
 	}

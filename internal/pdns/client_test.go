@@ -966,18 +966,70 @@ func TestPathEscaping_NoPathTraversal(t *testing.T) {
 // TestPathEscaping_NormalValuesUnchanged documents that legitimate identifiers
 // (dots, hyphens — the characters that occur in real zone names, metadata
 // kinds and TSIG key names) are not corrupted by the escaping added in m41.
+//
+// PowerDNS-escaped opaque zone IDs (RFC 2317 "/" → "=2F", leading "_" →
+// "=5F", root → "=2E") must reach PowerDNS with UPPERCASE hex: PowerDNS's
+// apiZoneIdToName rejects lowercase hex with HTTP 400. The wire form must
+// still occupy exactly ONE path segment (never a literal "/").
 func TestPathEscaping_NormalValuesUnchanged(t *testing.T) {
-	var escaped string
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		escaped = r.URL.EscapedPath()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
-	})
+	cases := []struct {
+		name       string
+		zoneID     string
+		wantSuffix string
+	}{
+		{
+			name:       "ordinary zone unchanged",
+			zoneID:     "example.com.",
+			wantSuffix: "/servers/localhost/zones/example.com.",
+		},
+		{
+			name:       "rfc2317 lowercase hex uppercased",
+			zoneID:     "0=2f25.2.0.192.in-addr.arpa.",
+			wantSuffix: "/servers/localhost/zones/0=2F25.2.0.192.in-addr.arpa.",
+		},
+		{
+			name:       "rfc2317 uppercase hex idempotent",
+			zoneID:     "0=2F25.2.0.192.in-addr.arpa.",
+			wantSuffix: "/servers/localhost/zones/0=2F25.2.0.192.in-addr.arpa.",
+		},
+		{
+			name:       "underscore zone lowercase hex uppercased",
+			zoneID:     "=5fdmarc.x.",
+			wantSuffix: "/servers/localhost/zones/=5Fdmarc.x.",
+		},
+		{
+			name:       "root zone without trailing dot",
+			zoneID:     "=2e",
+			wantSuffix: "/servers/localhost/zones/=2E",
+		},
+		{
+			name:       "root zone with trailing dot",
+			zoneID:     "=2e.",
+			wantSuffix: "/servers/localhost/zones/=2E",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var escaped string
+			client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				escaped = r.URL.EscapedPath()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			})
 
-	_, _ = client.GetZone(context.Background(), "example.com.")
-	// Dots and the trailing-dot FQDN form must round-trip verbatim.
-	if want := "/servers/localhost/zones/example.com."; !strings.HasSuffix(escaped, want) {
-		t.Errorf("normal zoneID: escaped path = %q, want suffix %q", escaped, want)
+			_, _ = client.GetZone(context.Background(), tc.zoneID)
+			// Dots and the trailing-dot FQDN form must round-trip verbatim.
+			if !strings.HasSuffix(escaped, tc.wantSuffix) {
+				t.Errorf("escaped path = %q, want suffix %q", escaped, tc.wantSuffix)
+			}
+			const zonePrefix = "/api/v1/servers/localhost/zones/"
+			if !strings.HasPrefix(escaped, zonePrefix) {
+				t.Fatalf("escaped path = %q, want prefix %q", escaped, zonePrefix)
+			}
+			if seg := strings.TrimPrefix(escaped, zonePrefix); strings.Contains(seg, "/") {
+				t.Errorf("zone segment = %q contains a literal slash (full path %q)", seg, escaped)
+			}
+		})
 	}
 }
 

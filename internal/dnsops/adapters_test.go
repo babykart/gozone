@@ -343,6 +343,18 @@ func TestNormalizeRecordName(t *testing.T) {
 		{"example.com", "example.com.", "example.com."},
 		{"www.other.org.", "example.com.", "www.other.org."},
 		{"www", "example.com", "www.example.com."},
+		{"www", "0=2F25.2.0.192.in-addr.arpa.", "www.0/25.2.0.192.in-addr.arpa."},
+		{"www", "0=2f25.2.0.192.in-addr.arpa.", "www.0/25.2.0.192.in-addr.arpa."},
+		{"@", "=5Fdmarc.x.", "_dmarc.x."},
+		{"@", "=5fdmarc.x.", "_dmarc.x."},
+		{"www", "=5fdmarc.x.", "www._dmarc.x."},
+		{"www.0/25.2.0.192.in-addr.arpa.", "0=2F25.2.0.192.in-addr.arpa.", "www.0/25.2.0.192.in-addr.arpa."},
+		{"www.0/25.2.0.192.in-addr.arpa", "0=2F25.2.0.192.in-addr.arpa.", "www.0/25.2.0.192.in-addr.arpa."},
+		{"0/25.2.0.192.in-addr.arpa.", "0=2F25.2.0.192.in-addr.arpa.", "0/25.2.0.192.in-addr.arpa."},
+		{"www", ".", "www."},
+		{"@", ".", "."},
+		{"", ".", "."},
+		{"www.", ".", "www."},
 	}
 	for _, c := range cases {
 		if got := NormalizeRecordName(c.name, c.zone); got != c.want {

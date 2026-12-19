@@ -150,8 +150,9 @@ func TestCreateRecord_RFC2317ZoneRedirectEscaped(t *testing.T) {
 		user := &models.User{ID: 1, Username: "admin", Role: "admin"}
 		ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
 
-		// An absolute name keeps the record-name validator (which rejects "/"
-		// labels) out of the way; the assertion targets the redirect only.
+		// An out-of-zone absolute name keeps the record-name validator (which
+		// accepts "/" owner labels) out of scope; the assertion targets the
+		// redirect only.
 		body := "name=www.example.com.&type=A&content=1.2.3.4&ttl=300"
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/zones/x/records/create", strings.NewReader(body))
@@ -165,6 +166,53 @@ func TestCreateRecord_RFC2317ZoneRedirectEscaped(t *testing.T) {
 		}
 		if loc := w.Header().Get("Location"); loc != wantZoneView {
 			t.Errorf("Location = %q, want the percent-encoded %q", loc, wantZoneView)
+		}
+	})
+
+	t.Run("slash owner accepted", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			zoneID string
+			form   string
+			want   string
+		}{
+			{
+				name:   "absolute slash owner",
+				zoneID: zoneID,
+				form:   "name=www.0%2F25.2.0.192.in-addr.arpa.&type=A&content=1.2.3.4&ttl=300",
+				want:   "www.0/25.2.0.192.in-addr.arpa.",
+			},
+			{
+				name:   "relative owner on escaped zone id",
+				zoneID: "0=2F25.2.0.192.in-addr.arpa.",
+				form:   "name=www&type=A&content=1.2.3.4&ttl=300",
+				want:   "www.0/25.2.0.192.in-addr.arpa.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var sent []models.RRSet
+				h, pdnsSrv := newTestHandlerWithPDNS(t, captureRRSets(t, &sent))
+				defer pdnsSrv.Close()
+
+				testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+				user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+				ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodPost, "/zones/x/records/create", strings.NewReader(tc.form))
+				r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				r.SetPathValue("zone_id", tc.zoneID)
+				r = r.WithContext(ctx)
+				h.CreateRecord(w, r)
+
+				if w.Code != http.StatusSeeOther {
+					t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+				}
+				if len(sent) != 1 || sent[0].Name != tc.want {
+					t.Fatalf("PATCH rrsets = %+v, want a single RRSet named %q", sent, tc.want)
+				}
+			})
 		}
 	})
 

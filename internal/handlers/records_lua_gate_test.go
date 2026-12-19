@@ -27,11 +27,12 @@ const luaGateContent = `A "ifportup(443, {'192.0.2.1'})"`
 
 // seedLuaGateZoneGrant grants userID access to zoneID through a zone group,
 // so the dnsops service's authorizeZone passes and a refusal can only come
-// from the LUA write gate. zoneID must be the exact identifier the handler
-// passes to the service: these tests invoke the handler without the
-// canonicalizing route middleware, so it is the raw {zone_id} path value
-// (CanAccessZone matches zone_group_zones.zone_id exactly). IDs are
-// retrieved portably (insertReturnID) for the dialect test matrix.
+// from the LUA write gate. zoneID must be the canonical identifier for the
+// zone the handler passes to the service: these tests invoke the handler
+// without the canonicalizing route middleware, so CanAccessZone canonicalizes
+// the raw {zone_id} path value and matches it against canonical stored grants
+// (lowercase, trailing dot) — seeds must use the canonical dotted form. IDs
+// are retrieved portably (insertReturnID) for the dialect test matrix.
 func seedLuaGateZoneGrant(t *testing.T, h *Handler, userID int64, zoneID string) {
 	t.Helper()
 	groupID := insertReturnID(t, h.DB, "INSERT INTO zone_groups (name) VALUES ('lua-gate')")
@@ -52,7 +53,7 @@ func TestBatchCreateRecords_LuaGateDenied(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainbatch", "pass", "user", true)
-	seedLuaGateZoneGrant(t, h, plainID, "example.com")
+	seedLuaGateZoneGrant(t, h, plainID, "example.com.")
 	user := &models.User{ID: plainID, Username: "plainbatch", Role: "user"}
 
 	body := "name=www&type=LUA&ttl=3600&content=" + url.QueryEscape(luaGateContent)
@@ -117,7 +118,7 @@ func TestBulkDeleteRecords_LuaGateDenied(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainbulk", "pass", "user", true)
-	seedLuaGateZoneGrant(t, h, plainID, "example.com")
+	seedLuaGateZoneGrant(t, h, plainID, "example.com.")
 	user := &models.User{ID: plainID, Username: "plainbulk", Role: "user"}
 
 	body := "name=www&type=LUA&original_content=" + url.QueryEscape(luaGateContent) + "&original_priority=0"
@@ -147,7 +148,7 @@ func TestBatchCreateRecords_LuaGateAllowsTypeA(t *testing.T) {
 	defer pdnsSrv.Close()
 
 	plainID := testutil.SeedTestUser(t, h.DB, "plainctrl", "pass", "user", true)
-	seedLuaGateZoneGrant(t, h, plainID, "example.com")
+	seedLuaGateZoneGrant(t, h, plainID, "example.com.")
 	user := &models.User{ID: plainID, Username: "plainctrl", Role: "user"}
 
 	body := "name=www&type=A&content=192.0.2.1"

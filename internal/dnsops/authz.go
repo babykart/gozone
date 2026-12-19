@@ -36,6 +36,9 @@ func CanAccessZone(ctx context.Context, db *database.DB, user *models.User, zone
 	if user == nil {
 		return false, nil
 	}
+	// Grants are stored canonical (lowercase, trailing dot); raw PowerDNS IDs
+	// may carry uppercase "=XX" hex or omit the trailing dot.
+	zoneID = NormalizeZoneName(zoneID)
 	var exists int
 	err := db.QueryRowContext(
 		ctx,
@@ -110,7 +113,7 @@ func FilterZonesForUser(ctx context.Context, db *database.DB, user *models.User,
 
 	filtered := make([]models.Zone, 0)
 	for _, z := range zones {
-		if allowed[z.ID] {
+		if allowed[NormalizeZoneName(z.ID)] {
 			filtered = append(filtered, z)
 		}
 	}
@@ -136,7 +139,7 @@ func FilterZonesWithInfoForUser(ctx context.Context, db *database.DB, user *mode
 
 	filtered := make([]models.ZoneWithInfo, 0)
 	for _, z := range zones {
-		if allowed[z.Zone.ID] {
+		if allowed[NormalizeZoneName(z.Zone.ID)] {
 			filtered = append(filtered, z)
 		}
 	}

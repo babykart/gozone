@@ -521,6 +521,8 @@ func TestValidateDNSName(t *testing.T) {
 		{"label starts with hyphen", "-host.example.com", true},
 		{"label ends with hyphen", "host-.example.com", true},
 		{"space in label", "invalid label.example.com", true},
+		{"rfc2317 slash label rejected", "0/25.2.0.192.in-addr.arpa.", true},
+		{"escaped rfc2317 equals rejected", "0=2F25.2.0.192.in-addr.arpa.", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -544,6 +546,14 @@ func TestValidateRecordName(t *testing.T) {
 		{"fqdn", "www.example.com.", false},
 		{"wildcard", "*", false},
 		{"dkim", "selector._domainkey.example.com", false},
+		{"underscore fqdn", "_dmarc.example.com.", false},
+		{"rfc2317 zone apex owner", "0/25.2.0.192.in-addr.arpa.", false},
+		{"rfc2317 relative owner", "www.0/25.2.0.192.in-addr.arpa.", false},
+		{"rfc2317 reverse owner", "1.0/25.2.0.192.in-addr.arpa.", false},
+		{"wildcard on rfc2317 zone", "*.0/25.2.0.192.in-addr.arpa.", false},
+		{"wildcard not leftmost", "foo.*.example.com.", true},
+		{"wildcard embedded in label", "foo*bar.example.com.", true},
+		{"slash label exceeds 63 chars", strings.Repeat("a", 62) + "/b.example.com.", true},
 		{"empty", "", true},
 	}
 	for _, tt := range tests {

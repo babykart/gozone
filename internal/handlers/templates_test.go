@@ -452,8 +452,9 @@ func TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
 	defer srv.Close()
 
 	templateID := seedTemplate(t, h, "rfc2317-tmpl", "")
-	// An absolute record name keeps the record-name validator (which rejects
-	// "/" labels) out of the way; the assertion targets the redirect only.
+	// An out-of-zone absolute record name keeps the record-name validator
+	// (which accepts "/" owner labels) out of scope; the assertion targets
+	// the redirect only.
 	seedTemplateRecord(t, h, templateID, "www.example.com.", "A", "{{IP}}", 3600)
 
 	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
@@ -470,6 +471,51 @@ func TestApplyTemplateToZone_RFC2317ZoneRedirectEscaped(t *testing.T) {
 	}
 	if loc, want := w.Header().Get("Location"), "/zones/0%2F25.2.0.192.in-addr.arpa."; loc != want {
 		t.Errorf("Location = %q, want the percent-encoded %q", loc, want)
+	}
+}
+
+// TestApplyTemplateToZone_RFC2317DefaultZoneVar pins the default ZONE
+// variable path in ApplyTemplateToZone: when the operator submits no
+// var_ZONE, both "{{ZONE}}" substitution and the resolution of "@"/relative
+// template owner names must use the unescaped zone name (0/25…), not the
+// PowerDNS-escaped zone ID (0=2F25…). The www TXT row carries "{{ZONE}}" as
+// plain text so RDATA domain-name target validation stays strict.
+func TestApplyTemplateToZone_RFC2317DefaultZoneVar(t *testing.T) {
+	t.Parallel()
+	var sent []models.RRSet
+	h, srv := newTestHandlerWithPDNS(t, captureRRSets(t, &sent))
+	defer srv.Close()
+
+	templateID := seedTemplate(t, h, "rfc2317-default-zone", "")
+	seedTemplateRecord(t, h, templateID, "@", "A", "{{IP}}", 3600)
+	seedTemplateRecord(t, h, templateID, "www", "TXT", "{{ZONE}}", 3600)
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	body := "template_id=" + strconv.FormatInt(templateID, 10) + "&var_IP=192.0.2.1"
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/x/apply-template", strings.NewReader(body))
+	r.SetPathValue("zone_id", "0=2F25.2.0.192.in-addr.arpa.")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, user)
+	h.ApplyTemplateToZone(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if len(sent) != 2 {
+		t.Fatalf("expected 2 RRSets in PATCH, got %+v", sent)
+	}
+	byName := make(map[string]models.RRSet, len(sent))
+	for _, rr := range sent {
+		byName[rr.Name] = rr
+	}
+	apex, ok := byName["0/25.2.0.192.in-addr.arpa."]
+	if !ok || apex.Type != "A" || len(apex.Records) != 1 || apex.Records[0].Content != "192.0.2.1" {
+		t.Errorf("apex A record: got %+v, want name 0/25.2.0.192.in-addr.arpa. content 192.0.2.1", sent)
+	}
+	www, ok := byName["www.0/25.2.0.192.in-addr.arpa."]
+	if !ok || www.Type != "TXT" || len(www.Records) != 1 || www.Records[0].Content != `"0/25.2.0.192.in-addr.arpa."` {
+		t.Errorf("www TXT record: got %+v, want name www.0/25.2.0.192.in-addr.arpa. content %q", sent, `"0/25.2.0.192.in-addr.arpa."`)
 	}
 }
 
@@ -848,6 +894,33 @@ func TestSubstituteTemplateRecords_AbsoluteName(t *testing.T) {
 
 	if rrsets[0].Name != "sub.other.com." {
 		t.Errorf("absolute name should be preserved: got %q", rrsets[0].Name)
+	}
+}
+
+// TestSubstituteTemplateRecords_RFC2317ZoneID pins that "@" and relative
+// template record names resolve against the unescaped zone name when the zone
+// ID carries PowerDNS "=XX" escapes, with no explicit ZONE variable supplied.
+func TestSubstituteTemplateRecords_RFC2317ZoneID(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+
+	records := []models.ZoneTemplateRecord{
+		{Name: "@", Type: "A", Content: "192.0.2.1", TTL: 3600},
+		{Name: "www", Type: "A", Content: "192.0.2.2", TTL: 3600},
+	}
+
+	rrsets, err := h.substituteTemplateRecords("0=2F25.2.0.192.in-addr.arpa.", "test", records, map[string]string{})
+	if err != nil {
+		t.Fatalf("substituteTemplateRecords: %v", err)
+	}
+	if len(rrsets) != 2 {
+		t.Fatalf("expected 2 rrsets, got %d", len(rrsets))
+	}
+	if rrsets[0].Name != "0/25.2.0.192.in-addr.arpa." {
+		t.Errorf("apex name = %q, want %q", rrsets[0].Name, "0/25.2.0.192.in-addr.arpa.")
+	}
+	if rrsets[1].Name != "www.0/25.2.0.192.in-addr.arpa." {
+		t.Errorf("relative name = %q, want %q", rrsets[1].Name, "www.0/25.2.0.192.in-addr.arpa.")
 	}
 }
 

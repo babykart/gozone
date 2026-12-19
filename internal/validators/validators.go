@@ -28,6 +28,12 @@ var rfc1035Label = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9
 // underscores. Wildcard "*" is allowed as a standalone label.
 var dnsLabel = regexp.MustCompile(`^([a-zA-Z0-9_]([a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?|\*)$`)
 
+// recordOwnerLabel extends dnsLabel with "/" inside a label for RFC 2317
+// shared-delegation owner names (e.g. "0/25" in "0/25.2.0.192.in-addr.arpa.").
+// It is used only for record owner names — zone names and record targets keep
+// the strict dnsLabel pattern.
+var recordOwnerLabel = regexp.MustCompile(`^([a-zA-Z0-9_]([a-zA-Z0-9_/-]{0,61}[a-zA-Z0-9_])?|\*)$`)
+
 // zoneKindWhitelist is the set of zone kinds accepted by the PowerDNS API.
 var zoneKindWhitelist = map[string]bool{
 	"Native":   true,
@@ -178,6 +184,15 @@ func validateQuotedTXTStrings(content string) error {
 }
 
 func ValidateDNSName(name string) error {
+	return validateDNSNameLabels(name, dnsLabel)
+}
+
+// validateDNSNameLabels walks a fully-qualified DNS name label by label,
+// applying the given per-label pattern. It is shared by the strict zone/NS/
+// RDATA path (dnsLabel) and the record-owner path (recordOwnerLabel, which
+// additionally permits "/" for RFC 2317 owner names), so length, empty-label
+// and wildcard rules can never diverge between the two validators.
+func validateDNSNameLabels(name string, labelPattern *regexp.Regexp) error {
 	name = strings.TrimSuffix(name, ".")
 
 	if len(name) == 0 {
@@ -195,7 +210,7 @@ func ValidateDNSName(name string) error {
 		if len(label) > 63 {
 			return fmt.Errorf("label %q exceeds 63 characters", label)
 		}
-		if !dnsLabel.MatchString(label) {
+		if !labelPattern.MatchString(label) {
 			return fmt.Errorf("label %q contains invalid characters", label)
 		}
 		// RFC 4592: a wildcard label is valid only in the leftmost position.
@@ -215,6 +230,8 @@ func ValidateDNSName(name string) error {
 //   - Absolute names ending with a dot (e.g. "www.example.com.")
 //   - Labels containing underscores (DKIM, _dnslink, etc.)
 //   - Wildcard "*" as a label
+//   - "/" inside owner labels (RFC 2317 shared-delegation names such as
+//     "www.0/25.2.0.192.in-addr.arpa.")
 func ValidateRecordName(name string) error {
 	if name == "" {
 		return fmt.Errorf("record name must not be empty")
@@ -222,7 +239,7 @@ func ValidateRecordName(name string) error {
 	if name == "@" {
 		return nil
 	}
-	return ValidateDNSName(name)
+	return validateDNSNameLabels(name, recordOwnerLabel)
 }
 
 // ValidateZoneKind checks that the given zone kind is supported by PowerDNS.

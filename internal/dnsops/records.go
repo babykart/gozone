@@ -27,11 +27,12 @@ func CanonicalRecordType(recordType string) string {
 // only gains the trailing dot, and the value is lowercased throughout.
 // Without this normalisation PowerDNS silently returns an empty list for
 // names that are syntactically valid but not canonical, and PATCHes create a
-// second RRSet instead of updating the existing one.
+// second RRSet instead of updating the existing one. An escaped PowerDNS zone
+// ID is unescaped first so relative names resolve against the real zone name.
 func NormalizeRecordName(name, zoneName string) string {
 	name = strings.TrimSpace(name)
 	name = strings.ToLower(name)
-	zone := strings.ToLower(zoneName)
+	zone := strings.ToLower(models.UnescapeZoneID(zoneName))
 	if !strings.HasSuffix(zone, ".") {
 		zone += "."
 	}
@@ -54,7 +55,11 @@ func NormalizeRecordName(name, zoneName string) string {
 	if strings.HasSuffix(name, "."+root) {
 		return name + "."
 	}
-	// Bare name — append zone with dot (e.g., "www" -> "www.example.com.")
+	// Bare name — append zone with dot (e.g., "www" -> "www.example.com.");
+	// in the root zone the suffix is empty, so only the dot is appended.
+	if root == "" {
+		return name + "."
+	}
 	return name + "." + zone
 }
 
