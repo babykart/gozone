@@ -31,8 +31,11 @@ func TestFindSOATTL(t *testing.T) {
 	if got := FindSOATTL([]models.RRSet{{Type: "A", TTL: 60}}); got != 3600 {
 		t.Errorf("no SOA record: got %d, want 3600 default", got)
 	}
-	if got := FindSOATTL([]models.RRSet{{Type: "SOA", TTL: 0}, {Type: "SOA", TTL: 7200}}); got != 7200 {
-		t.Errorf("zero-TTL SOA must be skipped: got %d, want 7200", got)
+	if got := FindSOATTL([]models.RRSet{{Type: "SOA", TTL: 0}, {Type: "SOA", TTL: 7200}}); got != 0 {
+		t.Errorf("first SOA wins (zero TTL included): got %d, want 0", got)
+	}
+	if got := FindSOATTL([]models.RRSet{{Type: "SOA", TTL: -1}}); got != 3600 {
+		t.Errorf("negative SOA TTL: got %d, want 3600 default", got)
 	}
 }
 
@@ -136,6 +139,53 @@ func TestRenderZoneFile_SkipsRecordsWhenAllDisabled(t *testing.T) {
 	if !strings.Contains(out, "$ORIGIN example.com.") {
 		t.Errorf("header must still render:\n%s", out)
 	}
+}
+
+func TestRenderZoneFile_PreservesZeroTTL(t *testing.T) {
+	t.Parallel()
+	zone := &models.Zone{ID: "example.com.", Name: "example.com.", Kind: "Native"}
+	soaContent := "ns1.example.com. hostmaster.example.com. 2024010100 3600 900 1209600 3600"
+
+	t.Run("record_ttl_zero_with_default_soa", func(t *testing.T) {
+		records := []models.RRSet{
+			{Name: "example.com.", Type: "SOA", TTL: 3600, Records: []models.RecordInfo{{Content: soaContent}}},
+			{Name: "www.example.com.", Type: "A", TTL: 0, Records: []models.RecordInfo{{Content: "192.0.2.1"}}},
+		}
+		out := RenderZoneFile(zone, records)
+		for _, want := range []string{"$TTL 3600\n", "www 0 IN A 192.0.2.1\n"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("zone file missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("soa_ttl_zero_drives_directive", func(t *testing.T) {
+		records := []models.RRSet{
+			{Name: "example.com.", Type: "SOA", TTL: 0, Records: []models.RecordInfo{{Content: soaContent}}},
+			{Name: "www.example.com.", Type: "A", TTL: 3600, Records: []models.RecordInfo{{Content: "192.0.2.1"}}},
+		}
+		out := RenderZoneFile(zone, records)
+		// The SOA's own TTL (0) matches the $TTL default (0), so the omission
+		// rule leaves it implicit (@ IN SOA ...); re-importing inherits $TTL 0.
+		for _, want := range []string{"$TTL 0\n", "@ IN SOA " + soaContent + "\n", "www 3600 IN A 192.0.2.1\n"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("zone file missing %q:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("ttl_equal_default_omitted", func(t *testing.T) {
+		records := []models.RRSet{
+			{Name: "example.com.", Type: "SOA", TTL: 3600, Records: []models.RecordInfo{{Content: soaContent}}},
+			{Name: "www.example.com.", Type: "A", TTL: 3600, Records: []models.RecordInfo{{Content: "192.0.2.1"}}},
+		}
+		out := RenderZoneFile(zone, records)
+		for _, want := range []string{"$TTL 3600\n", "@ IN SOA " + soaContent + "\n", "www IN A 192.0.2.1\n"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("zone file missing %q:\n%s", want, out)
+			}
+		}
+	})
 }
 
 func min(a, b int) int {

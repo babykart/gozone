@@ -89,10 +89,11 @@ func FormatRecordContent(rtype, content string, priority int) string {
 	return models.QuoteContent(rtype, content)
 }
 
-// FindSOATTL returns the TTL from the first SOA RRSet, or 3600 as default.
+// FindSOATTL returns the TTL from the first SOA RRSet with a non-negative
+// TTL (zero included, so a first SOA wins even at TTL 0), or 3600 as default.
 func FindSOATTL(records []models.RRSet) int {
 	for _, rr := range records {
-		if rr.Type == "SOA" && rr.TTL > 0 {
+		if rr.Type == "SOA" && rr.TTL >= 0 {
 			return rr.TTL
 		}
 	}
@@ -128,8 +129,9 @@ func SortRRSets(records []models.RRSet) {
 
 // RenderZoneFile renders a zone and its RRSets as an RFC 1035 BIND zone
 // file: $ORIGIN/$TTL header from the SOA, records sorted (SOA, NS, then by
-// name), names relative to the origin, per-record TTLs omitted when they
-// match the $TTL default, and disabled records skipped.
+// name), names relative to the origin, per-record TTLs (zero included)
+// omitted only when they match the $TTL default, and disabled records
+// skipped.
 //
 // The rendering is shared by the web export (handlers.ExportZone) and the
 // MCP resource gozone://zones/{zone} so both produce byte-identical output.
@@ -156,9 +158,6 @@ func RenderZoneFile(zone *models.Zone, records []models.RRSet) string {
 
 			name := RelativeBindName(rr.Name, origin)
 			ttl := rr.TTL
-			if ttl == 0 {
-				ttl = defaultTTL
-			}
 
 			if ttl != defaultTTL {
 				fmt.Fprintf(&b, "%s %d", name, ttl)
