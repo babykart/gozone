@@ -148,6 +148,75 @@ func TestFilterZonesForUser(t *testing.T) {
 	}
 }
 
+func TestCanAccessZone_EscapedZoneID(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	userID := testutil.SeedTestUser(t, db, "escapeduser", "pass", "user", true)
+	otherID := testutil.SeedTestUser(t, db, "otheruser", "pass", "user", true)
+	user := &models.User{ID: userID, Username: "escapeduser", Role: "user"}
+	other := &models.User{ID: otherID, Username: "otheruser", Role: "user"}
+	ctx := context.Background()
+
+	// Grants are stored canonical lowercase; PowerDNS returns uppercase hex.
+	seedGroupGrant(t, db, userID, "0=2f25.2.0.192.in-addr.arpa.")
+
+	cases := []struct {
+		name   string
+		user   *models.User
+		zoneID string
+		want   bool
+	}{
+		{"raw uppercase hex id", user, "0=2F25.2.0.192.in-addr.arpa.", true},
+		{"canonical lowercase id", user, "0=2f25.2.0.192.in-addr.arpa.", true},
+		{"raw id without trailing dot", user, "0=2F25.2.0.192.in-addr.arpa", true},
+		{"ungranted zone denied", user, "=5fdmarc.x.", false},
+		{"user without grant denied", other, "0=2F25.2.0.192.in-addr.arpa.", false},
+		{"nil user fails closed", nil, "0=2F25.2.0.192.in-addr.arpa.", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := CanAccessZone(ctx, db, tc.user, tc.zoneID)
+			if err != nil || ok != tc.want {
+				t.Errorf("CanAccessZone(%q) = (%v, %v), want (%v, nil)", tc.zoneID, ok, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFilterZonesForUser_EscapedZoneID(t *testing.T) {
+	db := testutil.NewTestDB(t)
+	userID := testutil.SeedTestUser(t, db, "escapedfilter", "pass", "user", true)
+	user := &models.User{ID: userID, Username: "escapedfilter", Role: "user"}
+	ctx := context.Background()
+
+	seedGroupGrant(t, db, userID, "0=2f25.2.0.192.in-addr.arpa.")
+
+	zones := []models.Zone{
+		{ID: "0=2F25.2.0.192.in-addr.arpa.", Name: "0/25.2.0.192.in-addr.arpa.", Kind: "Native"},
+		{ID: "=5Fdmarc.x.", Name: "_dmarc.x.", Kind: "Native"},
+	}
+
+	t.Run("FilterZonesForUser", func(t *testing.T) {
+		got, err := FilterZonesForUser(ctx, db, user, zones)
+		if err != nil {
+			t.Fatalf("FilterZonesForUser: %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "0=2F25.2.0.192.in-addr.arpa." {
+			t.Fatalf("FilterZonesForUser = %+v, want the granted zone keeping its original raw ID 0=2F25.2.0.192.in-addr.arpa.", got)
+		}
+	})
+
+	t.Run("FilterZonesWithInfoForUser", func(t *testing.T) {
+		withInfo := []models.ZoneWithInfo{{Zone: zones[0]}, {Zone: zones[1]}}
+		gotInfo, err := FilterZonesWithInfoForUser(ctx, db, user, withInfo)
+		if err != nil {
+			t.Fatalf("FilterZonesWithInfoForUser: %v", err)
+		}
+		if len(gotInfo) != 1 || gotInfo[0].Zone.ID != "0=2F25.2.0.192.in-addr.arpa." {
+			t.Fatalf("FilterZonesWithInfoForUser = %+v, want the granted zone keeping its original raw ID 0=2F25.2.0.192.in-addr.arpa.", gotInfo)
+		}
+	})
+}
+
 func TestCreateZone_AdminGateAndAudit(t *testing.T) {
 	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

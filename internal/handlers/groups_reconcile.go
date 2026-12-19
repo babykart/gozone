@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/babykart/gozone/internal/dnsops"
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/models"
 )
@@ -65,7 +66,7 @@ const reconcileOrphanSmallSetBound = 10
 func (h *Handler) reconcileGroupZones(ctx context.Context, zones []models.ZoneWithInfo) (int, error) {
 	existing := make(map[string]struct{}, len(zones))
 	for _, z := range zones {
-		existing[z.Zone.ID] = struct{}{}
+		existing[dnsops.NormalizeZoneName(z.Zone.ID)] = struct{}{}
 	}
 
 	granted, err := h.distinctGroupZoneIDs(ctx)

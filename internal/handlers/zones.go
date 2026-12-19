@@ -445,9 +445,6 @@ func (h *Handler) CreateZone(w http.ResponseWriter, r *http.Request) {
 	// Apply the pre-resolved template records.
 	if len(templateRecords) > 0 {
 		vars := h.collectTemplateVars(r)
-		if vars["ZONE"] == "" {
-			vars["ZONE"] = zone.Name
-		}
 		rrsets, err := h.substituteTemplateRecords(zone.ID, templateLabel, templateRecords, vars)
 		if err == nil {
 			err = h.PDNS.CreateRecords(r.Context(), zone.ID, rrsets)

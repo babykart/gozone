@@ -526,3 +526,33 @@ func TestParseCSVZone_RejectsInvalidFieldValues(t *testing.T) {
 		})
 	}
 }
+
+// TestParseCSVZone_RFC2317EscapedZoneID pins that CSV rows imported into an
+// escaped PowerDNS zone ID (0=2F25.2.0.192.in-addr.arpa.) resolve "www" and
+// "@" against the unescaped zone name (0/25.2.0.192.in-addr.arpa.) so the
+// in-zone check and the emitted owner names use the real DNS apex.
+func TestParseCSVZone_RFC2317EscapedZoneID(t *testing.T) {
+	t.Parallel()
+	input := `name,type,content,ttl,priority,disabled
+www,A,192.0.2.1,3600,0,false
+@,A,192.0.2.2,3600,0,false`
+
+	rrsets, skipped, err := parseCSVZone(csv.NewReader(strings.NewReader(input)), "0=2F25.2.0.192.in-addr.arpa.")
+	if err != nil {
+		t.Fatalf("parseCSVZone: %v", err)
+	}
+	if len(skipped) != 0 {
+		t.Fatalf("expected zero skipped rows, got %+v", skipped)
+	}
+	if len(rrsets) != 2 {
+		t.Fatalf("expected 2 rrsets, got %d: %+v", len(rrsets), rrsets)
+	}
+	if rrsets[0].Name != "www.0/25.2.0.192.in-addr.arpa." || rrsets[0].Type != "A" ||
+		len(rrsets[0].Records) != 1 || rrsets[0].Records[0].Content != "192.0.2.1" {
+		t.Errorf("relative owner: got %+v, want www.0/25.2.0.192.in-addr.arpa. A 192.0.2.1", rrsets[0])
+	}
+	if rrsets[1].Name != "0/25.2.0.192.in-addr.arpa." || rrsets[1].Type != "A" ||
+		len(rrsets[1].Records) != 1 || rrsets[1].Records[0].Content != "192.0.2.2" {
+		t.Errorf("apex owner: got %+v, want 0/25.2.0.192.in-addr.arpa. A 192.0.2.2", rrsets[1])
+	}
+}

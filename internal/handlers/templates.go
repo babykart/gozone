@@ -24,8 +24,12 @@ var TemplateVariables = []string{"ZONE", "IP", "IP6", "MX_HOST", "TTL", "REFRESH
 
 // templateVarDefaults provides fallback values for SOA timer variables so the
 // built-in "standard" template yields a valid SOA even when the operator leaves
-// these fields blank. Variables without a default (ZONE, IP, MX_HOST, ...) stay
-// required and are reported by substituteTemplateRecords if left unsubstituted.
+// these fields blank. Variables without an entry here stay required and are
+// reported by substituteTemplateRecords if left unsubstituted — except ZONE,
+// which substituteTemplateRecords derives from the target zone's real (unescaped)
+// name when the caller does not supply one; genuinely operator-dependent
+// variables such as IP and MX_HOST have no zone-derived fallback and remain
+// required.
 var templateVarDefaults = map[string]string{
 	"REFRESH": "10800",
 	"RETRY":   "3600",
@@ -486,9 +490,6 @@ func (h *Handler) ApplyTemplateToZone(w http.ResponseWriter, r *http.Request) {
 	}
 
 	vars := h.collectTemplateVars(r)
-	if vars["ZONE"] == "" {
-		vars["ZONE"] = zoneID
-	}
 	templateLabel := h.templateLabelFor(r.Context(), templateID, templateIDStr)
 	rrsets, err := h.substituteTemplateRecords(zoneID, templateLabel, records, vars)
 	if err != nil {
@@ -629,6 +630,8 @@ func (h *Handler) getAllTemplates(ctx context.Context) ([]models.ZoneTemplate, e
 // and type, and the built-in templates legitimately hold several rows per
 // RRSet (two @ NS lines, one per nameserver). See groupTemplateRRSets.
 func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, records []models.ZoneTemplateRecord, vars map[string]string) ([]models.RRSet, error) {
+	zoneName := models.UnescapeZoneID(zoneID)
+
 	// Merge defaults under the caller-provided values without mutating vars.
 	merged := make(map[string]string, len(vars)+len(templateVarDefaults))
 	for k, v := range templateVarDefaults {
@@ -638,6 +641,9 @@ func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, record
 		if v != "" {
 			merged[k] = v
 		}
+	}
+	if _, ok := merged["ZONE"]; !ok {
+		merged["ZONE"] = zoneName
 	}
 
 	replacer := templateVarReplacer(merged)
@@ -661,9 +667,9 @@ func (h *Handler) substituteTemplateRecords(zoneID, templateLabel string, record
 		priority := 0
 
 		if name == "@" {
-			name = zoneID
+			name = zoneName
 		} else if !strings.HasSuffix(name, ".") {
-			name = name + "." + zoneID
+			name = name + "." + zoneName
 		}
 
 		if !incomplete {

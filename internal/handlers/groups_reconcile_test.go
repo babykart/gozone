@@ -124,6 +124,39 @@ func TestReconcileGroupZones_RemovesOrphanedGrants(t *testing.T) {
 	}
 }
 
+// TestReconcileGroupZones_EscapedZoneGrantSurvives pins that a grant stored
+// under the canonical lowercase escaped zone ID (0=2f25…) is matched against
+// PowerDNS's raw uppercase-hex zone ID (0=2F25…) instead of being revoked as
+// an orphan, while a genuinely deleted zone in the same pass is still revoked.
+func TestReconcileGroupZones_EscapedZoneGrantSurvives(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsZonesJSONHandler("0=2F25.2.0.192.in-addr.arpa."))
+	defer srv.Close()
+
+	gid := seedGroup(t, h, "ops", "")
+	seedGroupZoneGrant(t, h, gid, "0=2f25.2.0.192.in-addr.arpa.")
+	seedGroupZoneGrant(t, h, gid, "gone.example.com.")
+
+	deleted, err := h.ReconcileGroupZones(context.Background())
+	if err != nil {
+		t.Fatalf("ReconcileGroupZones: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 orphaned zone reconciled, got %d", deleted)
+	}
+	if n := groupZoneGrantCount(t, h, "0=2f25.2.0.192.in-addr.arpa."); n != 1 {
+		t.Errorf("grant on the existing escaped zone must survive, got %d rows", n)
+	}
+	if n := groupZoneGrantCount(t, h, "gone.example.com."); n != 0 {
+		t.Errorf("orphaned grant must be revoked, got %d rows", n)
+	}
+
+	audits := grantRevocationAudits(t, h)
+	if len(audits) != 1 || audits[0].zoneID != "gone.example.com." {
+		t.Errorf("only the genuine orphan must be audited, got %+v", audits)
+	}
+}
+
 func TestReconcileGroupZones_PDNSUnreachableKeepsGrants(t *testing.T) {
 	t.Parallel()
 	// nil handler = 500 on every request: an unreachable PowerDNS must never

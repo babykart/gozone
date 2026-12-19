@@ -203,7 +203,9 @@ func (c *Client) serverPath() string {
 // components. This closes the path-traversal surface flagged in m41 —
 // identifiers are never interpolated raw into request URLs.
 func (c *Client) zonePath(zoneID string) string {
-	return c.serverPath() + "/zones/" + url.PathEscape(zoneID)
+	// PowerDNS accepts only uppercase hex in "=XX" zone-ID escapes; ordinary
+	// IDs pass through PowerDNSZoneID unchanged.
+	return c.serverPath() + "/zones/" + url.PathEscape(models.PowerDNSZoneID(zoneID))
 }
 
 // GetServer returns a single server's info.
