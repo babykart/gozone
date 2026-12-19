@@ -121,11 +121,12 @@ func (s *Service) CreateRecordsBatch(ctx context.Context, user *models.User, zon
 }
 
 // ImportRecordsBatch writes a parsed zone-file import (the web import write).
-// In replace mode the parsed wire-form RRSets are PATCHed verbatim (they
-// describe the complete desired state of every RRSet they touch); in merge
-// mode they are merged into the fetched zone state (ImportMergePatch). The
-// gate/lock/stage/audit shape matches CreateRecordsBatch; the before-image
-// keys come from the imported RRSets themselves.
+// In replace mode the parsed wire-form RRSets are PATCHed after collapsing
+// duplicate records within each RRSet (they describe the complete desired
+// state of every RRSet they touch); in merge mode they are merged into the
+// fetched zone state (ImportMergePatch). The gate/lock/stage/audit shape
+// matches CreateRecordsBatch; the before-image keys come from the imported
+// RRSets themselves.
 func (s *Service) ImportRecordsBatch(ctx context.Context, user *models.User, zoneID string, rrsets []models.RRSet, mode string, audit BatchAudit) error {
 	if err := s.authorizeZone(ctx, user, zoneID); err != nil {
 		return err
@@ -155,10 +156,18 @@ func (s *Service) ImportRecordsBatch(ctx context.Context, user *models.User, zon
 
 	var patch []models.RRSet
 	if mode == "replace" {
-		// Historical REPLACE semantics, unchanged write shape: the parsed
-		// wire-form RRSets describe the complete desired state of every
-		// RRSet they touch.
-		patch = rrsets
+		// REPLACE semantics: the parsed wire-form RRSets describe the
+		// complete desired state of every RRSet they touch. Duplicate
+		// records within an RRSet are a parsing artifact (repeated BIND
+		// lines, repeated CSV rows) and PowerDNS rejects them, so they
+		// collapse exactly like in merge mode — first occurrence wins.
+		// The slice is copied so the caller's parsed input is never
+		// mutated through the shared backing array.
+		patch = make([]models.RRSet, len(rrsets))
+		copy(patch, rrsets)
+		for i := range patch {
+			patch[i].Records = DedupRecordsByContent(patch[i].Records)
+		}
 	} else {
 		patch, err = ImportMergePatch(rrsets, existing)
 		if err != nil {

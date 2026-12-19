@@ -470,9 +470,10 @@ func TestCreateRecordsBatch_AuditFailureBestEffort(t *testing.T) {
 }
 
 // TestImportRecordsBatch_Success is the compact wiring pin for the batch
-// import: replace mode PATCHes the parsed RRSets verbatim (the existing
-// sibling is NOT merged in), merge mode merges them into the fetched zone
-// state, and both modes write exactly one PATCH and audit with the
+// import: replace mode PATCHes the parsed RRSets as the desired state,
+// after deduplicating records within each RRSet (the existing sibling is
+// NOT merged in), merge mode merges them into the fetched zone state, and
+// both modes write exactly one PATCH and audit with the
 // BatchAudit-provided action/details and non-empty images. The merge/TTL/SOA
 // semantics are covered by the helper suites and the handler import flow
 // tests.
@@ -484,11 +485,11 @@ func TestImportRecordsBatch_Success(t *testing.T) {
 		name string
 		mode string
 		// wantRecords counts the records of the single patched RRSet:
-		// verbatim in replace mode, merged with the existing sibling in
-		// merge mode.
+		// deduplicated desired state in replace mode, merged with the
+		// existing sibling in merge mode.
 		wantRecords int
 	}{
-		{name: "replace patches verbatim", mode: "replace", wantRecords: 1},
+		{name: "replace patches deduplicated desired state", mode: "replace", wantRecords: 1},
 		{name: "merge merges into existing", mode: "merge", wantRecords: 2},
 	}
 	for _, tc := range cases {
@@ -546,6 +547,50 @@ func TestImportRecordsBatch_Success(t *testing.T) {
 				t.Error("audit before/after images must be non-empty when the import touches an existing RRSet")
 			}
 		})
+	}
+}
+
+// TestImportRecordsBatch_ReplaceModeDedupsDuplicateRecords pins the replace
+// mode dedup contract: duplicate records within an RRSet (repeated BIND
+// lines or CSV rows) collapse to their first occurrence before the PATCH
+// reaches PowerDNS, and the caller's parsed rrsets slice is not mutated.
+func TestImportRecordsBatch_ReplaceModeDedupsDuplicateRecords(t *testing.T) {
+	mock := &batchMockPDNS{}
+	_, client := testutil.NewTestPDNSServer(t, mock.handler(t))
+	db := testutil.NewTestDB(t)
+	s := New(db, client)
+	ctx := context.Background()
+	adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+	admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
+
+	rrsets := []models.RRSet{{
+		Name: "www.example.com.", Type: "A", TTL: 3600,
+		Records: []models.RecordInfo{
+			{Content: "5.6.7.8"},
+			{Content: "5.6.7.8"},
+			{Content: "9.9.9.9"},
+		},
+	}}
+	audit := BatchAudit{
+		Action:  "import_zone",
+		Details: func(ex, p []models.RRSet) string { return "imported via test" },
+	}
+
+	if err := s.ImportRecordsBatch(ctx, admin, "example.com.", rrsets, "replace", audit); err != nil {
+		t.Fatalf("ImportRecordsBatch(replace): %v", err)
+	}
+	if n := mock.patches.Load(); n != 1 {
+		t.Fatalf("ImportRecordsBatch(replace) made %d PATCH calls, want exactly 1", n)
+	}
+	if len(mock.sent) != 1 {
+		t.Fatalf("captured patch = %+v, want a single RRSet", mock.sent)
+	}
+	got := mock.sent[0].Records
+	if len(got) != 2 || got[0].Content != "5.6.7.8" || got[1].Content != "9.9.9.9" {
+		t.Errorf("patched records = %+v, want [5.6.7.8 9.9.9.9] in first-occurrence order", got)
+	}
+	if len(rrsets[0].Records) != 3 {
+		t.Errorf("caller's rrsets slice was mutated: len(rrsets[0].Records) = %d, want 3", len(rrsets[0].Records))
 	}
 }
 
