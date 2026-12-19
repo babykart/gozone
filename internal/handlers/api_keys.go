@@ -255,6 +255,18 @@ func (h *Handler) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The Auth middleware validated this request against the version it
+	// read at entry (user.CredentialVersion); the row-lock read above is
+	// the authoritative value. A mismatch means a credential-invalidating
+	// event (password change, admin lock or disable) landed between the
+	// two reads: refuse to mint a key that would survive the rotation and
+	// send the stale session back to login. The deferred rollback
+	// discards the open transaction, so nothing is persisted.
+	if credentialVersion != user.CredentialVersion {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return
+	}
+
 	// Cap the number of keys a single user may own. An API key carries its
 	// owner's full permissions, so unbounded accumulation defeats expiry
 	// hygiene. The count runs inside the creation transaction behind the
