@@ -395,6 +395,106 @@ func TestDeleteTemplateRecord(t *testing.T) {
 	}
 }
 
+func TestDeleteTemplate_AuditCarriesNameAndBeforeImage(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	userID := seedUserWithHash(t, h, "admin", "pass", "admin")
+	templateID := insertReturnID(t, h.DB,
+		"INSERT INTO zone_templates (name, description, is_builtin) VALUES (?, ?, 0)",
+		"audit-delete-tmpl", "Template scheduled for deletion",
+	)
+	templateIDStr := strconv.FormatInt(templateID, 10)
+
+	user := &models.User{ID: userID, Username: "admin", Role: "admin"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/templates/"+templateIDStr+"/delete", nil)
+	r.SetPathValue("template_id", templateIDStr)
+	r = withUserContext(r, user)
+	h.DeleteTemplate(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+
+	var details, oldValue string
+	if err := h.DB.QueryRow("SELECT details, old_value FROM activity_logs WHERE action = 'delete_template'").Scan(&details, &oldValue); err != nil {
+		t.Fatalf("read delete_template audit row: %v", err)
+	}
+
+	wantDetails := "Deleted template audit-delete-tmpl (id: " + templateIDStr + ")"
+	if details != wantDetails {
+		t.Errorf("details = %q, want %q", details, wantDetails)
+	}
+
+	var snapshot struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal([]byte(oldValue), &snapshot); err != nil {
+		t.Fatalf("old_value must be a JSON object, got %q: %v", oldValue, err)
+	}
+	if snapshot.Name != "audit-delete-tmpl" || snapshot.Description != "Template scheduled for deletion" {
+		t.Errorf("old_value snapshot = %+v, want the deleted template's name and description", snapshot)
+	}
+}
+
+func TestDeleteTemplateRecord_AuditCarriesRecordAndTemplate(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	userID := seedUserWithHash(t, h, "admin", "pass", "admin")
+	templateID := seedTemplate(t, h, "audit-record-tmpl", "")
+	// MX with a non-zero priority and disabled=1: the audit snapshot must
+	// carry all six columns, including the ones that default to zero.
+	recordID := insertReturnID(t, h.DB,
+		"INSERT INTO zone_template_records (template_id, name, type, content, ttl, priority, disabled) VALUES (?, ?, ?, ?, ?, ?, 1)",
+		templateID, "mail", "MX", "mail.example.com.", 3600, 10,
+	)
+	templateIDStr := strconv.FormatInt(templateID, 10)
+	recordIDStr := strconv.FormatInt(recordID, 10)
+
+	user := &models.User{ID: userID, Username: "admin", Role: "admin"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/templates/"+templateIDStr+"/records/"+recordIDStr+"/delete", nil)
+	r.SetPathValue("template_id", templateIDStr)
+	r.SetPathValue("record_id", recordIDStr)
+	r = withUserContext(r, user)
+	h.DeleteTemplateRecord(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+
+	var details, oldValue string
+	if err := h.DB.QueryRow("SELECT details, old_value FROM activity_logs WHERE action = 'delete_template_record'").Scan(&details, &oldValue); err != nil {
+		t.Fatalf("read delete_template_record audit row: %v", err)
+	}
+
+	wantDetails := "Deleted MX record mail from template audit-record-tmpl"
+	if details != wantDetails {
+		t.Errorf("details = %q, want %q", details, wantDetails)
+	}
+
+	var snapshot struct {
+		Name     string `json:"name"`
+		Type     string `json:"type"`
+		Content  string `json:"content"`
+		TTL      int    `json:"ttl"`
+		Priority int    `json:"priority"`
+		Disabled int    `json:"disabled"`
+	}
+	if err := json.Unmarshal([]byte(oldValue), &snapshot); err != nil {
+		t.Fatalf("old_value must be a JSON object, got %q: %v", oldValue, err)
+	}
+	if snapshot.Name != "mail" || snapshot.Type != "MX" || snapshot.Content != "mail.example.com." ||
+		snapshot.TTL != 3600 || snapshot.Priority != 10 || snapshot.Disabled != 1 {
+		t.Errorf("old_value snapshot = %+v, want the deleted MX mail mail.example.com. ttl=3600 prio=10 disabled record", snapshot)
+	}
+}
+
 func TestApplyTemplateToZone(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
