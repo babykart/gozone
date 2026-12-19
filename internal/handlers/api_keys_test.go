@@ -980,3 +980,116 @@ func TestCreateAPIKey_FieldLengthLimit(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateAPIKey_DeniesWhenCredentialVersionRotatedMidFlight is the
+// credential-rotation race regression: Auth validates the session's
+// credential_version at request entry, then CreateAPIKey re-reads the live
+// users.credential_version under LockUserRow. If a password change, admin
+// lock or disable lands between those two reads, stamping the new key with
+// the post-rotation version would let it survive the rotation it raced.
+// Any mismatch between the request's user.CredentialVersion and the locked
+// row must abort with a 303 to /login and roll back the transaction so no
+// api_keys row, new-key flash cookie or create_api_key audit entry is
+// produced. The reverse mismatch (context newer than the DB row) must fail
+// closed the same way.
+func TestCreateAPIKey_DeniesWhenCredentialVersionRotatedMidFlight(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		contextVersion int64
+		dbVersion      int64
+	}{
+		{"rotation crossed creation", 1, 2},
+		{"reverse mismatch fails closed", 2, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newTestHandler(t)
+			userID := testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+			if _, err := h.DB.ExecContext(context.Background(),
+				"UPDATE users SET credential_version = ? WHERE id = ?", tc.dbVersion, userID,
+			); err != nil {
+				t.Fatalf("set credential_version: %v", err)
+			}
+
+			user := &models.User{ID: userID, Username: "admin", Role: "admin", CredentialVersion: tc.contextVersion}
+			ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/profile/api-keys/create", strings.NewReader("description=rotated&scope=api:write"))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = r.WithContext(ctx)
+			h.CreateAPIKey(w, r)
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("expected redirect 303, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			if loc := w.Header().Get("Location"); loc != "/login" {
+				t.Errorf("expected Location /login, got %q", loc)
+			}
+			if got := countAPIKeys(t, h.DB, userID); got != 0 {
+				t.Errorf("no api_keys row may survive a credential_version mismatch, got %d", got)
+			}
+			for _, c := range w.Result().Cookies() {
+				if c.Name == constants.NewAPIKeyCookieName && c.Value != "" {
+					t.Errorf("no non-empty %s cookie may be set on a rejected creation, got %q", constants.NewAPIKeyCookieName, c.Value)
+				}
+			}
+			var logCount int
+			if err := h.DB.QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM activity_logs WHERE action = 'create_api_key' AND user_id = ?", userID,
+			).Scan(&logCount); err != nil {
+				t.Fatalf("count create_api_key logs: %v", err)
+			}
+			if logCount != 0 {
+				t.Errorf("no create_api_key activity log may be written on a rejected creation, got %d", logCount)
+			}
+		})
+	}
+}
+
+// TestCreateAPIKey_ControlEqualVersionStampsStoredVersion pins the happy path
+// when the session's credential_version still matches the locked users row:
+// creation succeeds and api_keys.credential_version carries the version read
+// under LockUserRow, so the rotation guard must not over-block equal
+// versions.
+func TestCreateAPIKey_ControlEqualVersionStampsStoredVersion(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	userID := testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	if _, err := h.DB.ExecContext(context.Background(),
+		"UPDATE users SET credential_version = ? WHERE id = ?", 3, userID,
+	); err != nil {
+		t.Fatalf("set credential_version: %v", err)
+	}
+
+	user := &models.User{ID: userID, Username: "admin", Role: "admin", CredentialVersion: 3}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/profile/api-keys/create", strings.NewReader("description=control&scope=api:write"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = r.WithContext(ctx)
+	h.CreateAPIKey(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected redirect 303, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/profile/api-keys") || !strings.Contains(loc, "flash=created") {
+		t.Errorf("expected redirect to /profile/api-keys with flash=created, got %q", loc)
+	}
+
+	var storedVersion int64
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT credential_version FROM api_keys WHERE user_id = ?", userID,
+	).Scan(&storedVersion); err != nil {
+		t.Fatalf("select api_keys.credential_version: %v", err)
+	}
+	if storedVersion != 3 {
+		t.Errorf("stored credential_version = %d, want 3", storedVersion)
+	}
+}
