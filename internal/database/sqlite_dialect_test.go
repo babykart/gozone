@@ -141,15 +141,207 @@ func TestSQLiteDialect_DSN_Pragmas(t *testing.T) {
 
 // TestSQLiteDialect_DSN_OverridesCallerPragmas pins that the correctness
 // pragmas are not tuning knobs: a DSN that arrives with different values gets
-// them overwritten rather than honoured.
+// them overwritten rather than honoured, whether spelled with the canonical
+// key or one of the driver's documented aliases (_journal, _fk, _timeout).
 func TestSQLiteDialect_DSN_OverridesCallerPragmas(t *testing.T) {
 	d := &sqliteDialect{}
-	got := d.DSN("file:/tmp/gozone.db?_journal_mode=DELETE&_busy_timeout=0")
-	if !strings.Contains(got, "_journal_mode=WAL") || strings.Contains(got, "DELETE") {
-		t.Errorf("journal_mode must be forced to WAL, got %s", got)
+	cases := []struct {
+		name    string
+		in      string
+		want    []string
+		notWant []string
+	}{
+		{
+			name:    "canonical keys",
+			in:      "file:/tmp/gozone.db?_journal_mode=DELETE&_busy_timeout=0",
+			want:    []string{"_journal_mode=WAL", "_busy_timeout=5000"},
+			notWant: []string{"DELETE", "_busy_timeout=0"},
+		},
+		{
+			name:    "foreign keys alias",
+			in:      "file:/tmp/gozone.db?_fk=0",
+			want:    []string{"_foreign_keys=on"},
+			notWant: []string{"_fk=0", "_fk="},
+		},
+		{
+			name:    "journal mode alias",
+			in:      "file:/tmp/gozone.db?_journal=DELETE",
+			want:    []string{"_journal_mode=WAL"},
+			notWant: []string{"_journal=DELETE", "DELETE", "_journal="},
+		},
+		{
+			name: "busy timeout alias",
+			in:   "file:/tmp/gozone.db?_timeout=1",
+			want: []string{"_busy_timeout=5000"},
+			// "_timeout=" alone would also match the tail of "_busy_timeout=".
+			notWant: []string{"_timeout=1", "?_timeout=", "&_timeout="},
+		},
+		{
+			name:    "all aliases mixed",
+			in:      "file:/tmp/gozone.db?_fk=0&_journal=DELETE&_timeout=1",
+			want:    []string{"_foreign_keys=on", "_journal_mode=WAL", "_busy_timeout=5000"},
+			notWant: []string{"_fk=", "_journal=", "DELETE", "_timeout=1", "?_timeout=", "&_timeout="},
+		},
+		{
+			name:    "other params preserved",
+			in:      "file:/tmp/gozone.db?_fk=0&cache=shared",
+			want:    []string{"cache=shared", "_foreign_keys=on"},
+			notWant: []string{"_fk=0", "_fk="},
+		},
+		{
+			// The driver parses the parameter list with url.ParseQuery, which
+			// percent-decodes KEYS: an encoded pragma spelling must hit the
+			// drop-list too, or it survives and wins over the appended
+			// pragma.
+			name:    "encoded fk alias key",
+			in:      "file:/tmp/gozone.db?%5Ffk=0",
+			want:    []string{"_foreign_keys=on"},
+			notWant: []string{"%5Ffk=0"},
+		},
+		{
+			name:    "encoded journal alias key",
+			in:      "file:/tmp/gozone.db?%5Fjournal=DELETE",
+			want:    []string{"_journal_mode=WAL"},
+			notWant: []string{"%5Fjournal=", "DELETE"},
+		},
+		{
+			name:    "encoded canonical key",
+			in:      "file:/tmp/gozone.db?%5Fjournal%5Fmode=DELETE",
+			want:    []string{"_journal_mode=WAL"},
+			notWant: []string{"%5Fjournal", "DELETE"},
+		},
+		{
+			name:    "encoded key with plain alias preserved sibling",
+			in:      "file:/tmp/gozone.db?%5Ftimeout=1&cache=shared",
+			want:    []string{"cache=shared", "_busy_timeout=5000"},
+			notWant: []string{"%5Ftimeout=", "1&cache"},
+		},
 	}
-	if !strings.Contains(got, "_busy_timeout=5000") || strings.Contains(got, "_busy_timeout=0") {
-		t.Errorf("busy_timeout must be forced to 5000, got %s", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := d.DSN(tc.in)
+			if !strings.HasPrefix(got, "file:/tmp/gozone.db?") {
+				t.Fatalf("path must be preserved, got %s", got)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("DSN missing %s: %s", want, got)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(got, notWant) {
+					t.Errorf("DSN must not contain %q: %s", notWant, got)
+				}
+			}
+		})
+	}
+}
+
+// TestSQLiteDialect_DSN_AliasPragmasEnforcedOnOpen opens a real SQLite
+// database whose caller DSN carries the driver's alias spellings with
+// weakening values, and verifies the live connection still enforces the
+// correctness pragmas (foreign_keys on, WAL journal, 5000ms busy timeout).
+func TestSQLiteDialect_DSN_AliasPragmasEnforcedOnOpen(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "gozone.db") + "?_fk=0&_journal=DELETE&_timeout=1"
+	db, err := New(&config.DatabaseConfig{Driver: "sqlite3", DSN: dsn})
+	if err != nil {
+		t.Fatalf("New with alias pragma DSN: %v", err)
+	}
+	defer db.Close()
+
+	var fkEnabled int
+	if err := db.Conn.QueryRow("PRAGMA foreign_keys").Scan(&fkEnabled); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fkEnabled != 1 {
+		t.Errorf("PRAGMA foreign_keys = %d, want 1 (_fk=0 must be stripped)", fkEnabled)
+	}
+
+	var journalMode string
+	if err := db.Conn.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Errorf("PRAGMA journal_mode = %q, want wal (_journal=DELETE must be stripped)", journalMode)
+	}
+
+	var busyTimeout int
+	if err := db.Conn.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("query busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Errorf("PRAGMA busy_timeout = %d, want 5000 (_timeout=1 must be stripped)", busyTimeout)
+	}
+
+	// A child referencing a parent row must be removed when the parent is
+	// deleted (ON DELETE CASCADE), and a child without a parent must fail.
+	var userID int64
+	if err := db.Conn.QueryRow(
+		`INSERT INTO users (username, email, password_hash) VALUES ('fkparent', 'fkparent@example.com', 'x') RETURNING id`,
+	).Scan(&userID); err != nil {
+		t.Fatalf("insert parent user: %v", err)
+	}
+	if _, err := db.Conn.Exec(
+		`INSERT INTO api_keys (user_id, key_hash) VALUES (?, 'fk-child-hash')`, userID,
+	); err != nil {
+		t.Fatalf("insert child api_key: %v", err)
+	}
+	if _, err := db.Conn.Exec(`DELETE FROM users WHERE id = ?`, userID); err != nil {
+		t.Fatalf("delete parent user: %v", err)
+	}
+	var childCount int
+	if err := db.Conn.QueryRow(
+		`SELECT COUNT(*) FROM api_keys WHERE key_hash = 'fk-child-hash'`,
+	).Scan(&childCount); err != nil {
+		t.Fatalf("count child api_keys: %v", err)
+	}
+	if childCount != 0 {
+		t.Errorf("ON DELETE CASCADE left %d orphan api_keys rows", childCount)
+	}
+
+	if _, err := db.Conn.Exec(
+		`INSERT INTO api_keys (user_id, key_hash) VALUES (999999, 'fk-orphan-hash')`,
+	); err == nil {
+		t.Error("inserting an api_key without a parent user must fail with a foreign-key violation")
+	} else if !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+		t.Errorf("expected FOREIGN KEY constraint failed, got %v", err)
+	}
+}
+
+// TestSQLiteDialect_DSN_EncodedAliasPragmasEnforcedOnOpen mirrors the alias
+// live-open proof with PERCENT-ENCODED pragma keys: the driver decodes keys
+// via url.ParseQuery, so an encoded spelling must be stripped too or the
+// bypass survives end-to-end.
+func TestSQLiteDialect_DSN_EncodedAliasPragmasEnforcedOnOpen(t *testing.T) {
+	dsn := "file:" + filepath.Join(t.TempDir(), "gozone.db") + "?%5Ffk=0&%5Fjournal=DELETE&%5Ftimeout=1"
+	db, err := New(&config.DatabaseConfig{Driver: "sqlite3", DSN: dsn})
+	if err != nil {
+		t.Fatalf("New with encoded alias pragma DSN: %v", err)
+	}
+	defer db.Close()
+
+	var fkEnabled int
+	if err := db.Conn.QueryRow("PRAGMA foreign_keys").Scan(&fkEnabled); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fkEnabled != 1 {
+		t.Errorf("PRAGMA foreign_keys = %d, want 1 (%%5Ffk=0 must be decoded and stripped)", fkEnabled)
+	}
+
+	var journalMode string
+	if err := db.Conn.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Errorf("PRAGMA journal_mode = %q, want wal (%%5Fjournal=DELETE must be decoded and stripped)", journalMode)
+	}
+
+	var busyTimeout int
+	if err := db.Conn.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout); err != nil {
+		t.Fatalf("query busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Errorf("PRAGMA busy_timeout = %d, want 5000 (%%5Ftimeout=1 must be decoded and stripped)", busyTimeout)
 	}
 }
 

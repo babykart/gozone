@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -64,8 +65,9 @@ func sqliteDSNDir(dsn string) string {
 	return filepath.Dir(path)
 }
 
-// An existing value for any of these keys in the caller's DSN is overwritten:
-// they are correctness settings, not tuning knobs.
+// An existing value for any of these keys (or the driver's documented alias
+// spellings) in the caller's DSN is overwritten: they are correctness
+// settings, not tuning knobs.
 //
 // The pragmas are appended by string concatenation, never by re-encoding the
 // DSN through net/url: u.String() percent-encodes the path, and the SQLite
@@ -84,10 +86,14 @@ func (s *sqliteDialect) DSN(dsn string) string {
 		return dsn + "?" + pragmas
 	}
 	// Drop caller-provided values for the pragma keys so the appended ones
-	// win, keeping every other parameter verbatim (no re-encoding).
+	// win, keeping every other parameter verbatim (no re-encoding). The key
+	// is percent-decoded for the drop-list test because the driver parses
+	// the parameter list with url.ParseQuery, which decodes keys: an
+	// encoded spelling of a pragma key (%5Ffk) would otherwise survive the
+	// filter and win over the appended pragma.
 	var kept []string
 	for _, param := range strings.Split(query, "&") {
-		if key, _, _ := strings.Cut(param, "="); sqlitePragmaKeys[key] {
+		if key, _, _ := strings.Cut(param, "="); sqlitePragmaKeys[pragmaDropKey(key)] {
 			continue
 		}
 		if param != "" {
@@ -100,11 +106,30 @@ func (s *sqliteDialect) DSN(dsn string) string {
 	return path + "?" + strings.Join(kept, "&") + "&" + pragmas
 }
 
-// sqlitePragmaKeys are the correctness pragmas DSN always overwrites.
+// sqlitePragmaKeys are the correctness pragmas DSN always overwrites,
+// covering both the canonical keys and the driver's documented alias
+// spellings (the driver honours either spelling if left in the DSN).
 var sqlitePragmaKeys = map[string]bool{
 	"_journal_mode": true,
+	"_journal":      true, // driver alias of _journal_mode
 	"_foreign_keys": true,
+	"_fk":           true, // driver alias of _foreign_keys
 	"_busy_timeout": true,
+	"_timeout":      true, // driver alias of _busy_timeout
+}
+
+// pragmaDropKey percent-decodes a DSN parameter key the way the driver sees
+// it: mattn/go-sqlite3 parses the parameter list with url.ParseQuery, which
+// decodes keys, so an encoded spelling of a pragma key (%5Ffk) would
+// otherwise survive the drop-list and win over the appended pragma. The
+// decoding only decides whether the parameter is dropped; retained
+// parameters are still copied through byte-identical. A key that does not
+// decode cleanly is compared as-is.
+func pragmaDropKey(key string) string {
+	if unescaped, err := url.QueryUnescape(key); err == nil {
+		return unescaped
+	}
+	return key
 }
 
 // MaxOpenConns pins the pool to a single connection. SQLite allows exactly
