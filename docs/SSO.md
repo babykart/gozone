@@ -96,9 +96,9 @@ overridden with `GOZONE_OIDC_*` environment variables.
 |-----------|----------------------|---------|-------------|
 | `oidc.enabled` | `GOZONE_OIDC_ENABLED` | `false` | Master switch. |
 | `oidc.allow_local_login` | `GOZONE_OIDC_ALLOW_LOCAL_LOGIN` | `true` | Keep the username/password form alongside SSO buttons. `false` hides the form **and** makes `POST /login` refuse password authentication — SSO (and its MFA) cannot be bypassed with local credentials. Inert when SSO is disabled. |
-| `oidc.allowed_email_domains` | `GOZONE_OIDC_ALLOWED_EMAIL_DOMAINS` | *(empty)* | Restrict which e-mail domains may establish a **new** SSO association: both the e-mail link to an existing local account (privileged accounts — admin/operator — are **never** e-mail-linked — see below) and auto-provisioning require the claim's e-mail domain to be listed (exact, case-insensitive). When set, provisioning without an e-mail claim is refused. Existing `(issuer, subject)` links keep working. Empty accepts every domain — with public presets (Google, GitHub) that means any IdP account can link or be provisioned. |
+| `oidc.allowed_email_domains` | `GOZONE_OIDC_ALLOWED_EMAIL_DOMAINS` | *(empty)* | Restrict which e-mail domains may establish a **new** SSO association: both the e-mail link to an existing local account (privileged accounts — admin/operator — are **never** e-mail-linked — see below) and auto-provisioning require the claim's e-mail domain to be listed (exact, case-insensitive). When set, provisioning without an e-mail claim is refused, and provisioning additionally requires `email_verified: true` unless `oidc.require_verified_email: false`. Existing `(issuer, subject)` links keep working. Empty accepts every domain — with public presets (Google, GitHub) that means any IdP account can link or be provisioned. |
 | `oidc.auto_provision` | `GOZONE_OIDC_AUTO_PROVISION` | `false` | Create a local user on first SSO login. Gates only NEW account creation. When `false`, login still succeeds for a pre-existing external-identity link, or for an existing **user-role** (non-privileged) local account whose email matches a *verified* IdP email (`email_verified: true`). Privileged accounts (admin/operator) are never linked by email — bind the identity manually if needed. |
-| `oidc.require_verified_email` | `GOZONE_OIDC_REQUIRE_VERIFIED_EMAIL` | `true` | Require `email_verified: true` to link an existing local account by email. Set to `false` for a trusted IdP whose emails are authoritative but not marked verified (e.g. a Keycloak realm that does not emit `email_verified`); linking then keys on the email alone. Only affects email linking, never provisioning. |
+| `oidc.require_verified_email` | `GOZONE_OIDC_REQUIRE_VERIFIED_EMAIL` | `true` | Require `email_verified: true` to link an existing local account by email. Set to `false` for a trusted IdP whose emails are authoritative but not marked verified (e.g. a Keycloak realm that does not emit `email_verified`); linking then keys on the email alone. Affects email linking always, and provisioning when `oidc.allowed_email_domains` is set; without a domain filter it affects linking only. |
 | `oidc.default_role` | `GOZONE_OIDC_DEFAULT_ROLE` | `user` | Role for auto-provisioned users (`admin`, `operator` or `user`). |
 | `oidc.scopes` | `GOZONE_OIDC_SCOPES` | `[openid, profile, email]` | Global fallback scopes (`openid` is always added). |
 | `oidc.role_claim` | `GOZONE_OIDC_ROLE_CLAIM` | *(none)* | Dotted claim path inspected for role mapping (e.g. `groups`, `realm_access.roles`). Empty disables role mapping. |
@@ -107,6 +107,15 @@ overridden with `GOZONE_OIDC_*` environment variables.
 | `oidc.group_claim` | `GOZONE_OIDC_GROUP_CLAIM` | *(none)* | Dotted claim path inspected for zone-group mapping. Empty disables group mapping. |
 | `oidc.group_mapping` | *(YAML only)* | `{}` | Maps an IdP claim value → a GoZone `zone_group` name. |
 | `oidc.jwks_cache_ttl_minutes` | `GOZONE_OIDC_JWKS_CACHE_TTL_MINUTES` | `60` | How long a provider's signing keys are cached before a proactive background refresh (so key rotation is picked up without a verification miss). `0` disables proactive refresh (keys are still fetched on first use and on an unknown kid). |
+
+> **Upgrade note:** on upgrade, provisioning starts failing for deployments
+> with non-empty `oidc.allowed_email_domains`, `oidc.auto_provision: true`,
+> and `oidc.require_verified_email: true` when the IdP omits `email_verified`
+> or asserts `email_verified: false`; existing linked users keep working.
+> Have the IdP emit `email_verified: true`, or set
+> `oidc.require_verified_email: false` for a trusted IdP. If exposure is
+> suspected, audit users previously provisioned through unverified claims
+> (existing links are not revoked).
 
 ### Per-provider fields (`oidc.providers[]`)
 
