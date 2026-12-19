@@ -322,7 +322,10 @@ type OIDCConfig struct {
 	// at a compromised IdP. Set to false when the IdP is trusted and its emails
 	// are authoritative but not necessarily marked verified (e.g. a Keycloak
 	// realm where email_verified is not emitted); linking then keys on the email
-	// alone. Has no effect when no local account matches the email.
+	// alone. It also gates auto-provisioning when AllowedEmailDomains is set:
+	// a new account in a sanctioned domain requires a verified e-mail claim
+	// unless this flag is false. Without a domain filter it affects linking
+	// only.
 	RequireVerifiedEmail bool `yaml:"require_verified_email"`
 	// DefaultRole is the role assigned to auto-provisioned users ("admin",
 	// "operator" or "user"). Default "user".

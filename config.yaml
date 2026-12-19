@@ -214,7 +214,9 @@ oidc:
   allow_local_login: true
   # Restrict which e-mail domains may establish a NEW SSO association (e-mail
   # link to an existing ordinary account and auto-provisioning; privileged
-  # accounts — admin/operator — are never e-mail-linked).
+  # accounts — admin/operator — are never e-mail-linked). When set,
+  # auto-provisioning also requires email_verified: true unless
+  # oidc.require_verified_email is false.
   # Empty accepts every domain; entries are lowercased, a leading "@" is OK.
   # Existing (issuer, subject) links are unaffected.
   # allowed_email_domains:

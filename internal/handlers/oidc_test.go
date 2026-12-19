@@ -625,6 +625,224 @@ func TestResolveSSOUser_ExistingLinkUnaffectedByDomainFilter(t *testing.T) {
 	}
 }
 
+// TestResolveSSOUser_ProvisionBlockedByUnverifiedEmailUnderFilter pins the
+// e-mail verification gate on auto-provisioning when oidc.allowed_email_domains
+// is set: an IdP-asserted address in a sanctioned domain must still carry
+// email_verified=true unless the operator explicitly opts out via
+// oidc.require_verified_email=false. Without that gate, an IdP account
+// asserting an unverified address in the sanctioned domain would be
+// auto-provisioned into it.
+func TestResolveSSOUser_ProvisionBlockedByUnverifiedEmailUnderFilter(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name                 string
+		requireVerifiedEmail bool
+		emailVerified        bool
+		wantErr              string
+		wantProvisioned      bool
+	}{
+		{
+			name:                 "unverified_email_refused_under_filter",
+			requireVerifiedEmail: true,
+			emailVerified:        false,
+			wantErr:              "sso e-mail domain not allowed for auto-provisioning",
+			wantProvisioned:      false,
+		},
+		{
+			// Control (already green today): a verified e-mail in the allowed
+			// domain provisions normally with the default role and identity link.
+			name:                 "verified_email_provisioned_under_filter",
+			requireVerifiedEmail: true,
+			emailVerified:        true,
+			wantProvisioned:      true,
+		},
+		{
+			// Control (already green today): an explicit
+			// require_verified_email=false opt-out trusts the IdP's unverified
+			// e-mail claim for trusted IdPs that do not emit email_verified.
+			name:                 "unverified_email_provisioned_when_require_verified_disabled",
+			requireVerifiedEmail: false,
+			emailVerified:        false,
+			wantProvisioned:      true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHandler(t)
+			h.Cfg.OIDC.AutoProvision = true
+			h.Cfg.OIDC.RequireVerifiedEmail = tc.requireVerifiedEmail
+			h.Cfg.OIDC.AllowedEmailDomains = []string{"corp.example"}
+			h.Cfg.OIDC.DefaultRole = "user"
+			ctx := context.Background()
+			claims := &oidc.Claims{
+				Issuer:            "https://idp.example.com",
+				Subject:           "sub-corp-provision",
+				Email:             "mallory@corp.example",
+				EmailVerified:     tc.emailVerified,
+				PreferredUsername: "mallory",
+				Name:              "Mallory Corp",
+			}
+			got, err := h.resolveSSOUser(ctx, claims)
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Errorf("expected error %q, got nil (provisioned user %+v)", tc.wantErr, got)
+				} else if err.Error() != tc.wantErr {
+					t.Errorf("expected error %q, got %q", tc.wantErr, err.Error())
+				}
+			} else if err != nil {
+				t.Fatalf("resolveSSOUser: %v", err)
+			}
+
+			var userCount int
+			if err := h.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {
+				t.Fatalf("count users: %v", err)
+			}
+			var identityCount int
+			if err := h.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM external_identities").Scan(&identityCount); err != nil {
+				t.Fatalf("count external_identities: %v", err)
+			}
+
+			if !tc.wantProvisioned {
+				if userCount != 0 {
+					t.Errorf("no user must be provisioned for an unverified e-mail under a domain filter, found %d", userCount)
+				}
+				if identityCount != 0 {
+					t.Errorf("no external identity row may be written when provisioning is refused, found %d", identityCount)
+				}
+				return
+			}
+
+			if got == nil {
+				t.Fatal("expected a provisioned user, got nil")
+			}
+			if userCount != 1 {
+				t.Errorf("expected exactly 1 provisioned user, got %d", userCount)
+			}
+			if got.Email != claims.Email || got.Username != "mallory" {
+				t.Errorf("expected provisioned mallory@corp.example (mallory), got %+v", got)
+			}
+			if got.Role != "user" {
+				t.Errorf("expected default role user, got %q", got.Role)
+			}
+			if identityCount != 1 {
+				t.Errorf("expected 1 external identity row for the provisioned user, got %d", identityCount)
+			}
+			linked, err := h.DB.FindUserByExternalIdentity(ctx, claims.Issuer, claims.Subject)
+			if err != nil {
+				t.Fatalf("FindUserByExternalIdentity: %v", err)
+			}
+			if linked == nil || linked.ID != got.ID {
+				t.Errorf("provisioned user must be linked to (issuer, subject), got %+v", linked)
+			}
+		})
+	}
+}
+
+// TestResolveSSOUser_SynthesizedEmailProvisionWithoutFilter is the
+// backward-compatibility control for the provisioning verification gate: with
+// NO oidc.allowed_email_domains filter configured, an IdP that emits no e-mail
+// claim still auto-provisions a synthesized sso+...@gozone.local account even
+// when require_verified_email is true. The verification gate only tightens
+// filtered provisioning; unfiltered provisioning stays byte-identical.
+func TestResolveSSOUser_SynthesizedEmailProvisionWithoutFilter(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = true
+	h.Cfg.OIDC.RequireVerifiedEmail = true
+	h.Cfg.OIDC.AllowedEmailDomains = nil
+	h.Cfg.OIDC.DefaultRole = "user"
+	ctx := context.Background()
+	claims := &oidc.Claims{
+		Issuer:            "https://idp.example.com",
+		Subject:           "sub-no-email-unverified",
+		Email:             "",
+		EmailVerified:     false,
+		PreferredUsername: "noemail",
+		Name:              "No Email",
+	}
+	got, err := h.resolveSSOUser(ctx, claims)
+	if err != nil {
+		t.Fatalf("resolveSSOUser without filter and without e-mail claim: %v", err)
+	}
+	if !strings.HasPrefix(got.Email, "sso+") || !strings.HasSuffix(got.Email, "@gozone.local") {
+		t.Errorf("expected synthesized sso+...@gozone.local e-mail, got %q", got.Email)
+	}
+	if got.Role != "user" {
+		t.Errorf("expected default role user, got %q", got.Role)
+	}
+	var storedEmail string
+	if err := h.DB.QueryRowContext(ctx, "SELECT email FROM users WHERE id = ?", got.ID).Scan(&storedEmail); err != nil {
+		t.Fatalf("read stored e-mail: %v", err)
+	}
+	if storedEmail != got.Email {
+		t.Errorf("persisted e-mail = %q, want %q", storedEmail, got.Email)
+	}
+	var identityRows int
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM external_identities WHERE user_id = ? AND issuer = ? AND subject = ?",
+		got.ID, claims.Issuer, claims.Subject).Scan(&identityRows); err != nil {
+		t.Fatalf("count external_identities: %v", err)
+	}
+	if identityRows != 1 {
+		t.Errorf("expected 1 external identity row for the synthesized account, got %d", identityRows)
+	}
+}
+
+// TestResolveSSOUser_UnverifiedEmailNoLinkUnderFilter pins the e-mail-link
+// side of the combined policy (GREEN by design — the link branch already
+// enforces both gates): with allowed_email_domains set, require_verified_email
+// on (explicit) and auto_provision off, an unverified e-mail claim matching an
+// existing ordinary local account in an allowed domain must neither link the
+// identity nor create a user.
+func TestResolveSSOUser_UnverifiedEmailNoLinkUnderFilter(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	h.Cfg.OIDC.AutoProvision = false
+	h.Cfg.OIDC.RequireVerifiedEmail = true
+	h.Cfg.OIDC.AllowedEmailDomains = []string{"corp.example"}
+	ctx := context.Background()
+	localID := insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role, enabled) VALUES (?, ?, ?, ?, 1)`,
+		"localcorp", "victim@corp.example", "$2a$04$placeholderhashplaceholderhashplaceholderhashplaceholde", "user")
+
+	claims := &oidc.Claims{
+		Issuer:            "https://idp.example.com",
+		Subject:           "sub-unverified-link",
+		Email:             "victim@corp.example",
+		EmailVerified:     false,
+		PreferredUsername: "attacker",
+	}
+	_, err := h.resolveSSOUser(ctx, claims)
+	if err == nil {
+		t.Fatal("expected error: unverified e-mail must not link and auto_provision is disabled")
+	}
+	if !strings.Contains(err.Error(), "no linked local account and auto_provision is disabled") {
+		t.Errorf("expected the no-linked-account error, got %v", err)
+	}
+	linked, err := h.DB.FindUserByExternalIdentity(ctx, claims.Issuer, claims.Subject)
+	if err != nil {
+		t.Fatalf("FindUserByExternalIdentity: %v", err)
+	}
+	if linked != nil {
+		t.Errorf("unverified e-mail must not link to the local account, got %+v", linked)
+	}
+	var identityRows int
+	if err := h.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM external_identities WHERE user_id = ?", localID).Scan(&identityRows); err != nil {
+		t.Fatalf("count external_identities: %v", err)
+	}
+	if identityRows != 0 {
+		t.Errorf("local account must have no external identity rows, got %d", identityRows)
+	}
+	var userCount int
+	if err := h.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if userCount != 1 {
+		t.Errorf("no new user may be created (only the seeded local user), got %d users", userCount)
+	}
+}
+
 // TestResolveSSOUser_UnverifiedEmailLinksWhenRequireVerifiedEmailFalse verifies
 // that with oidc.require_verified_email=false, an existing local account is
 // linked by email even when the IdP does not assert email_verified — the
