@@ -295,10 +295,9 @@ func parseBindZone(data []byte, zoneID string) ([]models.RRSet, []skippedLine, e
 					skipped = append(skipped, skippedLine{Line: bl.text, Reason: "$ORIGIN directive requires a value"})
 					continue
 				}
-				origin = fields[1]
-				if !strings.HasSuffix(origin, ".") {
-					origin += "."
-				}
+				// Per RFC 1035 §5.1 a relative $ORIGIN resolves against
+				// the current origin; an absolute one passes through.
+				origin = resolveBindName(fields[1], origin)
 				// Case-variant $ORIGIN spellings must not split one zone
 				// into two owner-name spellings.
 				origin = dnsops.FoldName(origin)

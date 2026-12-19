@@ -452,7 +452,7 @@ Import offers two modes (merge is the default):
 
 Both modes snapshot the affected pre-import record sets into the import's activity entry (bounded in size; when the snapshot is truncated the activity details note how many record sets were affected versus shown). The snapshot is an audit before-image, not a full recovery mechanism.
 
-BIND names — record owners and RDATA targets alike — are resolved against the current `$ORIGIN` per RFC 1035: under `$ORIGIN example.com.`, `mail` in an MX record imports as `mail.example.com.`, and `target.example` in a CNAME imports as `target.example.example.com.`. Absolute names (trailing dot) are left unchanged.
+BIND names — record owners and RDATA targets alike — are resolved against the current `$ORIGIN` per RFC 1035: under `$ORIGIN example.com.`, `mail` in an MX record imports as `mail.example.com.`, and `target.example` in a CNAME imports as `target.example.example.com.`. Absolute names (trailing dot) are left unchanged. The `$ORIGIN` value itself follows the same rule: a dotless value (`$ORIGIN sub`) resolves against the current origin, an absolute value (`$ORIGIN sub.example.com.`) replaces it. Note the compatibility change: a dotless `$ORIGIN` used to be treated as absolute (`$ORIGIN example.com` meant `example.com.`); it now correctly means `example.com.example.com.` — add the trailing dot to absolute `$ORIGIN` values.
 
 **Disabled records**: BIND export skips records marked `disabled` (the BIND format has no concept of disabled). CSV export keeps them with `disabled=true` so the round-trip is preserved.
 
