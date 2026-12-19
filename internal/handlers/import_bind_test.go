@@ -966,6 +966,65 @@ func TestParseBindZone_DirectiveSpaceSeparators(t *testing.T) {
 	}
 }
 
+// TestParseBindZone_RelativeOriginResolvesAgainstCurrent pins RFC 1035 §5.1
+// for $ORIGIN itself: a value without a trailing dot is relative to the
+// CURRENT origin (not a new TLD), "@" keeps the current origin, and an
+// absolute value passes through unchanged.
+func TestParseBindZone_RelativeOriginResolvesAgainstCurrent(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		data      string
+		wantNames []string
+	}{
+		{
+			name:      "single_label",
+			data:      "$TTL 3600\n$ORIGIN sub\nwww IN A 192.0.2.1",
+			wantNames: []string{"www.sub.example.com."},
+		},
+		{
+			name:      "multi_label",
+			data:      "$TTL 3600\n$ORIGIN sub.deep\nwww IN A 192.0.2.1",
+			wantNames: []string{"www.sub.deep.example.com."},
+		},
+		{
+			name:      "chained",
+			data:      "$TTL 3600\n$ORIGIN a\nwww IN A 192.0.2.1\n$ORIGIN b\nmail IN A 192.0.2.2",
+			wantNames: []string{"www.a.example.com.", "mail.b.a.example.com."},
+		},
+		{
+			name:      "absolute_passthrough",
+			data:      "$TTL 3600\n$ORIGIN sub.example.com.\nwww IN A 192.0.2.1",
+			wantNames: []string{"www.sub.example.com."},
+		},
+		{
+			name:      "at_sign",
+			data:      "$TTL 3600\n$ORIGIN @\nwww IN A 192.0.2.1",
+			wantNames: []string{"www.example.com."},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rrsets, skipped, err := parseBindZone([]byte(tc.data), "example.com.")
+			if err != nil {
+				t.Fatalf("parseBindZone: %v", err)
+			}
+			if len(skipped) != 0 {
+				t.Fatalf("no line should be skipped, got %+v", skipped)
+			}
+			if len(rrsets) != len(tc.wantNames) {
+				t.Fatalf("expected %d rrsets, got %+v", len(tc.wantNames), rrsets)
+			}
+			for i, want := range tc.wantNames {
+				if rrsets[i].Name != want {
+					t.Errorf("rrset[%d] name = %q, want %q", i, rrsets[i].Name, want)
+				}
+			}
+		})
+	}
+}
+
 // TestParseBindZone_RejectsOutOfZoneOwners pins the in-zone contract: a
 // record whose resolved owner is neither the zone apex nor a subdomain of it
 // — via an out-of-zone $ORIGIN or an absolute out-of-zone owner — is reported
