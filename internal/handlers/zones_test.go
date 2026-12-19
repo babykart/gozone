@@ -165,6 +165,93 @@ func TestCreateZone_NormalizesNameAndNameservers(t *testing.T) {
 	}
 }
 
+// TestCreateZone_PurgesStaleGroupGrants pins the recreate contract on the web
+// path: a successful create immediately drops any lingering grant rows for the
+// canonical zone id, while a failed PowerDNS create leaves existing grants
+// untouched.
+func TestCreateZone_PurgesStaleGroupGrants(t *testing.T) {
+	t.Parallel()
+
+	seedGrant := func(t *testing.T, h *Handler, zone string) {
+		t.Helper()
+		gid := insertReturnID(t, h.DB, "INSERT INTO zone_groups (name, description) VALUES ('grp-"+zone+"', '')")
+		if _, err := h.DB.Exec("INSERT INTO zone_group_zones (group_id, zone_id) VALUES (?, ?)", gid, zone); err != nil {
+			t.Fatalf("seed grant for %s: %v", zone, err)
+		}
+	}
+	countGrants := func(t *testing.T, h *Handler, zone string) int {
+		t.Helper()
+		var n int
+		if err := h.DB.QueryRow("SELECT COUNT(*) FROM zone_group_zones WHERE zone_id = ?", zone).Scan(&n); err != nil {
+			t.Fatalf("count grants for %s: %v", zone, err)
+		}
+		return n
+	}
+
+	t.Run("purges stale grants on success", func(t *testing.T) {
+		h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				t.Errorf("expected POST, got %s", r.Method)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(models.Zone{ID: "back.example.com.", Name: "back.example.com.", Kind: "Native"})
+		})
+		defer pdnsSrv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+		seedGrant(t, h, "back.example.com.")
+
+		user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+		ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+		body := "name=back.example.com&kind=Native"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/zones/create", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.CreateZone(w, r.WithContext(ctx))
+
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected redirect 303, got %d (%s)", w.Code, w.Body.String())
+		}
+		if n := countGrants(t, h, "back.example.com."); n != 0 {
+			t.Errorf("group grants must be purged at create time, %d rows linger", n)
+		}
+
+		var auditCount int
+		h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_zone' AND zone_id='back.example.com.'").Scan(&auditCount)
+		if auditCount != 1 {
+			t.Errorf("expected 1 create_zone audit row, got %d", auditCount)
+		}
+	})
+
+	t.Run("keeps grants when PDNS create fails", func(t *testing.T) {
+		h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		defer pdnsSrv.Close()
+
+		testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+		seedGrant(t, h, "back.example.com.")
+
+		user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+		ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+		body := "name=back.example.com&kind=Native"
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/zones/create", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.CreateZone(w, r.WithContext(ctx))
+
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on PDNS failure, got %d", w.Code)
+		}
+		if n := countGrants(t, h, "back.example.com."); n != 1 {
+			t.Errorf("failed create must not purge existing grants, got %d rows", n)
+		}
+	})
+}
+
 // TestCreateZone_RejectsInvalidTemplateBeforeCreation pins the template
 // validation order: a selected template that is not a valid ID, no longer
 // exists, or has no records must fail BEFORE the zone is created — not

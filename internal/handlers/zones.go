@@ -438,6 +438,8 @@ func (h *Handler) CreateZone(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	dnsops.PurgeZoneGroupGrants(r.Context(), h.DB, zone.ID)
+
 	if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zone.ID, Action: "create_zone", Details: fmt.Sprintf("Created zone %s (kind: %s)", zone.Name, zone.Kind)}); err != nil {
 		logger.Error("failed to log create_zone activity", "zone_id", zone.ID, "error", err)
 	}
