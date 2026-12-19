@@ -447,6 +447,39 @@ func TestValidateRecordContent_SRVNumericFields(t *testing.T) {
 	}
 }
 
+// TestValidateRecordContent_SRVPriorityField verifies that in the 4-field SRV
+// form ("<priority> <weight> <port> <target>") the leading priority is
+// validated as a 16-bit unsigned integer (0-65535), while the 3-field form
+// ("<weight> <port> <target>", priority carried separately) is unchanged.
+func TestValidateRecordContent_SRVPriorityField(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr bool
+		errMsg  string
+	}{
+		{"4-field priority zero", "0 20 5060 sip.example.com.", false, ""},
+		{"4-field priority max", "65535 20 5060 sip.example.com.", false, ""},
+		{"4-field priority non-numeric", "abc 20 5060 sip.example.com.", true, `SRV priority "abc" is not a valid 16-bit unsigned integer`},
+		{"4-field priority negative", "-5 20 5060 sip.example.com.", true, `SRV priority "-5" is not a valid 16-bit unsigned integer`},
+		{"4-field priority just over max", "65536 20 5060 sip.example.com.", true, `SRV priority "65536" is not a valid 16-bit unsigned integer`},
+		{"4-field priority too large", "70000 20 5060 sip.example.com.", true, `SRV priority "70000" is not a valid 16-bit unsigned integer`},
+		{"4-field root target", "10 20 5060 .", false, ""},
+		{"3-field form unchanged", "20 5060 sip.example.com.", false, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecordContent("SRV", tt.content)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateRecordContent(SRV, %q) error = %v, wantErr = %v", tt.content, err, tt.wantErr)
+			}
+			if tt.errMsg != "" && (err == nil || err.Error() != tt.errMsg) {
+				t.Errorf("ValidateRecordContent(SRV, %q) error = %v, want %q", tt.content, err, tt.errMsg)
+			}
+		})
+	}
+}
+
 // TestValidateRecordPriority verifies the MX/SRV priority range check.
 // Priority lives in RecordInfo.Priority, separate from the content string, so
 // it is validated by ValidateRecordPriority rather than ValidateRecordContent.
