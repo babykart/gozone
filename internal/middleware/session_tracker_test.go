@@ -270,6 +270,238 @@ func TestSessionTracker_TouchIdleExceededDenies(t *testing.T) {
 	}
 }
 
+// TestSessionTracker_TouchIdleReReadHonoursRemoteActivity covers the
+// multi-instance cache-hit idle path: a stale local lastSeen only reflects
+// THIS instance's traffic, so before denying (and deleting the shared row)
+// Touch must re-read the row — another instance's SessionTouch may have kept
+// the session alive.
+func TestSessionTracker_TouchIdleReReadHonoursRemoteActivity(t *testing.T) {
+	const idle = 5 * time.Minute
+	ctx := context.Background()
+
+	t.Run("remote_activity_adopted", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: idle})
+		tr.store = store
+		defer tr.Close()
+
+		now := time.Now().UTC()
+		t0 := now.Add(-2 * idle)
+		iat := t0.Add(-time.Minute)
+		const sid = "s-remote"
+		// Pre-warm the cache with lastSeen/lastWritten 10m ago (idle-exceeded
+		// for the 5m window, and past sessionWriteInterval).
+		if !tr.Touch(ctx, sid, iat, t0) {
+			t.Fatal("seed Touch at t0 must allow")
+		}
+
+		// Another instance touches the shared row 1 minute ago: the session is
+		// still active cluster-wide even though this instance's cache is stale.
+		remoteSeen := now.Add(-time.Minute)
+		if updated, err := db.SessionTouch(ctx, sid, remoteSeen, remoteSeen.Add(2*idle)); err != nil || !updated {
+			t.Fatalf("remote SessionTouch: updated=%v err=%v", updated, err)
+		}
+
+		getsBefore := store.callCount("get")
+		deletesBefore := store.callCount("delete")
+		touchesBefore := store.callCount("touch")
+
+		if !tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("Touch must allow when another instance kept the session active")
+		}
+		if n := store.callCount("get"); n <= getsBefore {
+			t.Errorf("idle re-read must call SessionGet (count = %d, was %d)", n, getsBefore)
+		}
+		if n := store.callCount("delete"); n != deletesBefore {
+			t.Errorf("SessionDelete calls = %d, want %d (live remote session must not be deleted)", n, deletesBefore)
+		}
+		// Adopting the remote value falls through to the normal touch path:
+		// the stale lastWritten triggers an immediate write-back of now.
+		if n := store.callCount("touch"); n != touchesBefore+1 {
+			t.Errorf("SessionTouch calls = %d, want %d (prompt write-back after adopting remote activity)", n, touchesBefore+1)
+		}
+		sl, found, err := db.SessionGet(ctx, sid)
+		if err != nil || !found {
+			t.Fatalf("session row must still exist (found=%v err=%v)", found, err)
+		}
+		if !sl.LastSeen.Equal(now) {
+			t.Errorf("persisted last_seen = %v, want %v", sl.LastSeen, now)
+		}
+		tr.mu.Lock()
+		e := tr.cache[sid]
+		var gotLastSeen, gotLastWritten time.Time
+		if e != nil {
+			gotLastSeen = e.lastSeen
+			gotLastWritten = e.lastWritten
+		}
+		tr.mu.Unlock()
+		if e == nil {
+			t.Fatal("cache entry must remain after adopting remote activity")
+		}
+		if !gotLastSeen.Equal(now) || !gotLastWritten.Equal(now) {
+			t.Errorf("cache entry = {lastSeen: %v, lastWritten: %v}, want both %v", gotLastSeen, gotLastWritten, now)
+		}
+		assertGateReleased(t, tr, sid)
+	})
+
+	t.Run("both_stale_denies", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: idle})
+		tr.store = store
+		defer tr.Close()
+
+		now := time.Now().UTC()
+		t0 := now.Add(-2 * idle)
+		iat := t0.Add(-time.Minute)
+		const sid = "s-stale"
+		if !tr.Touch(ctx, sid, iat, t0) {
+			t.Fatal("seed Touch at t0 must allow")
+		}
+
+		getsBefore := store.callCount("get")
+		deletesBefore := store.callCount("delete")
+
+		if tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("Touch must deny when both the cache and the shared row are idle")
+		}
+		if n := store.callCount("get"); n <= getsBefore {
+			t.Errorf("idle re-read must call SessionGet (count = %d, was %d)", n, getsBefore)
+		}
+		if n := store.callCount("delete"); n != deletesBefore+1 {
+			t.Errorf("SessionDelete calls = %d, want %d (genuinely idle session must be deleted)", n, deletesBefore+1)
+		}
+		if _, found, err := db.SessionGet(ctx, sid); err != nil || found {
+			t.Errorf("idle-denied row must be deleted (found=%v err=%v)", found, err)
+		}
+		tr.mu.Lock()
+		_, cached := tr.cache[sid]
+		tr.mu.Unlock()
+		if cached {
+			t.Error("cache entry must be dropped on idle denial")
+		}
+		assertGateReleased(t, tr, sid)
+	})
+
+	t.Run("row_gone_denies", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: idle})
+		tr.store = store
+		defer tr.Close()
+
+		now := time.Now().UTC()
+		t0 := now.Add(-2 * idle)
+		iat := t0.Add(-time.Minute)
+		const sid = "s-gone"
+		if !tr.Touch(ctx, sid, iat, t0) {
+			t.Fatal("seed Touch at t0 must allow")
+		}
+
+		// Another instance's denial (or a logout) already removed the row.
+		if err := db.SessionDelete(ctx, sid); err != nil {
+			t.Fatalf("delete row: %v", err)
+		}
+		insertsBefore := store.callCount("insert")
+
+		if tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("Touch must deny when the shared row is gone")
+		}
+		tr.mu.Lock()
+		_, cached := tr.cache[sid]
+		tr.mu.Unlock()
+		if cached {
+			t.Error("cache entry must be dropped when the shared row is gone")
+		}
+		// Replaying the same old token at the same now must hit the
+		// missing-row + stale-iat guard and must NOT resurrect the row.
+		if tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("repeated Touch on a missing row with a stale iat must deny")
+		}
+		if n := store.callCount("insert"); n != insertsBefore {
+			t.Errorf("SessionInsert calls = %d, want %d (must not resurrect a missing row)", n, insertsBefore)
+		}
+		if _, found, err := db.SessionGet(ctx, sid); err != nil || found {
+			t.Errorf("missing row must stay absent (found=%v err=%v)", found, err)
+		}
+		assertGateReleased(t, tr, sid)
+	})
+
+	t.Run("db_error_fails_open", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: idle})
+		tr.store = store
+		defer tr.Close()
+
+		now := time.Now().UTC()
+		t0 := now.Add(-2 * idle)
+		iat := t0.Add(-time.Minute)
+		const sid = "s-dberr"
+		if !tr.Touch(ctx, sid, iat, t0) {
+			t.Fatal("seed Touch at t0 must allow")
+		}
+
+		store.getFn = func(context.Context, string) (database.SessionLifetime, bool, error) {
+			return database.SessionLifetime{}, false, errors.New("db down")
+		}
+		deletesBefore := store.callCount("delete")
+
+		if !tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("idle re-read DB error must fail open (allow)")
+		}
+		if n := store.callCount("delete"); n != deletesBefore {
+			t.Errorf("SessionDelete calls = %d, want %d (fail-open must not delete the row)", n, deletesBefore)
+		}
+		if _, found, err := db.SessionGet(ctx, sid); err != nil || !found {
+			t.Errorf("row must survive a fail-open idle re-read (found=%v err=%v)", found, err)
+		}
+		assertGateReleased(t, tr, sid)
+	})
+
+	t.Run("fresh_load_stale_no_second_read", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		store := newFakeSessionStore(db)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: idle})
+		tr.store = store
+		defer tr.Close()
+
+		now := time.Now().UTC()
+		t0 := now.Add(-2 * idle)
+		iat := t0.Add(-time.Minute)
+		const sid = "s-fresh-stale"
+
+		// No cache entry: the first Touch misses and loads the row fresh.
+		// The loaded row is already idle (last_seen 10m ago), so the loaded
+		// verdict is authoritative — a second read (which here would fail)
+		// must NOT happen and must NOT fail the denial open.
+		if err := db.SessionInsert(ctx, sid, t0.Add(-time.Minute), now.Add(-10*time.Minute), now.Add(2*idle)); err != nil {
+			t.Fatalf("seed row: %v", err)
+		}
+		gets := 0
+		store.getFn = func(ctx context.Context, sid string) (database.SessionLifetime, bool, error) {
+			gets++
+			if gets == 1 {
+				return db.SessionGet(ctx, sid)
+			}
+			return database.SessionLifetime{}, false, errors.New("second read must not happen")
+		}
+		deletesBefore := store.callCount("delete")
+
+		if tr.Touch(ctx, sid, iat, now) {
+			t.Fatal("a freshly loaded idle row must be denied without a second read")
+		}
+		if gets != 1 {
+			t.Errorf("SessionGet calls = %d, want exactly 1 (the cache-miss load)", gets)
+		}
+		if n := store.callCount("delete"); n != deletesBefore+1 {
+			t.Errorf("SessionDelete calls = %d, want %d (stale row dropped cluster-wide)", n, deletesBefore+1)
+		}
+		assertGateReleased(t, tr, sid)
+	})
+}
+
 // TestSessionTracker_ZeroPolicyWritesNothing pins the maintenance/enforcement
 // split: with idle AND absolute disabled, Touch allows without seeding a
 // sessions row — a policy-less deployment must not pay per-session insert/
@@ -860,7 +1092,6 @@ func TestSessionTracker_DenialInterleavings(t *testing.T) {
 		if !tr.Touch(ctx, "s", iat, t0) {
 			t.Fatal("seed: must allow")
 		}
-		seedGets := store.callCount("get")
 
 		entered := make(chan struct{}, 1)
 		release := make(chan struct{})
@@ -876,6 +1107,10 @@ func TestSessionTracker_DenialInterleavings(t *testing.T) {
 			g1Done <- tr.Touch(ctx, "s", iat, t0.Add(11*time.Minute)) // idle denial → SessionDelete blocks
 		}()
 		waitClosed(t, entered, "g1 SessionDelete entry")
+		// g1's idle re-read (SessionGet) has already finished once it enters
+		// SessionDelete: sample the baseline here so the check below isolates
+		// g2's DB work while it waits on the gate.
+		seedGets := store.callCount("get")
 
 		// g2 starts while g1 is blocked: it must arrive at the gate (refs==2)
 		// and perform NO DB work (SessionGet count unchanged) while waiting.

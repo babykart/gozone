@@ -188,7 +188,9 @@ func (t *SessionTracker) evictIdleGates() {
 // when the session has been idle longer than policy.Idle (a forced
 // re-authentication) — the row is then deleted cluster-wide — or when the row is
 // absent while the token itself predates the idle window (the session was
-// already denied somewhere; re-seeding it would resurrect the session).
+// already denied somewhere; re-seeding it would resurrect the session). On a
+// cache-hit idle timeout the shared row is re-read first so another instance's
+// activity is honoured before denying.
 //
 // On a DB error Touch fails open (allows the request): the JWT's own expiry and
 // the revocation list already bound the session, and a transient DB outage must
@@ -216,6 +218,7 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 	// sessions' goroutines mutate the cache map concurrently.
 	t.mu.Lock()
 	e, ok := t.cache[sessionID]
+	cacheHit := ok
 	t.mu.Unlock()
 	if !ok {
 		allowed := true
@@ -233,17 +236,59 @@ func (t *SessionTracker) Touch(ctx context.Context, sessionID string, iat, now t
 	}
 
 	if t.policy.Idle > 0 && now.Sub(e.lastSeen) > t.policy.Idle {
-		// Idle exceeded: drop cluster-wide so other instances deny too.
-		// The caller (applySessionPolicy) additionally revokes the denied
-		// token's jti, so replaying the same still-unexpired JWT cannot
-		// come back here and hit the re-seed path below.
-		t.mu.Lock()
-		delete(t.cache, sessionID)
-		t.mu.Unlock()
-		if err := t.store.SessionDelete(ctx, sessionID); err != nil {
-			logger.Error("session tracker: delete on idle denial failed", "sid", sessionID, "error", err)
+		// A freshly loaded row (cache miss) was just read from the shared
+		// store: its verdict is authoritative and needs no second read. Only
+		// a genuine cache hit re-reads — the local lastSeen is then only as
+		// fresh as THIS instance's traffic for the session, so in a
+		// multi-instance deployment a user active on another instance can
+		// look idle here, and denying would delete a live session
+		// cluster-wide. The re-read honours another instance's SessionTouch
+		// before refusing.
+		if cacheHit {
+			sl, found, err := t.store.SessionGet(ctx, sessionID)
+			if err != nil {
+				// Same convention as loadOrSeed: a transient DB failure must
+				// not lock the user out.
+				logger.Error("session tracker: idle re-read failed; failing open", "sid", sessionID, "error", err)
+				return true
+			}
+			if found && now.Sub(sl.LastSeen) <= t.policy.Idle {
+				// The cluster still considers the session active: adopt the
+				// fresh remote value and fall through to the normal touch
+				// path, which updates lastSeen and writes back promptly (the
+				// stale local lastWritten triggers an immediate SessionTouch).
+				t.mu.Lock()
+				e.lastSeen = sl.LastSeen
+				t.mu.Unlock()
+			} else {
+				// Genuinely idle (the row is stale here too) or already gone
+				// (another instance's denial, a logout): deny and drop
+				// cluster-wide. Deleting an already-absent row is a harmless
+				// no-op, so one unconditional delete keeps the semantics of
+				// the old path.
+				// The caller (applySessionPolicy) additionally revokes the
+				// denied token's jti, so replaying the same still-unexpired
+				// JWT cannot come back here and hit the re-seed path.
+				t.mu.Lock()
+				delete(t.cache, sessionID)
+				t.mu.Unlock()
+				if err := t.store.SessionDelete(ctx, sessionID); err != nil {
+					logger.Error("session tracker: delete on idle denial failed", "sid", sessionID, "error", err)
+				}
+				return false
+			}
+		} else {
+			// The row was just read from the shared store and it is idle:
+			// deny without a second read. A DB error here already failed
+			// open inside loadOrSeed (the entry would be nil above).
+			t.mu.Lock()
+			delete(t.cache, sessionID)
+			t.mu.Unlock()
+			if err := t.store.SessionDelete(ctx, sessionID); err != nil {
+				logger.Error("session tracker: delete on idle denial failed", "sid", sessionID, "error", err)
+			}
+			return false
 		}
-		return false
 	}
 
 	t.mu.Lock()
