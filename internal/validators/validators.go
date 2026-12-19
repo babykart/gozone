@@ -643,14 +643,22 @@ func ValidateRecordContent(recordType, content string) error {
 		return nil
 	case "SRV":
 		// SRV content is "<weight> <port> <target>" with the priority carried
-		// separately (validated via ValidateRecordPriority). A 4-field form with
-		// the priority embedded is also tolerated.
+		// separately (validated via ValidateRecordPriority), or the 4-field
+		// "<priority> <weight> <port> <target>" form with the priority embedded.
 		parts := strings.Fields(content)
 		if len(parts) < 3 || len(parts) > 4 {
 			return fmt.Errorf("SRV content must have 3 or 4 fields: [priority] weight port target")
 		}
-		// weight and port sit immediately before the target (last field); the
-		// optional leading field is the priority.
+		// In the 4-field form the leading priority must be a valid 16-bit
+		// unsigned integer — an invalid value would surface later as an
+		// opaque PowerDNS rejection instead of an actionable validation
+		// error here.
+		if len(parts) == 4 {
+			if err := validateUintField(parts[0], "SRV priority", 16); err != nil {
+				return err
+			}
+		}
+		// weight and port sit immediately before the target (last field).
 		if err := validateUintField(parts[len(parts)-3], "SRV weight", 16); err != nil {
 			return err
 		}
