@@ -638,5 +638,28 @@ func (m *mysqlDialect) Migrations() []string {
 		// see sqlite_dialect.go for the full rationale.
 		`ALTER TABLE users ADD COLUMN has_local_password TINYINT NOT NULL DEFAULT 1`,
 		`UPDATE users SET has_local_password = 0 WHERE password_hash NOT LIKE '$2%'`,
+		// Security-identifier columns must compare exactly on MySQL: the
+		// table-default ai_ci collations are case- and accent-insensitive,
+		// so "bob" linked the same external identity as "Bob", the SSO
+		// group mapping "dns-admins" matched "DNS-Admins", and "jöe@x"
+		// resolved to "joe@x". utf8mb4_bin makes the comparisons (and the
+		// UNIQUE indexes) exact. Users.username is intentionally unchanged:
+		// login lowercases through username_lc and usernames are ASCII.
+		//
+		// One entry (split on ";" by splitStatements, like the
+		// revoked_tokens FK entry) so the whole change carries a single
+		// content-hash version, recorded only after the last statement
+		// succeeds; the MODIFYs are retry-safe after a manual dedupe.
+		//
+		// ROLLOUT (fail-closed): a populated MySQL 8 database can hit
+		// ER_DUP_ENTRY (1062) — NO PAD "bob"/"bob " pairs collide under
+		// PAD SPACE. 1062 is never tolerated: the operator deduplicates
+		// manually and re-runs; see docs/ARCHITECTURE.md, "MySQL
+		// security-identifier collations". ALGORITHM=COPY rebuilds the
+		// STORED email_lc with the new collation and can briefly block
+		// writes.
+		`ALTER TABLE external_identities MODIFY issuer VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, MODIFY subject VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+		ALTER TABLE zone_groups MODIFY name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+		ALTER TABLE users MODIFY email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, MODIFY email_lc VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED ALWAYS AS (LOWER(email)) STORED, ALGORITHM=COPY`,
 	}
 }

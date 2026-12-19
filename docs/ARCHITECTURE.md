@@ -660,6 +660,51 @@ The cost is a **throughput ceiling**: all queries serialize behind the one conne
 
 **The escape hatch is a supported one**: deployments that outgrow the ceiling switch `database.driver` to `mysql` or `postgres`, which use a normal connection pool (default 25 per pool, configurable via `database.max_open_conns`; two pools on network databases — the application pool plus the per-zone advisory-lock pool) with dialect-appropriate migration locks (`database.max_open_conns` must be `0` or ≥ 2 on network drivers — `1` would deadlock the migration phase, whose lock pins one pool connection). No data-model change is needed — the schema and queries are dialect-portable by construction.
 
+### MySQL security-identifier collations
+
+SQLite and PostgreSQL compare strings byte-for-byte by default, but MySQL/MariaDB tables created without an explicit `COLLATE` inherit the server's `utf8mb4` default — `utf8mb4_0900_ai_ci` on MySQL 8, `utf8mb4_general_ci` on MySQL 5.7 / MariaDB — which is **case- and accent-insensitive**. On MySQL that made the external identity `"bob"` resolve to `"Bob"`'s account, the SSO group mapping `"dns-admins"` match `"DNS-Admins"`, and `"jöe@x"` link to `"joe@x"`. An append-only migration therefore converts every security-identifier column (and its UNIQUE index) to **`utf8mb4_bin`**:
+
+| Table | Column(s) | Unique key affected |
+|-------|-----------|---------------------|
+| `external_identities` | `issuer`, `subject` | `UNIQUE (issuer, subject)` (`uq_external_identities_issuer_subject`) |
+| `zone_groups` | `name` | `UNIQUE (name)` |
+| `users` | `email`, `email_lc` | `UNIQUE (email)` and `UNIQUE idx_users_email_lc (email_lc)` |
+
+`users.username` is deliberately unchanged: usernames are ASCII-validated and login folds case through the generated `username_lc` column. `users.email_lc` remains `GENERATED ALWAYS AS (LOWER(email)) STORED`, so ASCII case-insensitive SSO email linking (`"JOE@X"` → `"joe@x"`) is preserved while accent variants stay distinct.
+
+**Trailing spaces change on MySQL 8 (NO PAD → PAD SPACE).** MySQL 8's `utf8mb4_0900_ai_ci` is `NO PAD` (trailing spaces are significant), whereas `utf8mb4_bin` is `PAD SPACE` (trailing spaces are ignored in comparisons, like the MySQL 5.7 / MariaDB defaults). Rows such as `"bob"` and `"bob "` can therefore coexist before the upgrade on MySQL 8 but collide once converted to `utf8mb4_bin`.
+
+**Pre-upgrade duplicate check.** Before upgrading a populated MySQL/MariaDB database, check every affected unique key for values that collide under `utf8mb4_bin`. For `users`, check both `email` (exact/trailing-space collisions on `UNIQUE (email)`) and `LOWER(email)` (combinations such as `"Joe "` vs `"joe"` that coexist under MySQL 8 NO PAD but collide on `idx_users_email_lc` under PAD SPACE). Each query selects and groups the same collated expression through an alias, so it runs under default `ONLY_FULL_GROUP_BY`, and exposes the row ids so remediation can target them precisely:
+
+```sql
+SELECT issuer COLLATE utf8mb4_bin AS issuer_key,
+       subject COLLATE utf8mb4_bin AS subject_key,
+       COUNT(*) AS n, GROUP_CONCAT(id) AS ids
+FROM external_identities
+GROUP BY issuer_key, subject_key HAVING n > 1;
+
+SELECT name COLLATE utf8mb4_bin AS name_key,
+       COUNT(*) AS n, GROUP_CONCAT(id) AS ids
+FROM zone_groups
+GROUP BY name_key HAVING n > 1;
+
+SELECT email COLLATE utf8mb4_bin AS email_key,
+       COUNT(*) AS n, GROUP_CONCAT(id) AS ids
+FROM users
+GROUP BY email_key HAVING n > 1;
+
+SELECT LOWER(email) COLLATE utf8mb4_bin AS email_lc_key,
+       COUNT(*) AS n, GROUP_CONCAT(id) AS ids
+FROM users
+GROUP BY email_lc_key HAVING n > 1;
+```
+
+Only the four unique keys above matter: repeated `issuer` values or repeated `subject` values across different issuers are normal and must be left alone — the constraint is the composite `(issuer, subject)` pair.
+
+**Fail-closed rollout and manual dedupe.** `ER_DUP_ENTRY` (1062) during this migration is **fatal by design** — it is never skipped as an already-applied DDL object. Because MySQL DDL implicitly commits, the migration's content-hash version is recorded in `schema_migrations` **only after all three `ALTER` statements succeed**; on failure the earlier statements stay applied and are safely re-applied when the migration re-runs. Never merge security identities automatically: inspect each colliding group, deliberately re-link or remove the duplicate identities, groups, or users, then restart GoZone (or re-run migrations). If collisions exist only in `users.email`, the earlier `external_identities` and `zone_groups` conversions have already committed and the retry completes the remaining step.
+
+**Startup write blocking.** The `users` conversion uses `ALGORITHM=COPY` so the `STORED` generated column `email_lc` is rebuilt with the new collation; rebuilding `users` can briefly block writes. In a **rolling upgrade**, already-running replicas keep writing while the upgrading instance runs migrations — the `COPY` step can block against them — so for clusters, stop every instance (or drain traffic) before starting the upgraded one.
+
 ### No ORM
 
 All SQL queries are hand-written and inlined in handler/database methods. This avoids ORM complexity, makes queries auditable, and keeps the dependency tree small. The trade-off is more boilerplate and no compile-time query validation.

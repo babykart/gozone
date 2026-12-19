@@ -5,11 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"github.com/babykart/gozone/internal/config"
 )
 
 func TestMySQLDialect_DSN_AppendsParseTime(t *testing.T) {
@@ -240,6 +243,10 @@ func TestMySQLDialect_IsAlreadyExistsError(t *testing.T) {
 		{1826, true},  // ER_DUP_FOREIGN_KEY_NAME (named FK replay)
 		{1146, false}, // ER_NO_SUCH_TABLE
 		{1064, false}, // ER_PARSE_ERROR
+		// ER_DUP_ENTRY on a collation-tightening ALTER is a data collision,
+		// never an already-applied DDL object: it must stay fatal so the
+		// operator deduplicates manually instead of skipping the migration.
+		{1062, false}, // ER_DUP_ENTRY
 	}
 	for _, c := range codes {
 		err := &mysql.MySQLError{Number: c.number}
@@ -834,4 +841,280 @@ func TestMySQLDialect_RevokeTokenUpsertSQL(t *testing.T) {
 	if got := d.RevokeTokenUpsert(); got != want {
 		t.Errorf("RevokeTokenUpsert =\n%s\nwant:\n%s", got, want)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Security-identifier collation tests (live MySQL/MariaDB)
+// ---------------------------------------------------------------------------
+
+// mysqlPrefixDialect replays only the migrations preceding the final
+// security-identifier collation migration, simulating a database last
+// migrated by the previous binary.
+type mysqlPrefixDialect struct {
+	mysqlDialect
+	migrations []string
+}
+
+func (d *mysqlPrefixDialect) Migrations() []string { return d.migrations }
+
+// mysqlCollationTestTarget resolves the live MySQL/MariaDB server for the
+// security-identifier collation tests, mirroring newTestDB's matrix detection
+// (GOZONE_TEST_DB_DRIVER/GOZONE_TEST_DB_DSN) and falling back to the legacy
+// GOZONE_TEST_MYSQL_DSN integration variable. matrix reports whether the
+// target came from the matrix variables (per-test database) or the legacy
+// shared integration DSN.
+func mysqlCollationTestTarget(t *testing.T) (driver, dsn string, matrix bool) {
+	t.Helper()
+	driver = os.Getenv("GOZONE_TEST_DB_DRIVER")
+	dsn = os.Getenv("GOZONE_TEST_DB_DSN")
+	if (driver == "mysql" || driver == "mariadb") && dsn != "" {
+		return driver, dsn, true
+	}
+	return "mysql", skipIfNoDSN(t, "GOZONE_TEST_MYSQL_DSN"), false
+}
+
+// newMySQLCollationDB opens a live MySQL/MariaDB database for the collation
+// tests, either fully migrated or untouched (runMigrations=false). Matrix
+// runs get a uniquely named per-test database dropped on cleanup (like
+// newLiveTestDB); legacy GOZONE_TEST_MYSQL_DSN runs reset the shared
+// integration database like newIntegrationDB.
+func newMySQLCollationDB(t *testing.T, runMigrations bool) *DB {
+	t.Helper()
+	driver, dsn, matrix := mysqlCollationTestTarget(t)
+	open := New
+	if !runMigrations {
+		open = NewWithoutMigrations
+	}
+
+	if matrix {
+		// Same provisioning as the dialect matrix (unique database,
+		// create/drop cleanup), with the caller's open step (migrated or
+		// NewWithoutMigrations).
+		return newLiveTestDBOpen(t, driver, dsn, open)
+	}
+
+	rawConn, err := sql.Open("mysql", (&mysqlDialect{}).DSN(dsn))
+	if err != nil {
+		t.Fatalf("open raw mysql: %v", err)
+	}
+	dropAllTablesMySQL(t, rawConn)
+	if err := rawConn.Close(); err != nil {
+		t.Fatalf("close raw conn: %v", err)
+	}
+	db, err := open(&config.DatabaseConfig{Driver: "mysql", DSN: dsn})
+	if err != nil {
+		t.Fatalf("open mysql integration database: %v", err)
+	}
+	t.Cleanup(func() { db.Close() }) // #nosec G104
+	return db
+}
+
+func assertMigrationRowCount(t *testing.T, db *DB, want int) {
+	t.Helper()
+	var count int
+	if err := db.Conn.QueryRow("SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+		t.Fatalf("count schema_migrations: %v", err)
+	}
+	if count != want {
+		t.Errorf("schema_migrations row count = %d, want %d", count, want)
+	}
+}
+
+func assertMigrationVersionRecorded(t *testing.T, db *DB, version string, want bool) {
+	t.Helper()
+	var count int
+	if err := db.Conn.QueryRow("SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).Scan(&count); err != nil {
+		t.Fatalf("query schema_migrations for %s: %v", version, err)
+	}
+	if got := count > 0; got != want {
+		t.Errorf("migration %s recorded = %v, want %v", version, got, want)
+	}
+}
+
+func assertIdentitySubjects(t *testing.T, db *DB, issuer string, want map[string]int) {
+	t.Helper()
+	for subject, count := range want {
+		var got int
+		if err := db.Conn.QueryRow(
+			"SELECT COUNT(*) FROM external_identities WHERE issuer = ? AND subject = ?", issuer, subject,
+		).Scan(&got); err != nil {
+			t.Fatalf("count identity (%q, %q): %v", issuer, subject, err)
+		}
+		if got != count {
+			t.Errorf("identity (%q, %q) count = %d, want %d", issuer, subject, got, count)
+		}
+	}
+}
+
+// assertMySQLSecurityCollations verifies through information_schema.COLUMNS
+// that every security-identifier column uses utf8mb4_bin and that
+// users.email_lc remains a STORED generated column over LOWER(email).
+func assertMySQLSecurityCollations(t *testing.T, db *DB) {
+	t.Helper()
+	rows, err := db.Conn.Query(`
+		SELECT TABLE_NAME, COLUMN_NAME, COLLATION_NAME, EXTRA, GENERATION_EXPRESSION
+		FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA = DATABASE()
+		  AND ((TABLE_NAME = 'external_identities' AND COLUMN_NAME IN ('issuer', 'subject'))
+		    OR (TABLE_NAME = 'zone_groups' AND COLUMN_NAME = 'name')
+		    OR (TABLE_NAME = 'users' AND COLUMN_NAME IN ('email', 'email_lc')))`)
+	if err != nil {
+		t.Fatalf("query information_schema.COLUMNS: %v", err)
+	}
+	defer rows.Close()
+
+	type columnInfo struct {
+		collation  sql.NullString
+		extra      string
+		generation sql.NullString
+	}
+	got := map[string]columnInfo{}
+	for rows.Next() {
+		var table, column string
+		var info columnInfo
+		if err := rows.Scan(&table, &column, &info.collation, &info.extra, &info.generation); err != nil {
+			t.Fatalf("scan column: %v", err)
+		}
+		got[table+"."+column] = info
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+
+	want := []string{
+		"external_identities.issuer",
+		"external_identities.subject",
+		"zone_groups.name",
+		"users.email",
+		"users.email_lc",
+	}
+	for _, key := range want {
+		info, ok := got[key]
+		if !ok {
+			t.Errorf("column %s missing from information_schema.COLUMNS", key)
+			continue
+		}
+		if !info.collation.Valid || info.collation.String != "utf8mb4_bin" {
+			t.Errorf("%s COLLATION_NAME = %q (valid=%v), want utf8mb4_bin", key, info.collation.String, info.collation.Valid)
+		}
+	}
+	if info, ok := got["users.email_lc"]; ok {
+		extra := strings.ToUpper(info.extra)
+		if !strings.Contains(extra, "STORED") || !strings.Contains(extra, "GENERATED") {
+			t.Errorf("users.email_lc EXTRA = %q, want STORED GENERATED", info.extra)
+		}
+		// MySQL and MariaDB format GENERATION_EXPRESSION differently
+		// (backticks, case, whitespace): normalize before comparing.
+		expr := strings.ToLower(info.generation.String)
+		expr = strings.ReplaceAll(expr, "`", "")
+		expr = strings.Join(strings.Fields(expr), "")
+		if expr != "lower(email)" {
+			t.Errorf("users.email_lc GENERATION_EXPRESSION = %q (normalized %q), want LOWER(email)", info.generation.String, expr)
+		}
+	}
+}
+
+// TestMySQLIntegration_SecurityIdentifierCollations verifies on a fully
+// migrated live server that every security-identifier column uses
+// utf8mb4_bin and users.email_lc remains a STORED generated LOWER(email).
+func TestMySQLIntegration_SecurityIdentifierCollations(t *testing.T) {
+	db := newMySQLCollationDB(t, true)
+	assertMySQLSecurityCollations(t, db)
+}
+
+// TestMySQLIntegration_SecurityIdentifierCollationUpgrade exercises the
+// fail-closed rollout of the trailing security-identifier collation migration
+// on a populated pre-migration database:
+//   - MySQL 8 (NO PAD utf8mb4_0900_ai_ci): "bob" and "bob " coexist before the
+//     migration; applying the new entry fails with ER_DUP_ENTRY (1062), records
+//     no version, and leaves both rows intact. After manual dedupe, re-running
+//     migrate() applies the entry and a further run is a steady-state no-op.
+//   - MySQL 5.7 / MariaDB (PAD SPACE default): the colliding pair already
+//     violates the pre-migration UNIQUE key, so that seed is skipped and the
+//     remaining upgrade/no-op flow runs on non-colliding rows.
+func TestMySQLIntegration_SecurityIdentifierCollationUpgrade(t *testing.T) {
+	db := newMySQLCollationDB(t, false)
+	ctx := context.Background()
+
+	all := (&mysqlDialect{}).Migrations()
+	if len(all) < 2 {
+		t.Fatalf("expected non-empty migration history, got %d", len(all))
+	}
+	prefix := all[:len(all)-1]
+	last := all[len(all)-1]
+
+	db.dialect = &mysqlPrefixDialect{migrations: prefix}
+	if err := db.migrate(); err != nil {
+		t.Fatalf("apply migration prefix: %v", err)
+	}
+	assertMigrationRowCount(t, db, len(prefix))
+
+	userA := seedIntegrationUser(t, db, "coll_a")
+	userB := seedIntegrationUser(t, db, "coll_b")
+	const issuer = "https://idp.example"
+	if _, err := db.ExecContext(ctx,
+		"INSERT INTO external_identities (user_id, issuer, subject) VALUES (?, ?, ?)", userA, issuer, "bob"); err != nil {
+		t.Fatalf("seed subject bob: %v", err)
+	}
+
+	// Detect NO PAD vs PAD SPACE by attempting the trailing-space seed (the
+	// PAD_ATTRIBUTE column of information_schema.COLLATIONS does not exist on
+	// MySQL 5.7 / MariaDB).
+	_, err := db.ExecContext(ctx,
+		"INSERT INTO external_identities (user_id, issuer, subject) VALUES (?, ?, ?)", userB, issuer, "bob ")
+	noPadPair := err == nil
+	if err != nil {
+		var myErr *mysql.MySQLError
+		if !errors.As(err, &myErr) || myErr.Number != mysqlUniqueViolationNumber {
+			t.Fatalf("seed trailing-space subject: unexpected error %v", err)
+		}
+		t.Logf("pre-migration collation is PAD SPACE (1062 on trailing-space seed); skipping colliding pair")
+		if _, err := db.ExecContext(ctx,
+			"INSERT INTO external_identities (user_id, issuer, subject) VALUES (?, ?, ?)", userB, issuer, "alice"); err != nil {
+			t.Fatalf("seed non-colliding subject alice: %v", err)
+		}
+	}
+
+	// Only the new migration entry is still unrecorded, so migrate() runs
+	// exactly that entry through the non-atomic apply-then-record path.
+	db.dialect = &mysqlDialect{}
+	err = db.migrate()
+	if !noPadPair {
+		if err != nil {
+			t.Fatalf("apply collation migration on non-colliding data: %v", err)
+		}
+	} else {
+		var myErr *mysql.MySQLError
+		if !errors.As(err, &myErr) || myErr.Number != mysqlUniqueViolationNumber {
+			t.Fatalf("expected *mysql.MySQLError 1062 from trailing-space collision, got: %v", err)
+		}
+		assertMigrationRowCount(t, db, len(prefix))
+		assertMigrationVersionRecorded(t, db, migrationVersion(last), false)
+		assertIdentitySubjects(t, db, issuer, map[string]int{"bob": 1, "bob ": 1})
+
+		// Runbook remediation: the operator resolves the collision manually
+		// (keyed by user_id so the cleanup never depends on pad semantics).
+		if _, err := db.ExecContext(ctx,
+			"DELETE FROM external_identities WHERE user_id = ?", userB); err != nil {
+			t.Fatalf("dedupe trailing-space identity: %v", err)
+		}
+		if err := db.migrate(); err != nil {
+			t.Fatalf("re-run collation migration after dedupe: %v", err)
+		}
+	}
+
+	assertMigrationRowCount(t, db, len(all))
+	assertMigrationVersionRecorded(t, db, migrationVersion(last), true)
+	assertMySQLSecurityCollations(t, db)
+	if noPadPair {
+		assertIdentitySubjects(t, db, issuer, map[string]int{"bob": 1})
+	} else {
+		assertIdentitySubjects(t, db, issuer, map[string]int{"bob": 1, "alice": 1})
+	}
+
+	// Steady-state restart is a no-op.
+	if err := db.migrate(); err != nil {
+		t.Fatalf("steady-state migrate: %v", err)
+	}
+	assertMigrationRowCount(t, db, len(all))
 }
