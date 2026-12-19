@@ -506,7 +506,8 @@ func (s *Service) AuthCodeURL(provider, callbackURL string) (authURL string, err
 //
 // Anything else — absent, null, false, "false", "0", or an unrecognisable
 // value — decodes as false so the claim fails safe: the email never counts as
-// verified for the require_verified_email link gate on a malformed value.
+// verified for the require_verified_email link gate or the domain-filtered
+// provisioning gate on a malformed value.
 func parseEmailVerified(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false

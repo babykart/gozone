@@ -220,7 +220,9 @@ func (h *Handler) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 // the default, backward-compatible behaviour. A missing or domainless address
 // is refused when a filter is set: there is nothing to match against, and
 // with public provider presets (Google, GitHub) accepting it would let any
-// IdP account become a user.
+// IdP account become a user. When a filter is set, auto-provisioning
+// additionally requires the IdP to assert email_verified unless
+// oidc.require_verified_email is false (enforced in resolveSSOUser).
 func (h *Handler) ssoEmailAllowed(email string) bool {
 	domains := h.Cfg.OIDC.AllowedEmailDomains
 	if len(domains) == 0 {
@@ -259,8 +261,9 @@ func (h *Handler) ssoEmailAllowed(email string) bool {
 //     link to it;
 //  3. otherwise, when auto_provision is on AND the e-mail domain is allowed
 //     (a set filter also requires a real e-mail claim — the synthesized
-//     sso+...@gozone.local address is refused), a new user is provisioned and
-//     linked atomically.
+//     sso+...@gozone.local address is refused — and, unless
+//     oidc.require_verified_email is false, an IdP assertion that the e-mail
+//     is verified), a new user is provisioned and linked atomically.
 //
 // Returns an error (causing an sso_error redirect) when no account can be
 // resolved — e.g. no matching account with auto_provision disabled, or a
@@ -332,13 +335,21 @@ func (h *Handler) resolveSSOUser(ctx context.Context, claims *oidc.Claims) (*mod
 	}
 
 	// With a domain filter set, provisioning additionally requires a real
-	// e-mail claim in an allowed domain. claims.Email == "" fails
+	// e-mail claim in an allowed domain (claims.Email == "" fails
 	// ssoEmailAllowed, so the synthesized sso+...@gozone.local address can
 	// never be created under a filter — there is no verified e-mail anchoring
-	// the identity to an operator-sanctioned domain.
-	if !h.ssoEmailAllowed(claims.Email) {
-		logger.Warn("oidc: e-mail domain not allowed for provisioning; refusing",
-			"issuer", claims.Issuer, "subject", claims.Subject)
+	// the identity to an operator-sanctioned domain) and, unless the operator
+	// disabled verified-e-mail enforcement, an assertion the IdP marked
+	// verified: a self-asserted address at a public IdP must not anchor a
+	// new account to an operator-sanctioned domain. Without a filter the
+	// verification state is not consulted: a trusted IdP provisioning users
+	// with empty e-mail claims keeps working.
+	if !emailAllowed ||
+		(len(h.Cfg.OIDC.AllowedEmailDomains) > 0 &&
+			h.Cfg.OIDC.RequireVerifiedEmail && !claims.EmailVerified) {
+		logger.Warn("oidc: e-mail policy refused provisioning",
+			"issuer", claims.Issuer, "subject", claims.Subject,
+			"email_verified", claims.EmailVerified)
 		return nil, errors.New("sso e-mail domain not allowed for auto-provisioning")
 	}
 
