@@ -1275,6 +1275,44 @@ func TestImportZone_ZeroTTLExportRoundTrip(t *testing.T) {
 	}
 }
 
+// TestImportZone_ZeroTTLBindExportRoundTrip pins the BIND leg of the lossless
+// round trip: a zero-TTL RRSet exported with RenderZoneFile (explicit " 0 "
+// TTL token) re-imports in replace mode with ttl 0 — not the $TTL default
+// 3600.
+func TestImportZone_ZeroTTLBindExportRoundTrip(t *testing.T) {
+	t.Parallel()
+	exported := dnsops.RenderZoneFile(&models.Zone{Name: "example.com."}, []models.RRSet{
+		{
+			Name: "example.com.", Type: "SOA", TTL: 3600,
+			Records: []models.RecordInfo{{Content: "ns1.example.com. hostmaster.example.com. 2024010100 3600 900 1209600 3600", Disabled: false}},
+		},
+		{
+			Name: "www.example.com.", Type: "A", TTL: 0,
+			Records: []models.RecordInfo{{Content: "192.0.2.1", Disabled: false}},
+		},
+	})
+	if !strings.Contains(exported, "www 0 IN A 192.0.2.1\n") {
+		t.Fatalf("test setup: BIND export must carry the explicit ttl 0 token, got %q", exported)
+	}
+
+	var patched []models.RRSet
+	h, srv := newTestHandlerWithPDNS(t, importCaptureMock(t, nil, &patched))
+	defer srv.Close()
+
+	testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+
+	w := postImport(t, h, "example.com.", importBody("export.zone", "text/plain", exported, "replace"))
+	assertImportRedirect(t, w)
+
+	www := findPatchedRRSet(patched, "www.example.com.", "A")
+	if www == nil {
+		t.Fatalf("PATCH carries no www/A RRSet: %+v", patched)
+	}
+	if www.TTL != 0 {
+		t.Fatalf("exported BIND ttl 0 must re-import as ttl 0, got ttl %d", www.TTL)
+	}
+}
+
 // (The audit snapshot helper unit tests moved with the helpers to the dnsops
 // package — see internal/dnsops/batch_helpers_test.go. Key-matching coverage
 // lives at handler level: mixed-case canonical keys in
