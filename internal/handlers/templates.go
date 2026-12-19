@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -273,7 +274,10 @@ func (h *Handler) DeleteTemplate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var isBuiltin bool
-	err = h.DB.QueryRowContext(r.Context(), "SELECT is_builtin FROM zone_templates WHERE id = ?", templateID).Scan(&isBuiltin)
+	var tplName, tplDescription string
+	err = h.DB.QueryRowContext(r.Context(),
+		"SELECT is_builtin, name, description FROM zone_templates WHERE id = ?", templateID).
+		Scan(&isBuiltin, &tplName, &tplDescription)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A well-formed id that matches no row is a missing template (already
 		// deleted or a stale link): 404, not a 500 — mirroring DeleteGroup.
@@ -293,10 +297,24 @@ func (h *Handler) DeleteTemplate(w http.ResponseWriter, r *http.Request) {
 		h.renderInternalError(w, r, "Failed to delete template", err)
 		return
 	}
+	label := tplName
+	if label == "" {
+		label = "#" + templateIDStr
+	}
+	// Snapshot the deleted row as read before the DELETE: once the row is
+	// gone, the audit trail is the only place its name and description survive.
+	var oldValue string
+	if snapshot, err := json.Marshal(struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}{Name: tplName, Description: tplDescription}); err == nil {
+		oldValue = string(snapshot)
+	}
 	if err := logActivity(r.Context(), h.DB, activityEntry{
-		UserID:  activityUserIDOf(r),
-		Action:  "delete_template",
-		Details: fmt.Sprintf("Deleted template %s (id: %s)", h.templateLabelFor(r.Context(), 0, templateIDStr), templateIDStr),
+		UserID:   activityUserIDOf(r),
+		Action:   "delete_template",
+		Details:  fmt.Sprintf("Deleted template %s (id: %s)", label, templateIDStr),
+		OldValue: oldValue,
 	}); err != nil {
 		logger.Error("failed to log delete_template activity", "template_id", templateIDStr, "error", err)
 	}
@@ -420,6 +438,29 @@ func (h *Handler) DeleteTemplateRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Read the record and template label before the DELETE so the audit row
+	// carries the record's before-image and the template's real name rather
+	// than bare ids that cannot be resolved after the row is gone. The DELETE
+	// below (and its RowsAffected check) stays the authority on whether a row
+	// was actually removed, guarding against a concurrent delete in between.
+	var recName, recType, recContent string
+	var recTTL, recPriority, recDisabled int
+	err = h.DB.QueryRowContext(r.Context(),
+		"SELECT name, type, content, ttl, priority, disabled FROM zone_template_records WHERE id = ? AND template_id = ?", recordID, templateID).
+		Scan(&recName, &recType, &recContent, &recTTL, &recPriority, &recDisabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		h.renderErrorStatus(w, r, http.StatusNotFound, "Template record not found")
+		return
+	}
+	if err != nil {
+		h.renderInternalError(w, r, "Failed to delete record", err)
+		return
+	}
+	tplLabel := h.getTemplateName(r.Context(), templateID)
+	if tplLabel == "" {
+		tplLabel = "#" + templateIDStr
+	}
+
 	res, err := h.DB.ExecContext(r.Context(), "DELETE FROM zone_template_records WHERE id = ? AND template_id = ?", recordID, templateID)
 	if err != nil {
 		h.renderInternalError(w, r, "Failed to delete record", err)
@@ -432,10 +473,22 @@ func (h *Handler) DeleteTemplateRecord(w http.ResponseWriter, r *http.Request) {
 		h.renderErrorStatus(w, r, http.StatusNotFound, "Template record not found")
 		return
 	}
+	var oldValue string
+	if snapshot, err := json.Marshal(struct {
+		Name     string `json:"name"`
+		Type     string `json:"type"`
+		Content  string `json:"content"`
+		TTL      int    `json:"ttl"`
+		Priority int    `json:"priority"`
+		Disabled int    `json:"disabled"`
+	}{Name: recName, Type: recType, Content: recContent, TTL: recTTL, Priority: recPriority, Disabled: recDisabled}); err == nil {
+		oldValue = string(snapshot)
+	}
 	if err := logActivity(r.Context(), h.DB, activityEntry{
-		UserID:  activityUserIDOf(r),
-		Action:  "delete_template_record",
-		Details: fmt.Sprintf("Deleted record %s from template %s", recordIDStr, h.templateLabelFor(r.Context(), 0, templateIDStr)),
+		UserID:   activityUserIDOf(r),
+		Action:   "delete_template_record",
+		Details:  fmt.Sprintf("Deleted %s record %s from template %s", recType, recName, tplLabel),
+		OldValue: oldValue,
 	}); err != nil {
 		logger.Error("failed to log delete_template_record activity", "template_id", templateIDStr, "error", err)
 	}
