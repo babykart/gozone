@@ -480,6 +480,87 @@ func TestValidateRecordContent_SRVPriorityField(t *testing.T) {
 	}
 }
 
+// TestValidateRecordContent_URITarget pins the RFC 7553 grammar
+// "<priority> <weight> <target>" as exactly 3 quote-aware tokens: a quoted
+// target may contain spaces, while extra unquoted tokens, unclosed quotes and
+// empty targets are rejected instead of being re-tokenized by the codec.
+func TestValidateRecordContent_URITarget(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr bool
+		errMsg  string
+	}{
+		{"plain target", "10 1 http://a", false, ""},
+		{"quoted target with space", `10 1 "http://a b"`, false, ""},
+		{"realistic quoted URL with spaces", `0 0 "https://www.example.com/path with spaces"`, false, ""},
+		{"extra unquoted target token", "10 1 http://a b", true, "URI content must have exactly 3 fields: priority weight target"},
+		{"extra token after quoted target", `10 1 "http://a" b`, true, "URI content must have exactly 3 fields: priority weight target"},
+		{"unclosed quote", `10 1 "http://a`, true, "URI content: unterminated quoted string"},
+		{"too few tokens", "10 1", true, "URI content must have exactly 3 fields: priority weight target"},
+		{"non-numeric priority", "x 1 http://a", true, `URI priority "x" is not a valid 16-bit unsigned integer`},
+		{"non-numeric weight", "10 x http://a", true, `URI weight "x" is not a valid 16-bit unsigned integer`},
+		{"empty quoted target", `10 1 ""`, true, "URI content: quoted string must not be empty"},
+		{"whitespace-only quoted target", `10 1 " "`, true, "URI target must not be empty"},
+		{"quoted priority", `"10" 1 http://a`, true, "URI priority must not be quoted"},
+		{"quoted weight", `10 "1" http://a`, true, "URI weight must not be quoted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecordContent("URI", tt.content)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateRecordContent(URI, %q) error = %v, wantErr = %v", tt.content, err, tt.wantErr)
+			}
+			if tt.errMsg != "" && (err == nil || err.Error() != tt.errMsg) {
+				t.Errorf("ValidateRecordContent(URI, %q) error = %v, want %q", tt.content, err, tt.errMsg)
+			}
+		})
+	}
+}
+
+// TestValidateRecordContent_NAPTRQuotedFields pins the RFC 3403 grammar
+// "<order> <pref> <flags> <service> <regexp> <replacement>" as exactly 6
+// quote-aware tokens. Flags, service and regexp are character-strings: both
+// bare and quoted forms (including empty "" strings and quoted regexps with
+// spaces) are accepted, while wrong token counts, malformed quoting and
+// non-numeric order/preference are rejected.
+func TestValidateRecordContent_NAPTRQuotedFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr bool
+		errMsg  string
+	}{
+		{"quoted regexp", `100 10 s SIP+D2U "/^x$/y/" repl.example.com.`, false, ""},
+		{"quoted regexp containing space", `100 10 s SIP+D2U "/^x$ y/" repl.example.com.`, false, ""},
+		{"quoted flags and service with empty regexp", `100 10 "su" "SIP+D2U" "" repl.example.com.`, false, ""},
+		{"unquoted flags service regexp", "100 10 s SIP+D2U /^x$/y/ repl.example.com.", false, ""},
+		{"root replacement", `100 10 s SIP+D2U "" .`, false, ""},
+		{"all character-strings quoted", `100 10 "s" "SIP+D2U" "/^x$/y/" repl.example.com.`, false, ""},
+		{"empty flags service and regexp", `200 60 "" "" "" .`, false, ""},
+		{"five tokens", "100 10 s SIP+D2U repl.example.com.", true, "NAPTR content must have exactly 6 fields: order preference flags service regexp replacement"},
+		{"seven tokens", "100 10 s SIP+D2U /^x$/y/ extra repl.example.com.", true, "NAPTR content must have exactly 6 fields: order preference flags service regexp replacement"},
+		{"unquoted regexp with space", "100 10 s SIP+D2U /^x$ y/ repl.example.com.", true, "NAPTR content must have exactly 6 fields: order preference flags service regexp replacement"},
+		{"non-numeric order", "abc 10 s SIP+D2U /^x$/y/ repl.example.com.", true, `NAPTR order "abc" is not a valid 16-bit unsigned integer`},
+		{"non-numeric preference", "100 abc s SIP+D2U /^x$/y/ repl.example.com.", true, `NAPTR preference "abc" is not a valid 16-bit unsigned integer`},
+		{"unclosed regexp quote", `100 10 s SIP+D2U "/^x$/y/ repl.example.com.`, true, "NAPTR content: unterminated quoted string"},
+		{"quoted replacement", `100 10 "s" "SIP+D2U" "" "repl.example.com."`, true, "NAPTR replacement must not be quoted"},
+		{"quoted order", `"100" 10 s SIP+D2U "" repl.example.com.`, true, "NAPTR order must not be quoted"},
+		{"quoted preference", `100 "10" s SIP+D2U "" repl.example.com.`, true, "NAPTR preference must not be quoted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecordContent("NAPTR", tt.content)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateRecordContent(NAPTR, %q) error = %v, wantErr = %v", tt.content, err, tt.wantErr)
+			}
+			if tt.errMsg != "" && (err == nil || err.Error() != tt.errMsg) {
+				t.Errorf("ValidateRecordContent(NAPTR, %q) error = %v, want %q", tt.content, err, tt.errMsg)
+			}
+		})
+	}
+}
+
 // TestValidateRecordPriority verifies the MX/SRV priority range check.
 // Priority lives in RecordInfo.Priority, separate from the content string, so
 // it is validated by ValidateRecordPriority rather than ValidateRecordContent.

@@ -131,6 +131,13 @@ func TestPrepareRecordContent_QuotedTypesPassThrough(t *testing.T) {
 		{"HINFO bare tokens get wrapped", "HINFO", "pc intel", `"pc" "intel"`},
 		{"CAA quoted value", "CAA", `0 issue "ca.example.net; account=123"`, ""},
 		{"CAA bare value gets wrapped", "CAA", "0 issue letsencrypt.org", `0 issue "letsencrypt.org"`},
+		{"URI quoted target with spaces", "URI", `10 1 "http://a b"`, ""},
+		{"URI bare target gets wrapped", "URI", "10 1 http://a", `10 1 "http://a"`},
+		{"NAPTR bare fields get quoted", "NAPTR", "100 10 s SIP+D2U /^x$/y/ repl.example.com.", `100 10 "s" "SIP+D2U" "/^x$/y/" repl.example.com.`},
+		{"NAPTR quoted regexp with spaces preserved", "NAPTR", `100 10 s SIP+D2U "/^x$ y/" repl.example.com.`, `100 10 "s" "SIP+D2U" "/^x$ y/" repl.example.com.`},
+		{"NAPTR fully quoted preserved", "NAPTR", `100 10 "su" "SIP+D2U" "" repl.example.com.`, ""},
+		{"NAPTR bare fields quoted and replacement dotted", "NAPTR", "100 10 s SIP+D2U /^x$/y/ repl.example.com", `100 10 "s" "SIP+D2U" "/^x$/y/" repl.example.com.`},
+		{"NAPTR root replacement preserved", "NAPTR", `100 10 "s" "SIP+D2U" "" .`, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
