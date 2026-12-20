@@ -235,9 +235,11 @@ func runServer(cfg *config.Config) error {
 	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 
 	// Graceful shutdown
+	inFlight := &inFlightGate{}
+	handler := inFlight.handler(router)
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: router,
+		Handler: handler,
 
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 15 * time.Second,
@@ -279,13 +281,21 @@ func runServer(cfg *config.Config) error {
 			time.Duration(cfg.Server.ShutdownTimeoutSeconds)*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
-			// The graceful drain expired. Close force-cancels the remaining
-			// connections so the deferred cleanup (db.Close, caches) never
-			// runs against requests that are still being served — proceeding
-			// anyway would close the database under in-flight handlers.
+			// The graceful drain expired. srv.Close() severs the remaining
+			// connections, but does NOT wait for their handlers to return:
+			// close the admission gate first (no request can enter the
+			// tracked region anymore) and wait (bounded) so deferred cleanup
+			// does not close the database underneath handlers that are still
+			// finishing — a handler whose PowerDNS write already applied
+			// must still land its audit row. The healthy path needs no
+			// extra wait: Shutdown already waited.
 			logger.Error("shutdown timed out; force-closing remaining connections", "error", err)
 			if cerr := srv.Close(); cerr != nil {
 				logger.Error("force close failed", "error", cerr)
+			}
+			inFlight.closeGate()
+			if !inFlight.waitDrained(time.Duration(cfg.Server.ShutdownTimeoutSeconds) * time.Second) {
+				logger.Warn("in-flight handlers still running after the drain window; proceeding with cleanup")
 			}
 		}
 		close(shutdownDone)
@@ -296,11 +306,73 @@ func runServer(cfg *config.Config) error {
 		return fmt.Errorf("server failed: %w", err)
 	}
 	// Serve returns ErrServerClosed as soon as Shutdown begins; wait for the
-	// drain to finish before returning so deferred cleanup (db.Close, etc.)
-	// does not run while in-flight requests are still being served.
+	// drain (including the bounded forced-close in-flight window when the
+	// graceful shutdown timed out) before returning so deferred cleanup
+	// (db.Close, etc.) runs after requests drained or the drain window
+	// expired — never under a handler whose response is still being written.
 	<-shutdownDone
 	logger.Info("server stopped")
 	return nil
+}
+
+// inFlightGate admits requests into the tracked region and counts them so a
+// forced shutdown can wait (bounded) for severed-connection handlers to
+// finish before the deferred database close runs. Admission is synchronized:
+// net/http's own shutdown check runs before this tracker, so a request can
+// pass that check and then be descheduled before reaching the handler —
+// without the gate, that request would run wg.Add after the drain observed
+// an empty counter (WaitGroup misuse), and cleanup would miss it. Once
+// closeGate has run, admission refuses new requests and no Add can happen,
+// so waitDrained is exact.
+type inFlightGate struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// handler wraps next with admission tracking. A request refused by a closed
+// gate returns an empty response: its connection was severed by srv.Close()
+// and is being torn down anyway.
+func (g *inFlightGate) handler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			return
+		}
+		g.wg.Add(1)
+		g.mu.Unlock()
+		defer g.wg.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// closeGate refuses future admissions. It must run before waitDrained so no
+// Add can race the Wait.
+func (g *inFlightGate) closeGate() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+// waitDrained waits for tracked requests to finish, bounded by timeout. It
+// reports whether the drain completed: handlers whose PowerDNS write already
+// applied must still land their audit rows, but a wedged handler must not
+// stall shutdown forever — a second signal still force-exits immediately.
+func (g *inFlightGate) waitDrained(timeout time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		g.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // startPeriodicJob starts a goroutine that runs job immediately, then again on
