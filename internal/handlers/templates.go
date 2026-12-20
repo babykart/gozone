@@ -236,7 +236,7 @@ func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = h.DB.ExecContext(r.Context(),
+	res, err := h.DB.ExecContext(r.Context(),
 		"UPDATE zone_templates SET name = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
 		name, description, templateID,
 	)
@@ -247,6 +247,24 @@ func (h *Handler) UpdateTemplate(w http.ResponseWriter, r *http.Request) {
 		}
 		h.renderInternalError(w, r, "Failed to update template", err)
 		return
+	}
+	// A zero RowsAffected means either no row matched the id or a no-op
+	// update (MySQL reports 0 changed rows when values are unchanged, and
+	// CURRENT_TIMESTAMP can collide within the same second). Only run the
+	// existence SELECT on that branch so a missing id is rejected without an
+	// audit row while an unchanged existing template still succeeds.
+	if n, _ := res.RowsAffected(); n == 0 {
+		var count int
+		if err := h.DB.QueryRowContext(r.Context(),
+			"SELECT COUNT(*) FROM zone_templates WHERE id = ?", templateID,
+		).Scan(&count); err != nil {
+			h.renderInternalError(w, r, "Failed to check template existence", err)
+			return
+		}
+		if count == 0 {
+			h.renderError(w, r, "Template not found")
+			return
+		}
 	}
 
 	if err := logActivity(r.Context(), h.DB, activityEntry{

@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -444,27 +445,93 @@ func (h *Handler) CreateZone(w http.ResponseWriter, r *http.Request) {
 		logger.Error("failed to log create_zone activity", "zone_id", zone.ID, "error", err)
 	}
 
-	// Apply the pre-resolved template records.
+	// Apply the pre-resolved template records through the dnsops batch write
+	// (the same primitives as ApplyTemplateToZone): it owns authorization,
+	// the per-zone lock, fetch→merge→dedupe→PATCH and the batch audit row.
 	if len(templateRecords) > 0 {
 		vars := h.collectTemplateVars(r)
 		rrsets, err := h.substituteTemplateRecords(zone.ID, templateLabel, templateRecords, vars)
 		if err == nil {
-			err = h.PDNS.CreateRecords(r.Context(), zone.ID, rrsets)
+			// SOA-skip policy: the web CreateZone flow always provisions an
+			// SOA for the new zone (PowerDNS auto-creates one or the form
+			// supplied it), and a zone may hold only one SOA. Drop template
+			// SOA RRSets before merging so the provisioned SOA is kept while
+			// the template's NS and other records merge alongside the form's
+			// records (CreateRecordsBatch appends to existing RRSets).
+			filtered := make([]models.RRSet, 0, len(rrsets))
+			for _, rr := range rrsets {
+				if rr.Type != "SOA" {
+					filtered = append(filtered, rr)
+				}
+			}
+			rrsets = filtered
+		}
+		if err == nil && len(rrsets) > 0 {
+			// LUA records carry executable Lua evaluated by PowerDNS: only DNS
+			// administrators may write them. Mirror ApplyTemplateToZone's early
+			// gate; CreateRecordsBatch repeats it for defence-in-depth.
+			for _, rs := range rrsets {
+				if luaErr := dnsops.RequireLuaRecordWriter(user, rs.Type); luaErr != nil {
+					h.renderErrorStatus(w, r, http.StatusForbidden, "Only DNS administrators can manage LUA records")
+					return
+				}
+			}
+			// Template RRSets are in wire form (priority embedded); detach the
+			// priority back to read form first, because CreateRecordsBatch's
+			// final pass re-embeds it and is not idempotent for MX/SRV.
+			templateReadForm := dnsops.SplitEmbeddedPriorities(rrsets)
+
+			// CreateRecordsBatch writes ONE batch journal row carrying the
+			// template label and the post-merge record/RRSet counts (with
+			// bounded before/after snapshots) — no separate apply_template row.
+			// Deliberate scope decision: RRSets whose merged state equals the
+			// fetched state are still PATCHed (idempotent REPLACE) and remain
+			// in the journal — a full effective-state no-op filter was
+			// considered and dropped as disproportionate for this flow.
+			audit := dnsops.BatchAudit{
+				Action: "create_record",
+				Details: func(existing, patch []models.RRSet) string {
+					patchRecordCount := 0
+					for _, rr := range patch {
+						patchRecordCount += len(rr.Records)
+					}
+					_, oldAffected, oldShown := dnsops.RRSetsBeforeImage(existing, rrsets)
+					_, newShown := dnsops.RRSetsAfterImage(patch)
+					details := fmt.Sprintf("Applied template %s: %d record(s) across %d record set(s)", templateLabel, patchRecordCount, len(patch))
+					if oldShown < oldAffected {
+						details += fmt.Sprintf("; before-image limited to first %d of %d affected record set(s)", oldShown, oldAffected)
+					}
+					if newShown < len(patch) {
+						details += fmt.Sprintf("; after-image limited to first %d of %d record set(s)", newShown, len(patch))
+					}
+					return details
+				},
+			}
+			err = h.Ops.CreateRecordsBatch(r.Context(), user, zone.ID, templateReadForm, nil, audit)
 		}
 		if err != nil {
-			// The zone was created; only the template could not be
-			// applied. Surface it instead of redirecting to success.
+			// The zone was created; only the template could not be applied.
+			// Map batch service errors the way ApplyTemplateToZone does where
+			// they carry a distinct status contract (403 forbidden, 409 lock
+			// contention), but keep THIS partial-failure wording for fetch,
+			// patch, and merge failures so the operator knows the zone exists.
+			if errors.Is(err, dnsops.ErrForbidden) {
+				h.renderErrorStatus(w, r, http.StatusForbidden, "You do not have access to this zone")
+				return
+			}
+			var se *dnsops.StageError
+			if errors.As(err, &se) && se.Stage == dnsops.StageLock {
+				logger.Error("failed to acquire zone lock", "zone_id", zone.ID, "error", err)
+				status, msg := zoneLockErrorResponse(err)
+				if status == http.StatusConflict {
+					http.Error(w, msg, status)
+					return
+				}
+			}
 			h.renderInternalError(w, r,
 				fmt.Sprintf("Zone %s was created, but applying the template failed. Add records manually.", zone.Name),
 				err)
 			return
-		}
-		recordCount := 0
-		for _, rr := range rrsets {
-			recordCount += len(rr.Records)
-		}
-		if err := logActivity(r.Context(), h.DB, activityEntry{UserID: user.ID, ZoneID: zone.ID, Action: "apply_template", Details: fmt.Sprintf("Applied template %q (%d records)", templateLabel, recordCount)}); err != nil {
-			logger.Error("failed to log apply_template activity", "zone_id", zone.ID, "error", err)
 		}
 	}
 

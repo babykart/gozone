@@ -184,6 +184,18 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		logger.Error("failed to log create_group activity", "group_id", id, "error", err)
 	}
+	// Journal one add_group_zone row per zone actually attached, mirroring
+	// AddZoneToGroup so the per-zone activity view records initial grants too.
+	for _, zoneID := range skipped.zoneIDs {
+		if err := logActivity(r.Context(), h.DB, activityEntry{
+			UserID:  activityUserIDOf(r),
+			ZoneID:  zoneID,
+			Action:  "add_group_zone",
+			Details: fmt.Sprintf("Granted group %d access to zone %s", id, zoneID),
+		}); err != nil {
+			logger.Error("failed to log add_group_zone activity", "group_id", id, "zone_id", zoneID, "error", err)
+		}
+	}
 
 	target := "/groups/" + strconv.FormatInt(id, 10) + "/edit"
 	if skipped.users > 0 {
@@ -252,11 +264,13 @@ func (h *Handler) queryExistingUserIDs(ctx context.Context, batch []int64, exist
 }
 
 // groupSelectionStats summarizes what attachGroupSelections inserted: the
-// member and zone rows actually added, and the member ids skipped because
-// they reference no existing user.
+// member and zone rows actually added, the canonical zone ids inserted (so
+// CreateGroup can audit each grant), and the member ids skipped because they
+// reference no existing user.
 type groupSelectionStats struct {
 	members int
 	zones   int
+	zoneIDs []string
 	users   int // skipped non-existent user ids
 }
 
@@ -342,6 +356,7 @@ func (h *Handler) attachGroupSelections(r *http.Request, groupID int64) groupSel
 			continue
 		}
 		stats.zones++
+		stats.zoneIDs = append(stats.zoneIDs, zoneID)
 	}
 
 	return stats
@@ -714,20 +729,25 @@ func (h *Handler) RemoveMemberFromGroup(w http.ResponseWriter, r *http.Request) 
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(r.Context(),
+	res, err := tx.ExecContext(r.Context(),
 		"DELETE FROM zone_group_members WHERE group_id = ? AND user_id = ?",
 		groupID, userID,
-	); err != nil {
+	)
+	if err != nil {
 		h.renderInternalError(w, r, "Failed to remove member from group", err)
 		return
 	}
-	if err := logActivity(r.Context(), tx, activityEntry{
-		UserID:  activityUserIDOf(r),
-		Action:  "remove_group_member",
-		Details: fmt.Sprintf("Removed user %d from group %d", userID, groupID),
-	}); err != nil {
-		h.renderInternalError(w, r, "Failed to log activity", err)
-		return
+	// Audit only an actual removal: deleting a non-member is an accepted
+	// idempotent no-op and must not write a misleading audit row.
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := logActivity(r.Context(), tx, activityEntry{
+			UserID:  activityUserIDOf(r),
+			Action:  "remove_group_member",
+			Details: fmt.Sprintf("Removed user %d from group %d", userID, groupID),
+		}); err != nil {
+			h.renderInternalError(w, r, "Failed to log activity", err)
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		h.renderInternalError(w, r, "Failed to commit transaction", err)
@@ -823,21 +843,26 @@ func (h *Handler) RemoveZoneFromGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(r.Context(),
+	res, err := tx.ExecContext(r.Context(),
 		"DELETE FROM zone_group_zones WHERE group_id = ? AND zone_id = ?",
 		groupID, zoneID,
-	); err != nil {
+	)
+	if err != nil {
 		h.renderInternalError(w, r, "Failed to remove zone from group", err)
 		return
 	}
-	if err := logActivity(r.Context(), tx, activityEntry{
-		UserID:  activityUserIDOf(r),
-		ZoneID:  zoneID,
-		Action:  "remove_group_zone",
-		Details: fmt.Sprintf("Revoked group %d access to zone %s", groupID, zoneID),
-	}); err != nil {
-		h.renderInternalError(w, r, "Failed to log activity", err)
-		return
+	// Audit only an actual revocation: removing an absent grant is an
+	// accepted idempotent no-op and must not write a misleading audit row.
+	if n, _ := res.RowsAffected(); n > 0 {
+		if err := logActivity(r.Context(), tx, activityEntry{
+			UserID:  activityUserIDOf(r),
+			ZoneID:  zoneID,
+			Action:  "remove_group_zone",
+			Details: fmt.Sprintf("Revoked group %d access to zone %s", groupID, zoneID),
+		}); err != nil {
+			h.renderInternalError(w, r, "Failed to log activity", err)
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		h.renderInternalError(w, r, "Failed to commit transaction", err)

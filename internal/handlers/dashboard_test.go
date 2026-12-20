@@ -32,6 +32,76 @@ func TestDashboard(t *testing.T) {
 	}
 }
 
+// TestDashboard_HidesUserStatFromNonAdmin pins the dashboard's Users stat to
+// full admins (IsAdmin): operators (DNS admins) and regular users must not
+// see the account-wide user count, while full admins still see the exact
+// COUNT(*) from users. The stub dashboard template renders each stat as
+// " <Label>=<Value>" (handler_test.go:testTemplateSet).
+func TestDashboard_HidesUserStatFromNonAdmin(t *testing.T) {
+	t.Parallel()
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/zones"):
+			json.NewEncoder(w).Encode([]models.Zone{
+				{ID: "a.example.", Name: "a.example.", Kind: "Native"},
+				{ID: "b.example.", Name: "b.example.", Kind: "Native"},
+			})
+		case strings.HasSuffix(r.URL.Path, "/statistics"):
+			json.NewEncoder(w).Encode([]models.StatisticItem{
+				{Name: "uptime", Type: "StatisticItem", Value: "3600"},
+			})
+		default:
+			json.NewEncoder(w).Encode(models.ServerInfo{
+				ID: "localhost", Type: "Server", Daemon: "authoritative", Version: "4.9.0",
+			})
+		}
+	})
+	defer pdnsSrv.Close()
+
+	adminID := testutil.SeedTestUser(t, h.DB, "admin", "admin", "admin", true)
+	memberID := testutil.SeedTestUser(t, h.DB, "member1", "pass", "user", true)
+	operatorID := testutil.SeedTestUser(t, h.DB, "operator1", "pass", "operator", true)
+	const totalUsers = 3
+
+	cases := []struct {
+		name     string
+		userID   int64
+		username string
+		role     string
+		wantStat bool
+	}{
+		{name: "regular user", userID: memberID, username: "member1", role: "user", wantStat: false},
+		{name: "operator is not a user admin", userID: operatorID, username: "operator1", role: "operator", wantStat: false},
+		{name: "admin sees user count", userID: adminID, username: "admin", role: "admin", wantStat: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user := &models.User{ID: tc.userID, Username: tc.username, Role: tc.role}
+
+			w := httptest.NewRecorder()
+			r := withUserContext(httptest.NewRequest(http.MethodGet, "/dashboard", nil), user)
+			h.Dashboard(w, r)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			body := w.Body.String()
+			hasUsersStat := strings.Contains(body, "Users=")
+			if hasUsersStat != tc.wantStat {
+				t.Errorf("Users stat rendered = %v, want %v (role=%s, body: %s)", hasUsersStat, tc.wantStat, tc.role, body)
+			}
+			if tc.wantStat && !strings.Contains(body, fmt.Sprintf("Users=%d", totalUsers)) {
+				t.Errorf("admin dashboard must show Users=%d, got: %s", totalUsers, body)
+			}
+			if !strings.Contains(body, "Zones=") {
+				t.Errorf("zone stat must still render for role=%s, got: %s", tc.role, body)
+			}
+		})
+	}
+}
+
 func TestActivityPage(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)

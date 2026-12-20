@@ -287,6 +287,121 @@ func TestUpdateTemplate_DuplicateName(t *testing.T) {
 	}
 }
 
+// TestUpdateTemplate_NonexistentIDRejected pins the missing-template branch
+// of UpdateTemplate: a well-formed id matching no zone_templates row must
+// surface a "Template not found" error — never a 303 success redirect and
+// never an update_template audit row for a template that does not exist.
+func TestUpdateTemplate_NonexistentIDRejected(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	admin := seedAdminUser(t, h)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/templates/99999/update",
+		strings.NewReader("name=ghost-template&description=should+not+exist"))
+	r.SetPathValue("template_id", "99999")
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, admin)
+	h.UpdateTemplate(w, r)
+
+	if w.Code == http.StatusSeeOther {
+		t.Fatalf("updating a nonexistent template must not redirect to success (303): %s", w.Header().Get("Location"))
+	}
+	if w.Code != http.StatusNotFound && w.Code != http.StatusBadRequest {
+		t.Errorf("expected 404 (or 400) for a nonexistent template, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "Template not found") {
+		t.Errorf("expected 'Template not found' in the error page, got: %s", w.Body.String())
+	}
+	if n := countActivity(t, h, "update_template"); n != 0 {
+		t.Errorf("a rejected template update must not write update_template audit rows, got %d", n)
+	}
+	var count int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM zone_templates WHERE id = 99999").Scan(&count); err != nil {
+		t.Fatalf("count template 99999: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("template 99999 must still not exist, got %d rows", count)
+	}
+}
+
+// TestUpdateTemplate_ExistingIDStillUpdates guards the RowsAffected==0
+// existence-check branch of UpdateTemplate: both an actual change and a
+// same-value update on an EXISTING template (MySQL reports RowsAffected == 0
+// when no column value changes) must still succeed with 303 and one
+// update_template audit row — the existence SELECT must not turn a no-change
+// update into a false 404.
+func TestUpdateTemplate_ExistingIDStillUpdates(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		seedName   string
+		seedDesc   string
+		formName   string
+		formDesc   string
+		wantDBName string
+		wantDBDesc string
+	}{
+		{
+			name:       "changed values update the row",
+			seedName:   "guard-before",
+			seedDesc:   "before-desc",
+			formName:   "guard-after",
+			formDesc:   "after-desc",
+			wantDBName: "guard-after",
+			wantDBDesc: "after-desc",
+		},
+		{
+			name:       "unchanged values still succeed",
+			seedName:   "guard-same",
+			seedDesc:   "same-desc",
+			formName:   "guard-same",
+			formDesc:   "same-desc",
+			wantDBName: "guard-same",
+			wantDBDesc: "same-desc",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+			defer srv.Close()
+
+			admin := seedAdminUser(t, h)
+			templateID := seedTemplate(t, h, tc.seedName, tc.seedDesc)
+			idStr := strconv.FormatInt(templateID, 10)
+
+			form := url.Values{"name": {tc.formName}, "description": {tc.formDesc}}
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodPost, "/templates/"+idStr+"/update", strings.NewReader(form.Encode()))
+			r.SetPathValue("template_id", idStr)
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r = withUserContext(r, admin)
+			h.UpdateTemplate(w, r)
+
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("expected 303 redirect, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			if loc, want := w.Header().Get("Location"), "/templates/"+idStr+"/edit"; loc != want {
+				t.Errorf("Location = %q, want %q", loc, want)
+			}
+
+			var gotName, gotDesc string
+			if err := h.DB.QueryRow("SELECT name, description FROM zone_templates WHERE id = ?", templateID).Scan(&gotName, &gotDesc); err != nil {
+				t.Fatalf("read updated template: %v", err)
+			}
+			if gotName != tc.wantDBName || gotDesc != tc.wantDBDesc {
+				t.Errorf("stored template = (%q, %q), want (%q, %q)", gotName, gotDesc, tc.wantDBName, tc.wantDBDesc)
+			}
+			if n := countActivity(t, h, "update_template"); n != 1 {
+				t.Errorf("expected exactly 1 update_template audit row, got %d", n)
+			}
+		})
+	}
+}
+
 func TestDeleteTemplate(t *testing.T) {
 	t.Parallel()
 	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
