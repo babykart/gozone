@@ -590,6 +590,9 @@ func parseBindLine(line, origin string, defaultTTL int) (bindRecord, error) {
 	for i := 0; i < 2 && idx < len(tokens); i++ {
 		tok := strings.ToUpper(tokens[idx])
 		if !classSeen && (tok == "IN" || tok == "CH" || tok == "HS") {
+			if tok != "IN" {
+				return bindRecord{}, fmt.Errorf("unsupported record class %q: only IN is supported", tok)
+			}
 			classSeen = true
 			idx++
 			continue
@@ -830,10 +833,10 @@ func parseCSVZone(reader *csv.Reader, zoneID string) ([]models.RRSet, []skippedL
 			continue
 		}
 
-		name := getCSVField(row, headers, "name")
-		rtype := strings.ToUpper(getCSVField(row, headers, "type"))
 		// Reverse the export's formula-injection escaping so the stored
 		// value is the operator's original text (see dnsops.SanitizeCSVField).
+		name := dnsops.RestoreCSVField(getCSVField(row, headers, "name"))
+		rtype := strings.ToUpper(getCSVField(row, headers, "type"))
 		content := dnsops.RestoreCSVField(getCSVField(row, headers, "content"))
 		// A PRESENT but unparseable value is a data-entry error: reject the
 		// row like the BIND parser rejects its lines instead of silently

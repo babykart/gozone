@@ -1359,3 +1359,42 @@ func TestParseBindZone_RFC2317EscapedZoneID(t *testing.T) {
 		})
 	}
 }
+
+// TestParseBindZone_UnsupportedClassSkipped pins the fail-closed handling of
+// non-IN BIND record classes (CH, HS): only IN is supported, so a CH or HS
+// line must be reported as skipped with an actionable reason naming the
+// unsupported class — never silently imported as IN. An IN line in the same
+// file still parses.
+func TestParseBindZone_UnsupportedClassSkipped(t *testing.T) {
+	t.Parallel()
+	input := strings.Join([]string{
+		"$ORIGIN example.com.",
+		"$TTL 3600",
+		"@ CH SOA ns1.example.com. hostmaster.example.com. 1 3600 900 1209600 3600",
+		"@ HS NS ns1.example.com.",
+		"chttl CH 300 A 192.0.2.1",
+		"hsttl 300 hs A 192.0.2.2",
+		"www IN A 192.0.2.3",
+	}, "\n")
+
+	rrsets, skipped, err := parseBindZone([]byte(input), "example.com.")
+	if err != nil {
+		t.Fatalf("parseBindZone: %v", err)
+	}
+	if len(rrsets) != 1 || rrsets[0].Name != "www.example.com." || rrsets[0].Type != "A" {
+		t.Fatalf("only the IN A record may be imported (CH/HS must not become IN), got %+v", rrsets)
+	}
+	if len(rrsets[0].Records) != 1 || rrsets[0].Records[0].Content != "192.0.2.3" {
+		t.Fatalf("unexpected IN A record content: %+v", rrsets[0])
+	}
+	if len(skipped) != 4 {
+		t.Fatalf("expected 4 skipped CH/HS lines, got %d: %+v", len(skipped), skipped)
+	}
+	for _, s := range skipped {
+		upperReason := strings.ToUpper(s.Reason)
+		namesClass := strings.Contains(upperReason, "CH") || strings.Contains(upperReason, "HS")
+		if !namesClass || !strings.Contains(strings.ToLower(s.Reason), "class") {
+			t.Errorf("skip reason %q for line %q must name the unsupported class (CH or HS)", s.Reason, s.Line)
+		}
+	}
+}

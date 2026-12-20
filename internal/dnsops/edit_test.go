@@ -3,7 +3,9 @@ package dnsops
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/babykart/gozone/internal/database"
@@ -430,5 +432,65 @@ func TestEditRecord_FetchFailureStage(t *testing.T) {
 	var se *StageError
 	if !errors.As(err, &se) || se.Stage != StageFetch {
 		t.Fatalf("err = %v, want StageError(StageFetch)", err)
+	}
+}
+
+// TestEditRecord_EmptyRecordsRejected pins the empty-Records guard: an
+// EditRecordInput whose RRSet carries zero records must be refused with a
+// typed validation error (mapped to HTTP 400 by the web/REST adapters — NOT
+// a RecordConflictError/409 and NOT a panic from indexing Records[0]), before
+// the per-zone lock is taken or PowerDNS is contacted.
+func TestEditRecord_EmptyRecordsRejected(t *testing.T) {
+	var pdnsCalls atomic.Int32
+	srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		pdnsCalls.Add(1)
+		t.Errorf("no PDNS call expected for an empty-Records edit, got %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	t.Cleanup(srv.Close)
+	db := testutil.NewTestDB(t)
+	s := New(db, client)
+	admin := seedEditAdmin(t, db)
+
+	in := EditRecordInput{
+		RRSet: models.RRSet{
+			Name:    "www.example.com.",
+			Type:    "A",
+			TTL:     300,
+			Records: []models.RecordInfo{},
+		},
+		OriginalContent: "192.0.2.1",
+	}
+
+	var err error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("EditRecord panicked on empty Records: %v (want a typed 400 validation error)", r)
+			}
+		}()
+		_, _, err = s.EditRecord(context.Background(), admin, "example.com.", in, SourceWeb)
+	}()
+
+	if err == nil {
+		t.Fatal("EditRecord with empty Records must return a validation error, got nil")
+	}
+	var conflict *RecordConflictError
+	if errors.As(err, &conflict) {
+		t.Errorf("empty Records is a validation error (400), not a RecordConflictError (409): %v", err)
+	}
+	var stageErr *StageError
+	if errors.As(err, &stageErr) {
+		t.Errorf("empty Records must be rejected before lock/fetch, got StageError(%s): %v", stageErr.Stage, err)
+	}
+	if n := pdnsCalls.Load(); n != 0 {
+		t.Errorf("empty Records must be rejected before any PDNS call, got %d calls", n)
+	}
+	var auditRows int
+	if qerr := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM activity_logs`).Scan(&auditRows); qerr != nil {
+		t.Fatalf("count audit rows: %v", qerr)
+	}
+	if auditRows != 0 {
+		t.Errorf("a refused empty-Records edit must not write an audit row, got %d", auditRows)
 	}
 }

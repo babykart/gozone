@@ -103,9 +103,11 @@ func RRSetKey(name, rtype string) string {
 
 // PriorityConflictError reports an MX/SRV submission whose content already
 // embeds a leading priority that diverges from the explicitly provided
-// Priority field value (wire data fed back in with a stale or zeroed
-// priority). Silently re-embedding one of the two values would drop the
-// other, so the write is rejected with an actionable message instead.
+// Priority field value (wire data fed back in with a stale priority). For MX
+// a provided priority of 0 means unset and adopts the embedded priority; for
+// SRV (and for MX with a non-zero provided priority) silently re-embedding one
+// of the two values would drop the other, so the write is rejected with an
+// actionable message instead.
 type PriorityConflictError struct {
 	RecordType string
 	Embedded   int
@@ -128,15 +130,23 @@ func (e *PriorityConflictError) Error() string {
 // content is canonicalised (scope keyword and query type uppercased, a bare
 // script quoted whole). When MX/SRV content already embeds a priority that
 // conflicts with the provided one, it returns a *PriorityConflictError and
-// zero values for content and priority. See the codec in internal/models for
-// the per-type rules.
+// zero values for content and priority. MX is the exception when the separate
+// priority is 0 (unset): the embedded priority is adopted rather than
+// rejected, whereas SRV always requires the two values to agree. See the codec
+// in internal/models for the per-type rules.
 func PrepareRecordContent(recordType, content string, priority int) (string, int, error) {
 	switch {
 	case models.TypeHasPriority(recordType):
-		// MX/SRV: wire data fed back in must agree with the provided
-		// priority — never silently re-embed one of the two values.
 		if embedded, ok := models.EmbeddedPriority(recordType, content); ok && embedded != priority {
-			return "", 0, &PriorityConflictError{RecordType: recordType, Embedded: embedded, Provided: priority}
+			// MX treats a separate priority of 0 as unset and adopts the
+			// embedded value; a divergent explicit (non-zero) priority
+			// still conflicts. SRV has no zero-as-unset rule: embedded
+			// and provided priorities must always agree.
+			if CanonicalRecordType(recordType) == "MX" && priority == 0 {
+				priority = embedded
+			} else {
+				return "", 0, &PriorityConflictError{RecordType: recordType, Embedded: embedded, Provided: priority}
+			}
 		}
 		// Embed priority first, then ensure the FQDN target (the
 		// last space-separated field) ends with a trailing dot.
@@ -479,21 +489,26 @@ func (s *Service) UpdateRecord(ctx context.Context, user *models.User, zoneID st
 	}
 	defer release()
 
-	// Best-effort snapshot of the RRSet being replaced, for the audit trail.
-	// A fetch failure (or a brand-new RRSet) leaves old_value empty — the
+	// Best-effort snapshot of the RRSet being replaced, for the audit trail
+	// and TTL inheritance. A fetch failure leaves old_value empty — the
 	// REPLACE itself must not fail because the audit's before-image is
-	// unavailable.
+	// unavailable — and leaves the submitted TTL untouched rather than
+	// silently upgrading a zero TTL to the default when the stored RRSet's
+	// TTL is unknown.
 	var oldRRSet *models.RRSet
-	if existing, err := s.PDNS.ListRecord(ctx, zoneID, rrset.Name, rrset.Type); err == nil && len(existing) > 0 {
+	existing, fetchErr := s.PDNS.ListRecord(ctx, zoneID, rrset.Name, rrset.Type)
+	if fetchErr == nil && len(existing) > 0 {
 		oldRRSet = &existing[0]
 	}
 
-	// Resolve an unspecified (zero) TTL: inherit the TTL of the RRSet being
-	// replaced, else the 3600 default. The inheritance deliberately has no
-	// positive guard: a deliberate no-cache (TTL 0) RRSet must stay 0 instead
-	// of being silently upgraded to the default. Negative values were
-	// rejected at validation.
-	if rrset.TTL <= 0 {
+	// Resolve an unspecified (zero) TTL in three distinct branches:
+	//   - pre-read failed: leave the submitted TTL untouched (0 stays 0);
+	//   - pre-read succeeded, no existing RRSet: apply DefaultRecordTTL;
+	//   - pre-read succeeded, existing RRSet: inherit its TTL.
+	// The inheritance deliberately has no positive guard: a deliberate
+	// no-cache (TTL 0) RRSet must stay 0 instead of being silently upgraded
+	// to the default. Negative values were rejected at validation.
+	if rrset.TTL <= 0 && fetchErr == nil {
 		rrset.TTL = DefaultRecordTTL
 		if oldRRSet != nil {
 			rrset.TTL = oldRRSet.TTL

@@ -214,3 +214,111 @@ func TestRRSetKey(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateRecord_TTLResolution pins the three distinct TTL branches of
+// UpdateRecord when the submitted TTL is 0 (unspecified):
+//   - pre-read (ListRecord) fails: leave the submitted TTL untouched (0) in
+//     the PATCH rather than silently upgrading it to the 3600 default;
+//   - pre-read succeeds with no existing RRSet: apply DefaultRecordTTL (3600);
+//   - pre-read succeeds with an existing RRSet: inherit its TTL (900, or a
+//     deliberate no-cache 0).
+func TestUpdateRecord_TTLResolution(t *testing.T) {
+	tests := []struct {
+		name        string
+		fetchStatus int
+		existing    []models.RRSet
+		submitTTL   int
+		wantTTL     int
+	}{
+		{
+			name:        "fetch error leaves zero TTL untouched",
+			fetchStatus: http.StatusInternalServerError,
+			submitTTL:   0,
+			wantTTL:     0,
+		},
+		{
+			name:        "fetch error keeps explicit TTL",
+			fetchStatus: http.StatusInternalServerError,
+			submitTTL:   300,
+			wantTTL:     300,
+		},
+		{
+			name:        "successful empty fetch defaults to 3600",
+			fetchStatus: http.StatusOK,
+			existing:    nil,
+			submitTTL:   0,
+			wantTTL:     DefaultRecordTTL,
+		},
+		{
+			name:        "existing RRSet TTL inherited",
+			fetchStatus: http.StatusOK,
+			existing: []models.RRSet{
+				{Name: "www.example.com.", Type: "A", TTL: 900, Records: []models.RecordInfo{{Content: "192.0.2.1"}}},
+			},
+			submitTTL: 0,
+			wantTTL:   900,
+		},
+		{
+			name:        "existing no-cache zero TTL inherited",
+			fetchStatus: http.StatusOK,
+			existing: []models.RRSet{
+				{Name: "www.example.com.", Type: "A", TTL: 0, Records: []models.RecordInfo{{Content: "192.0.2.1"}}},
+			},
+			submitTTL: 0,
+			wantTTL:   0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []models.RRSet
+			srv, client := testutil.NewTestPDNSServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.Method {
+				case http.MethodGet:
+					if tc.fetchStatus != http.StatusOK {
+						w.WriteHeader(tc.fetchStatus)
+						_, _ = w.Write([]byte(`{"error":"boom"}`))
+						return
+					}
+					_ = json.NewEncoder(w).Encode(struct {
+						RRSets []models.RRSet `json:"rrsets"`
+					}{RRSets: tc.existing})
+				case http.MethodPatch:
+					var payload struct {
+						RRSets []models.RRSet `json:"rrsets"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+						t.Errorf("decode PATCH body: %v", err)
+					}
+					sent = append(sent, payload.RRSets...)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNoContent)
+				}
+			})
+			t.Cleanup(srv.Close)
+			db := testutil.NewTestDB(t)
+			s := New(db, client)
+			adminID := testutil.SeedTestUser(t, db, "admin", "pass", "admin", true)
+			admin := &models.User{ID: adminID, Username: "admin", Role: "admin"}
+
+			rrset := models.RRSet{
+				Name:    "www.example.com.",
+				Type:    "A",
+				TTL:     tc.submitTTL,
+				Records: []models.RecordInfo{{Content: "192.0.2.9"}},
+			}
+			if err := s.UpdateRecord(context.Background(), admin, "example.com.", rrset, SourceAPI); err != nil {
+				t.Fatalf("UpdateRecord: %v", err)
+			}
+			if len(sent) != 1 {
+				t.Fatalf("expected 1 PATCH, got %+v", sent)
+			}
+			if sent[0].TTL != tc.wantTTL {
+				t.Errorf("PATCH TTL = %d, want %d (%s)", sent[0].TTL, tc.wantTTL, tc.name)
+			}
+		})
+	}
+}
