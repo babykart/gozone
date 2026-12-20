@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,6 +190,146 @@ func TestStartPeriodicJob_StopWaitsForInFlightRun(t *testing.T) {
 	if !finished.Load() {
 		t.Error("stop() must wait for the in-flight job to finish")
 	}
+}
+
+// TestInFlightGate exercises the admission gate and the bounded drain
+// together: while the wrapped handler is blocked, waitDrained times out; once
+// the handler returns, its deferred wg.Done() has already run (ServeHTTP has
+// returned), so the drain completes. After closeGate, new admissions are
+// refused (the inner handler never runs) and the drain stays exact.
+func TestInFlightGate(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	served := make(chan struct{})
+	var invocations atomic.Int64
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		invocations.Add(1)
+		close(started)
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	gate := &inFlightGate{}
+	h := gate.handler(inner)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+
+	go func() {
+		defer close(served)
+		h.ServeHTTP(rec, req)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for wrapped handler to start")
+	}
+
+	if gate.waitDrained(50 * time.Millisecond) {
+		t.Fatal("waitDrained returned true while the handler was still blocked")
+	}
+	select {
+	case <-served:
+		t.Fatal("handler returned before release was closed")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for wrapped handler to return")
+	}
+
+	if !gate.waitDrained(time.Second) {
+		t.Fatal("waitDrained returned false after the handler completed")
+	}
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("wrapped handler status = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+
+	// Admission closes: a request arriving after closeGate must not reach
+	// the business handler nor Add to the counter (WaitGroup misuse guard),
+	// and the drain stays exact.
+	gate.closeGate()
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req)
+	if n := invocations.Load(); n != 1 {
+		t.Errorf("inner handler invocations = %d, want 1 (a gated-out request must not reach it)", n)
+	}
+	if !gate.waitDrained(50 * time.Millisecond) {
+		t.Fatal("waitDrained must complete immediately after closeGate refused a late request")
+	}
+}
+
+// TestInFlightGateDrainOutcomes covers the three drain outcomes: an
+// already-drained gate returns true immediately, a gate released inside the
+// window waits and returns true, and a wedged handler returns false once the
+// bound expires.
+func TestInFlightGateDrainOutcomes(t *testing.T) {
+	t.Run("already drained", func(t *testing.T) {
+		gate := &inFlightGate{}
+		if !gate.waitDrained(time.Second) {
+			t.Fatal("waitDrained on a zero counter must return true")
+		}
+	})
+
+	t.Run("released within timeout", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		})
+		gate := &inFlightGate{}
+		h := gate.handler(inner)
+		go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for wrapped handler to start")
+		}
+		gate.closeGate()
+
+		const delay = 50 * time.Millisecond
+		timer := time.AfterFunc(delay, func() { close(release) })
+		t.Cleanup(func() { timer.Stop() })
+
+		start := time.Now()
+		if !gate.waitDrained(5 * time.Second) {
+			t.Fatal("waitDrained returned false before a releasable handler finished")
+		}
+		if elapsed := time.Since(start); elapsed < delay {
+			t.Errorf("waitDrained returned after %v, want at least %v", elapsed, delay)
+		}
+	})
+
+	t.Run("wedged handler hits timeout", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		})
+		gate := &inFlightGate{}
+		h := gate.handler(inner)
+		go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for wrapped handler to start")
+		}
+
+		const timeout = 100 * time.Millisecond
+		start := time.Now()
+		if gate.waitDrained(timeout) {
+			t.Fatal("waitDrained returned true for a handler that never finished")
+		}
+		if elapsed := time.Since(start); elapsed < timeout {
+			t.Errorf("waitDrained returned after %v, want at least the %v timeout", elapsed, timeout)
+		}
+		close(release)
+	})
 }
 
 // freePort reserves an ephemeral TCP port on the loopback interface and
