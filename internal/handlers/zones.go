@@ -331,7 +331,7 @@ func (h *Handler) CreateZonePage(w http.ResponseWriter, r *http.Request) {
 	data := map[string]interface{}{
 		"Title":        "Create Zone - " + h.Cfg.Server.AppName,
 		"User":         user,
-		"DNSTypes":     []string{"Native", "Master", "Slave"},
+		"DNSTypes":     []string{"Native", "Master", "Slave", "Producer", "Consumer"},
 		"Templates":    templates,
 		"TemplateVars": TemplateVariables,
 	}

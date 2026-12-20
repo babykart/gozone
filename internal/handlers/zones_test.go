@@ -82,6 +82,11 @@ func TestCreateZonePage(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
 	}
+	for _, kind := range []string{"Native", "Master", "Slave", "Producer", "Consumer"} {
+		if !strings.Contains(w.Body.String(), kind) {
+			t.Errorf("expected zone kind %q in body, got %q", kind, w.Body.String())
+		}
+	}
 }
 
 func TestCreateZone_Success(t *testing.T) {
