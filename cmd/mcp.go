@@ -239,10 +239,7 @@ func (b *stdioBridge) relay(ctx context.Context, line string, out io.Writer) err
 		messages, err := extractSSEMessages(resp.Body)
 		// Relay whatever complete messages were extracted before the failure,
 		// then make sure the request is never left unanswered: the MCP client
-		// would otherwise block until its own timeout. A request that already
-		// received its response must NOT be answered twice — JSON-RPC has no
-		// second response for a completed id — so the synthetic error is
-		// emitted only when no relayed message answered it.
+		// would otherwise block until its own timeout.
 		answered := false
 		for _, msg := range messages {
 			writeLine(out, msg)
@@ -251,10 +248,18 @@ func (b *stdioBridge) relay(ctx context.Context, line string, out io.Writer) err
 			}
 		}
 		if err != nil {
-			if env.ID != nil && !answered {
-				writeJSONRPCError(out, env.ID, -32603, "internal error: "+err.Error())
-			}
 			logger.Warn("mcp stdio bridge: SSE stream error", "error", err)
+		}
+		// A clean EOF is NOT enough: the MCP client blocks until its own
+		// timeout when the upstream stream ends without answering the
+		// request. Emit the synthetic error exactly when no relayed message
+		// answered it (JSON-RPC has no second response for a completed id).
+		if env.ID != nil && !answered {
+			reason := "internal error: upstream closed the stream without a response"
+			if err != nil {
+				reason = "internal error: " + err.Error()
+			}
+			writeJSONRPCError(out, env.ID, -32603, reason)
 		}
 	case resp.StatusCode == http.StatusOK:
 		body, err := io.ReadAll(io.LimitReader(resp.Body, bridgeMaxResponseBytes+1))
@@ -275,9 +280,28 @@ func (b *stdioBridge) relay(ctx context.Context, line string, out io.Writer) err
 			logger.Warn("mcp stdio bridge: upstream response over limit", "bytes", len(body))
 			return nil
 		}
-		if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
-			writeLine(out, trimmed)
+		trimmed := strings.TrimSpace(string(body))
+		if trimmed == "" {
+			// An empty 200 body carries nothing: answer instead of writing
+			// an empty NDJSON line.
+			if env.ID != nil {
+				writeJSONRPCError(out, env.ID, -32603, "internal error: empty response body from "+b.endpoint)
+			}
+			logger.Warn("mcp stdio bridge: empty 200 response body")
+			return nil
 		}
+		if !json.Valid([]byte(trimmed)) {
+			// A captive portal or proxy HTML page arrives as HTTP 200 with a
+			// non-JSON body. Relaying it verbatim would break the client's
+			// NDJSON framing AND leave the id unanswered; a synthetic error
+			// keeps the stream well-formed.
+			if env.ID != nil {
+				writeJSONRPCError(out, env.ID, -32603, "internal error: non-JSON response body from "+b.endpoint)
+			}
+			logger.Warn("mcp stdio bridge: non-JSON 200 response body", "content_type", resp.Header.Get("Content-Type"))
+			return nil
+		}
+		writeLine(out, trimmed)
 	case resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusNoContent:
 		// Notification accepted: no output, matching stdio semantics.
 	default:
@@ -334,9 +358,9 @@ func isEventStream(ct string) bool {
 
 // messageAnswersID reports whether a relayed JSON-RPC message is a RESPONSE
 // (an id present, no method — server-initiated requests carry a method and
-// notifications carry no id) matching the request id. The SSE error path
-// uses it to synthesize a transport-error response only for requests the
-// stream never answered: JSON-RPC has no second response for a completed id.
+// notifications carry no id) matching the request id. The SSE relay path
+// uses it to synthesize an error response only for requests the stream
+// never answered: JSON-RPC has no second response for a completed id.
 func messageAnswersID(msg string, id *json.RawMessage) bool {
 	if id == nil {
 		return false
