@@ -11,7 +11,7 @@
     <div class="form-row">
         <div class="form-group">
             <label for="username">Username</label>
-            <input type="text" id="username" name="username" value="{{.TargetUser.Username}}" required>
+            <input type="text" id="username" name="username" value="{{.TargetUser.Username}}" autocomplete="off" required>
         </div>
         <div class="form-group">
             <label for="email">Email</label>
@@ -30,7 +30,7 @@
     </div>
     <div class="form-group">
         <label for="password">New Password</label>
-        <input type="password" id="password" name="password" placeholder="Leave empty to keep current">
+        <input type="password" id="password" name="password" placeholder="Leave empty to keep current" autocomplete="new-password">
     </div>
     <div class="form-group">
         <label for="role">Role</label>
