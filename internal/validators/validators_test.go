@@ -1167,3 +1167,56 @@ func TestValidateTextFieldLength(t *testing.T) {
 		})
 	}
 }
+
+// TestValidateRecordContent_MXEmbeddedPriority pins the accepted MX content
+// shapes — a bare target ("mail.example.com[.]") and an embedded priority
+// ("<0-65535> <target>", including the RFC 7505 null MX "0 .") — and the
+// actionable rejections for a non-numeric or out-of-range embedded priority,
+// a priority without a target, or extra fields.
+func TestValidateRecordContent_MXEmbeddedPriority(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		wantErr     bool
+		errContains []string
+		errAnyOf    []string
+	}{
+		{"embedded priority dotted target", "10 mail.example.com.", false, nil, nil},
+		{"embedded priority dotless target", "10 mail.example.com", false, nil, nil},
+		{"embedded priority max uint16", "65535 mail.example.com.", false, nil, nil},
+		{"embedded priority zero", "0 mail.example.com.", false, nil, nil},
+		{"bare target unchanged", "mail.example.com.", false, nil, nil},
+		{"null MX with embedded zero priority", "0 .", false, nil, nil},
+		{"non-numeric embedded priority", "abc mail.example.com.", true, []string{"priority"}, nil},
+		{"embedded priority above uint16", "65536 mail.example.com.", true, []string{"priority"}, []string{"65535", "16-bit"}},
+		{"priority without target", "10", true, nil, nil},
+		{"three fields rejected", "10 mail.example.com. extra", true, nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRecordContent("MX", tt.content)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ValidateRecordContent(MX, %q) error = %v, wantErr = %v", tt.content, err, tt.wantErr)
+			}
+			for _, needle := range tt.errContains {
+				if !strings.Contains(strings.ToLower(err.Error()), needle) {
+					t.Errorf("ValidateRecordContent(MX, %q) error = %q, want it to mention %q", tt.content, err, needle)
+				}
+			}
+			if len(tt.errAnyOf) > 0 {
+				// The uint16 range may be spelled "0-65535", "0..65535" or
+				// "16-bit unsigned integer" — each names the 0..65535 bound.
+				found := false
+				for _, alt := range tt.errAnyOf {
+					if strings.Contains(err.Error(), alt) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("ValidateRecordContent(MX, %q) error = %q, want it to mention the uint16 range (one of %v)", tt.content, err, tt.errAnyOf)
+				}
+			}
+		})
+	}
+}
