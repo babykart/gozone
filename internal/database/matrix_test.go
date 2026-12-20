@@ -45,6 +45,15 @@ func newTestDB(t *testing.T) *DB {
 // the test finishes.
 func newLiveTestDB(t *testing.T, driver, dsn string) *DB {
 	t.Helper()
+	return newLiveTestDBOpen(t, driver, dsn, New)
+}
+
+// newLiveTestDBOpen is newLiveTestDB with the database-open step
+// parameterized, so callers needing the schema WITHOUT migrations (or any
+// other open variant) reuse the same provisioning: unique database name,
+// create/drop cleanup, and the dialect-specific DSN rewrite.
+func newLiveTestDBOpen(t *testing.T, driver, dsn string, open func(*config.DatabaseConfig) (*DB, error)) *DB {
+	t.Helper()
 
 	var adminDriver string
 	var withDB func(dsn, db string) (string, error)
@@ -93,7 +102,7 @@ func newLiveTestDB(t *testing.T, driver, dsn string) *DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := New(&config.DatabaseConfig{Driver: driver, DSN: testDSN})
+	db, err := open(&config.DatabaseConfig{Driver: driver, DSN: testDSN})
 	if err != nil {
 		t.Fatalf("open %s test database: %v", driver, err)
 	}

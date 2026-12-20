@@ -32,13 +32,18 @@ import (
 //   - DROP INDEX [IF EXISTS] <name> [ON <t>] (MySQL qualifies the table,
 //     SQLite/PostgreSQL drop by schema-unique name — removed from every table);
 //
-// Standalone RENAME TABLE, CHANGE [COLUMN], MODIFY/ALTER COLUMN, RENAME
+// Standalone RENAME TABLE, CHANGE [COLUMN], ALTER COLUMN, RENAME
 // INDEX/KEY/COLUMN and MySQL's bare "RENAME <new_name>" form have NO
 // occurrence in any migration list and are deliberately NOT handled: like any
 // unhandled form they fail the test loudly, forcing an extractor update if a
 // migration ever introduces one.
 //
 // Documented extraction decisions (presence semantics, not full SQL):
+//
+//   - ALTER ... MODIFY [COLUMN] <col> ... validates that <col> already exists
+//     in the extracted table (the mirror of ADD COLUMN's name check) without
+//     parsing type, charset or collation; ALGORITHM [=] {DEFAULT|INPLACE|COPY}
+//     is an execution option with no schema effect and is skipped.
 //
 //   - Columns are compared by NAME ONLY (presence-not-type): the dialects
 //     legitimately spell types differently (INT vs INTEGER vs SERIAL, DATETIME
@@ -346,6 +351,11 @@ func (st *schemaState) applyAlterClause(name, clause string) (string, error) {
 	}
 	tbl := st.table(name)
 	w1, pos := sqlWord(clause, 0)
+	if upper := strings.ToUpper(w1); upper == "ALGORITHM" || strings.HasPrefix(upper, "ALGORITHM=") {
+		// ALGORITHM [=] {DEFAULT | INPLACE | COPY}: execution option, no
+		// schema effect (sqlWord keeps the unspaced ALGORITHM=COPY as one word).
+		return name, nil
+	}
 	switch strings.ToUpper(w1) {
 	case "ADD":
 		w2, pos2 := sqlWord(clause, pos)
@@ -394,6 +404,22 @@ func (st *schemaState) applyAlterClause(name, clause string) (string, error) {
 			// MySQL allows DROP <col> without the COLUMN keyword.
 			delete(tbl.columns, strings.ToLower(w2))
 		}
+		return name, nil
+	case "MODIFY":
+		w2, pos2 := sqlWord(clause, pos)
+		col := w2
+		if strings.EqualFold(w2, "COLUMN") {
+			col, _ = sqlWord(clause, pos2)
+		}
+		if col == "" {
+			return name, fmt.Errorf("unparseable MODIFY clause: %s", clause)
+		}
+		key := strings.ToLower(col)
+		if !tbl.columns[key] {
+			return name, fmt.Errorf("MODIFY unknown column %s.%s", name, key)
+		}
+		// Presence-neutral: type/collation/attribute changes do not alter
+		// the column/index presence surface.
 		return name, nil
 	case "RENAME":
 		w2, pos2 := sqlWord(clause, pos)
@@ -775,4 +801,58 @@ ALTER TABLE users ADD COLUMN a INT, ADD COLUMN b DECIMAL(10,2), DROP INDEX idx_n
 	}
 	assertNameSet(t, "users columns", tbl.columns, "id", "name", "a", "b")
 	assertNameSet(t, "users indexes", tbl.indexes, "uq_b")
+}
+
+// TestSchemaExtractor_MySQLModifyCollationAndAlgorithm self-checks the
+// presence-neutral handling of MySQL's MODIFY [COLUMN] (type/collation
+// changes, including a STORED generated column) and ALGORITHM=COPY: the
+// column and index sets must be untouched, and MODIFY on an unknown column
+// must fail loudly.
+func TestSchemaExtractor_MySQLModifyCollationAndAlgorithm(t *testing.T) {
+	const migrations = `
+CREATE TABLE external_identities (
+	id INT AUTO_INCREMENT PRIMARY KEY,
+	issuer VARCHAR(255) NOT NULL,
+	subject VARCHAR(255) NOT NULL,
+	UNIQUE KEY uq_external_identities_issuer_subject (issuer, subject)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE zone_groups (
+	id INT AUTO_INCREMENT PRIMARY KEY,
+	name VARCHAR(255) NOT NULL,
+	UNIQUE KEY uq_zone_groups_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE users (
+	id INT AUTO_INCREMENT PRIMARY KEY,
+	email VARCHAR(255) NOT NULL UNIQUE,
+	email_lc VARCHAR(255) GENERATED ALWAYS AS (LOWER(email)) STORED,
+	UNIQUE KEY idx_users_email_lc (email_lc)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+ALTER TABLE external_identities MODIFY issuer VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, MODIFY subject VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE zone_groups MODIFY COLUMN name VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL;
+ALTER TABLE users MODIFY email VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, MODIFY email_lc VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin GENERATED ALWAYS AS (LOWER(email)) STORED, ALGORITHM=COPY;
+ALTER TABLE users ALGORITHM INPLACE, MODIFY COLUMN email_lc VARCHAR(255) GENERATED ALWAYS AS (LOWER(email)) STORED`
+
+	st := newSchemaState()
+	for _, stmt := range splitStatements(migrations) {
+		if err := st.applyStatement(stmt); err != nil {
+			t.Fatalf("apply %q: %v", stmt, err)
+		}
+	}
+
+	assertNameSet(t, "external_identities columns", st.tables["external_identities"].columns, "id", "issuer", "subject")
+	assertNameSet(t, "external_identities indexes", st.tables["external_identities"].indexes, "uq_external_identities_issuer_subject")
+	assertNameSet(t, "zone_groups columns", st.tables["zone_groups"].columns, "id", "name")
+	assertNameSet(t, "zone_groups indexes", st.tables["zone_groups"].indexes, "uq_zone_groups_name")
+	assertNameSet(t, "users columns", st.tables["users"].columns, "id", "email", "email_lc")
+	assertNameSet(t, "users indexes", st.tables["users"].indexes, "idx_users_email_lc")
+
+	for _, bad := range []string{
+		"ALTER TABLE users MODIFY nonexistent VARCHAR(255)",
+		"ALTER TABLE users MODIFY COLUMN nonexistent VARCHAR(255)",
+		"ALTER TABLE users MODIFY",
+	} {
+		if err := st.applyStatement(bad); err == nil {
+			t.Errorf("expected error for %q, got nil", bad)
+		}
+	}
 }

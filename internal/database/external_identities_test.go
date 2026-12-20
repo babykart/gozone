@@ -44,6 +44,57 @@ func TestCreateExternalUserAndLookup(t *testing.T) {
 	if found == nil || found.ID != user.ID || found.Username != "alice" {
 		t.Errorf("lookup mismatch: %+v", found)
 	}
+
+	// Security-identifier lookups are exact: neither issuer nor subject is
+	// case-folded. A trailing-space subject is distinct here from "Bob" by
+	// case on every dialect (MySQL utf8mb4_bin is PAD SPACE, so the
+	// pre-migration NO PAD "bob"/"bob " collision pair is exercised by the
+	// live-MySQL upgrade test instead).
+	bob, err := db.CreateExternalUser(ctx, "bob-sub", "bob-sub@example.com", "", "", "user", "https://idp.example", "Bob", bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("CreateExternalUser bob: %v", err)
+	}
+	foundBob, err := db.FindUserByExternalIdentity(ctx, "https://idp.example", "Bob")
+	if err != nil {
+		t.Fatalf("FindUserByExternalIdentity exact: %v", err)
+	}
+	if foundBob == nil || foundBob.ID != bob.ID {
+		t.Errorf("exact identity lookup: expected bob (id %d), got %+v", bob.ID, foundBob)
+	}
+	for _, tc := range []struct{ name, issuer, subject string }{
+		{"issuer case variant", "https://IDP.EXAMPLE", "Bob"},
+		{"subject case variant", "https://idp.example", "bob"},
+	} {
+		got, err := db.FindUserByExternalIdentity(ctx, tc.issuer, tc.subject)
+		if err != nil {
+			t.Fatalf("FindUserByExternalIdentity %s: %v", tc.name, err)
+		}
+		if got != nil {
+			t.Errorf("FindUserByExternalIdentity %s (%q, %q): expected no match, got %+v", tc.name, tc.issuer, tc.subject, got)
+		}
+	}
+	trailing, err := db.CreateExternalUser(ctx, "bob-trailing", "bob-trailing@example.com", "", "", "user", "https://idp.example", "bob ", bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("CreateExternalUser trailing-space subject: %v", err)
+	}
+	// Both identities must ROUTE to their own user: the finder, not just the
+	// provisioning success, distinguishes the trailing-space subject.
+	for _, tc := range []struct {
+		name    string
+		subject string
+		wantID  int64
+	}{
+		{"exact subject", "Bob", bob.ID},
+		{"trailing-space subject", "bob ", trailing.ID},
+	} {
+		got, err := db.FindUserByExternalIdentity(ctx, "https://idp.example", tc.subject)
+		if err != nil {
+			t.Fatalf("FindUserByExternalIdentity %s: %v", tc.name, err)
+		}
+		if got == nil || got.ID != tc.wantID {
+			t.Errorf("FindUserByExternalIdentity %s (%q): expected user id %d, got %+v", tc.name, tc.subject, tc.wantID, got)
+		}
+	}
 }
 
 func TestCreateExternalUserPlaceholderPasswordNotLoginable(t *testing.T) {
@@ -142,6 +193,28 @@ func TestFindUserByEmail(t *testing.T) {
 	if missing != nil {
 		t.Errorf("expected nil for unknown email, got %+v", missing)
 	}
+
+	// Accent variants must NOT fold onto an ASCII local part (MySQL's default
+	// ai_ci collations are accent-insensitive, so "jöe@x" used to match
+	// "joe@x"), while ASCII case folding through LOWER(email) is preserved.
+	joe, err := db.CreateExternalUser(ctx, "joe", "joe@x", "", "", "user", "iss", "joe-sub", bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("CreateExternalUser joe: %v", err)
+	}
+	accented, err := db.FindUserByEmail(ctx, "jöe@x")
+	if err != nil {
+		t.Fatalf("FindUserByEmail accent variant: %v", err)
+	}
+	if accented != nil {
+		t.Errorf("FindUserByEmail(\"jöe@x\") must not match joe@x, got %+v", accented)
+	}
+	upperJoe, err := db.FindUserByEmail(ctx, "JOE@X")
+	if err != nil {
+		t.Fatalf("FindUserByEmail upper-case: %v", err)
+	}
+	if upperJoe == nil || upperJoe.ID != joe.ID {
+		t.Errorf("FindUserByEmail(\"JOE@X\"): expected joe (id %d), got %+v", joe.ID, upperJoe)
+	}
 }
 
 func TestFindUserByEmail_UsesEmailIndex(t *testing.T) {
@@ -224,6 +297,11 @@ func TestZoneGroupIDByNameTx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert group: %v", err)
 	}
+	dnsAdmins, err := db.ExecReturnID(ctx,
+		"INSERT INTO zone_groups (name, description) VALUES (?, ?)", "DNS-Admins", "")
+	if err != nil {
+		t.Fatalf("insert DNS-Admins group: %v", err)
+	}
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -237,6 +315,14 @@ func TestZoneGroupIDByNameTx(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ZoneGroupIDByNameTx missing: %v", err)
 	}
+	mixedCase, err := tx.ZoneGroupIDByNameTx(ctx, "DNS-Admins")
+	if err != nil {
+		t.Fatalf("ZoneGroupIDByNameTx DNS-Admins: %v", err)
+	}
+	lowerCase, err := tx.ZoneGroupIDByNameTx(ctx, "dns-admins")
+	if err != nil {
+		t.Fatalf("ZoneGroupIDByNameTx dns-admins: %v", err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -245,6 +331,19 @@ func TestZoneGroupIDByNameTx(t *testing.T) {
 	}
 	if missing != 0 {
 		t.Errorf("expected 0 for missing group, got %d", missing)
+	}
+	if mixedCase != dnsAdmins {
+		t.Errorf("expected DNS-Admins group id %d, got %d", dnsAdmins, mixedCase)
+	}
+	if lowerCase != 0 {
+		t.Errorf("group lookup must be case-sensitive: dns-admins matched DNS-Admins (id %d)", lowerCase)
+	}
+
+	// Group names are security identifiers: a case variant is a distinct
+	// group, not a collision with "DNS-Admins".
+	if _, err := db.ExecReturnID(ctx,
+		"INSERT INTO zone_groups (name, description) VALUES (?, ?)", "dns-admins", ""); err != nil {
+		t.Fatalf("insert dns-admins group: %v", err)
 	}
 }
 
