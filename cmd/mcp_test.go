@@ -599,6 +599,161 @@ func TestStdioBridge_SSEErrorEscapedIDNoDuplicate(t *testing.T) {
 	}
 }
 
+// TestStdioBridge_NonJSONBodyAnsweredNotRelayed pins NDJSON framing on the
+// plain-200 branch: a captive portal or proxy HTML page (HTTP 200,
+// Content-Type text/html) must never be relayed verbatim — doing so corrupts
+// the client's NDJSON stream and leaves the request unanswered. The bridge
+// answers the request with a synthetic -32603 error instead.
+func TestStdioBridge_NonJSONBodyAnsweredNotRelayed(t *testing.T) {
+	b, _ := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		io.WriteString(w, `<html>portal</html>`) // #nosec G104 -- test helper
+	}, "k")
+
+	out := runBridge(t, b, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`+"\n")
+	lines := nonEmptyLines(out)
+	if len(lines) != 1 {
+		t.Fatalf("exactly one stdout message expected, got %d: %q", len(lines), out)
+	}
+	if strings.Contains(out, "portal") {
+		t.Fatalf("non-JSON 200 body must never be relayed to stdout, got %q", out)
+	}
+	var resp struct {
+		ID    int `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &resp); err != nil {
+		t.Fatalf("stdout must carry a JSON-RPC error, got %q: %v", out, err)
+	}
+	if resp.ID != 3 || resp.Error.Code != -32603 {
+		t.Fatalf("expected id 3 / -32603, got id=%d code=%d", resp.ID, resp.Error.Code)
+	}
+}
+
+// TestStdioBridge_EmptyBodyAnswered pins the empty-200 rule: an empty body
+// carries no JSON-RPC response, so writing nothing (or an empty NDJSON line)
+// would leave the request unanswered until the client's own timeout.
+func TestStdioBridge_EmptyBodyAnswered(t *testing.T) {
+	b, _ := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+	}, "k")
+
+	out := runBridge(t, b, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n")
+	lines := nonEmptyLines(out)
+	if len(lines) != 1 {
+		t.Fatalf("exactly one stdout message expected, got %d: %q", len(lines), out)
+	}
+	var resp struct {
+		ID    int `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &resp); err != nil {
+		t.Fatalf("stdout must carry a JSON-RPC error, got %q: %v", out, err)
+	}
+	if resp.ID != 2 || resp.Error.Code != -32603 {
+		t.Fatalf("expected id 2 / -32603, got id=%d code=%d", resp.ID, resp.Error.Code)
+	}
+}
+
+// TestStdioBridge_SSECleanEOFWithoutAnswerAnswers pins the clean-EOF SSE
+// rule: an upstream stream that ends cleanly without ever delivering a
+// response for the request id (only notifications, or nothing) must still
+// get the request answered — otherwise the MCP client blocks until its own
+// timeout.
+func TestStdioBridge_SSECleanEOFWithoutAnswerAnswers(t *testing.T) {
+	b, _ := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":{}}\n\n") // #nosec G104 -- test helper
+	}, "k")
+
+	out := runBridge(t, b, `{"jsonrpc":"2.0","id":9,"method":"tools/list"}`+"\n")
+	lines := nonEmptyLines(out)
+	if len(lines) != 2 {
+		t.Fatalf("expected the relayed notification plus one error line, got %d: %q", len(lines), out)
+	}
+	if !strings.Contains(lines[0], `"method":"log"`) {
+		t.Fatalf("the SSE notification must be relayed first, got %q", lines[0])
+	}
+	var resp struct {
+		ID    int `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &resp); err != nil {
+		t.Fatalf("second stdout line must carry a JSON-RPC error, got %q: %v", lines[1], err)
+	}
+	if resp.ID != 9 || resp.Error.Code != -32603 {
+		t.Fatalf("expected id 9 / -32603, got id=%d code=%d", resp.ID, resp.Error.Code)
+	}
+}
+
+// TestStdioBridge_SSEAnsweredStaysSingleResponse guards the no-double-answer
+// invariant on the clean-EOF path: when the SSE stream delivers the proper
+// response for the request id and then ends cleanly, the bridge emits only
+// that response and no synthetic -32603 error.
+func TestStdioBridge_SSEAnsweredStaysSingleResponse(t *testing.T) {
+	b, _ := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"ok\":true}}\n\n") // #nosec G104 -- test helper
+	}, "k")
+
+	out := runBridge(t, b, `{"jsonrpc":"2.0","id":4,"method":"tools/list"}`+"\n")
+	lines := nonEmptyLines(out)
+	if len(lines) != 1 {
+		t.Fatalf("exactly one stdout message expected, got %d: %q", len(lines), out)
+	}
+	if !strings.Contains(lines[0], `"ok":true`) || strings.Contains(lines[0], "-32603") {
+		t.Fatalf("the real response must be the only message, got %q", lines[0])
+	}
+}
+
+// TestStdioBridge_NotificationDegradedPathsNoOutput pins stdio notification
+// semantics (absent or null id) on the degraded HTTP-200 paths: none of the
+// synthetic -32603 fallbacks may emit a response for a notification.
+func TestStdioBridge_NotificationDegradedPathsNoOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		ct   string
+	}{
+		{"non-JSON 200", `<html>portal</html>`, "text/html"},
+		{"empty 200", ``, "application/json"},
+		{"SSE clean EOF without answer", "data: {\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":{}}\n\n", "text/event-stream"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := newTestBridge(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.ct)
+				io.WriteString(w, tc.body) // #nosec G104 -- test helper
+			}, "k")
+
+			for _, input := range []string{
+				`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n",
+				`{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}` + "\n",
+			} {
+				out := runBridge(t, b, input)
+				lines := nonEmptyLines(out)
+				if tc.ct == "text/event-stream" {
+					// The upstream SSE notification itself is still relayed;
+					// only the synthetic error for a request id is suppressed.
+					if len(lines) != 1 || !strings.Contains(lines[0], `"method":"log"`) {
+						t.Fatalf("notification input %q: expected only the relayed SSE notification, got %q", input, out)
+					}
+					continue
+				}
+				if len(lines) != 0 {
+					t.Fatalf("notification input %q must produce no output on %s, got %q", input, tc.name, out)
+				}
+			}
+		})
+	}
+}
+
 func nonEmptyLines(s string) []string {
 	var lines []string
 	for _, l := range strings.Split(s, "\n") {
