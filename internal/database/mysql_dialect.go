@@ -16,7 +16,12 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
-type mysqlDialect struct{}
+type mysqlDialect struct {
+	// dbName is the target database parsed from the DSN, used to namespace
+	// zone advisory locks so separate databases on one MySQL server do not
+	// contend on the same zone lock once all instances are upgraded.
+	dbName string
+}
 
 func (m *mysqlDialect) DriverName() string { return "mysql" }
 
@@ -42,6 +47,7 @@ func (m *mysqlDialect) DSN(dsn string) string {
 	// DUPLICATE KEY UPDATE no-change returns 1 instead of 0 and duplicates
 	// would be misread as inserts.
 	if cfg, err := mysql.ParseDSN(dsn); err == nil {
+		m.dbName = cfg.DBName
 		cfg.ParseTime = true
 		cfg.Loc = time.UTC
 		cfg.ClientFoundRows = false
@@ -55,6 +61,7 @@ func (m *mysqlDialect) DSN(dsn string) string {
 	// Fallback for unparseable DSNs: append parseTime, the UTC session
 	// time zone and clientFoundRows=false without producing '??' (the driver
 	// percent-decodes param values, hence the encoded quoting of '+00:00').
+	m.dbName = ""
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
@@ -144,6 +151,10 @@ const zoneLockReleaseTimeout = 5 * time.Second
 
 // LockMigrations acquires a named MySQL lock so only one instance runs
 // migrations at a time. The lock is released by the returned function.
+// Unlike zone locks, 'gozone_migrations' intentionally stays unscoped by
+// database: cross-deployment serialization is harmless (a waiter simply
+// retries), whereas renaming the lock would break mutual exclusion with
+// older binaries during a rolling migration.
 //
 // GET_LOCK and RELEASE_LOCK are session-scoped: they must execute on the
 // same database connection. A single *sql.Conn is pinned from the pool for
@@ -265,45 +276,103 @@ func invalidateMySQLConn(conn *sql.Conn) {
 	_ = conn.Raw(func(driverConn any) error { return driver.ErrBadConn }) // #nosec G104 -- invalidation is by design an ignored sentinel; the caller logs the real failure
 }
 
-// mysqlZoneLockName derives a deterministic named lock for a zone. MySQL lock
-// names are limited to 64 characters, while DNS names can be longer, so the
-// zone identity is hashed and the readable prefix stays short.
-func mysqlZoneLockName(zoneID string) string {
+// legacyMySQLZoneLockName derives the pre-namespacing zone lock name, which
+// hashes only the zone ID. It is kept as a rolling-upgrade compatibility shim
+// so old binaries (which take only this lock) and new binaries (which take
+// both) keep mutual exclusion while a mixed fleet overlaps. MySQL lock names
+// are limited to 64 characters, while DNS names can be longer, so the zone
+// identity is hashed and the readable prefix stays short.
+func legacyMySQLZoneLockName(zoneID string) string {
 	sum := sha256.Sum256([]byte("github.com/babykart/gozone/zone/" + zoneID))
 	return "gozone_zone_" + hex.EncodeToString(sum[:16])
 }
 
-// LockZone acquires a MySQL named lock scoped to one zone. As with the
-// migration lock, GET_LOCK and RELEASE_LOCK are session-scoped and therefore
-// run on one pinned connection. Acquisition is bounded and retried so a slow
-// writer on another instance cannot pin this process indefinitely.
+// mysqlZoneLockName derives a deterministic named lock for a zone scoped to
+// the target database, so two databases sharing one MySQL server stop
+// serializing writes to the same zone name — full cross-database isolation
+// applies once the legacy shim name is removed (the shim deliberately keeps
+// same-zone cross-database contention during rolling upgrades). Hashing
+// dbName + zoneID keeps the name within MySQL's 64-character limit regardless
+// of database or zone length.
+func mysqlZoneLockName(dbName, zoneID string) string {
+	sum := sha256.Sum256([]byte("github.com/babykart/gozone/zone/" + dbName + "/" + zoneID))
+	return "gozone_zone_" + hex.EncodeToString(sum[:16])
+}
+
+// zoneLockNames returns the advisory lock names LockZone acquires for zoneID,
+// in acquisition order: the legacy unscoped name first, then the DB-scoped
+// name. Defensively dedupes if the two derivations ever produced the same
+// string (GET_LOCK is reentrant per session, so taking it twice would skew
+// release accounting).
+func (m *mysqlDialect) zoneLockNames(zoneID string) []string {
+	legacy := legacyMySQLZoneLockName(zoneID)
+	scoped := mysqlZoneLockName(m.dbName, zoneID)
+	if scoped == legacy {
+		return []string{legacy}
+	}
+	return []string{legacy, scoped}
+}
+
+// LockZone acquires the MySQL named locks for one zone on a single pinned
+// connection (GET_LOCK and RELEASE_LOCK are session-scoped). Acquisition is
+// bounded and retried per name so a slow writer on another instance cannot
+// pin this process indefinitely.
+//
+// Rolling-upgrade compatibility shim: the legacy unscoped lock is acquired
+// first, then the DB-scoped lock, and release frees them in reverse order.
+// Mixed old/new binaries keep mutual exclusion through the shared legacy name
+// during an upgrade overlap. Remove the legacy lock once all deployments run
+// a version that includes DB-scoped lock names.
 func (m *mysqlDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID string) (func(), error) {
 	conn, err := pool.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire connection for zone lock: %w", err)
 	}
-	name := mysqlZoneLockName(zoneID)
+	names := m.zoneLockNames(zoneID)
 	query := fmt.Sprintf("SELECT GET_LOCK(?, %d)", mysqlLockTimeoutSec)
-	var got sql.NullInt64
-	for attempt := 1; ; attempt++ {
-		got = sql.NullInt64{}
-		if err := conn.QueryRowContext(ctx, query, name).Scan(&got); err != nil {
-			conn.Close() // #nosec G104 -- best-effort cleanup on error path
-			return nil, fmt.Errorf("acquire zone lock: %w", err)
+
+	// failAcquire cleans up after a failed acquisition. Any names already
+	// confirmed held are released best-effort in reverse order, and the
+	// pinned connection is invalidated whenever a lock was held (or a GET_LOCK
+	// round trip errored with an unknown server-side outcome) so a session
+	// that might still own a lock never returns to the pool — GET_LOCK is
+	// reentrant per session, and MySQL frees every lock on session death.
+	held := make([]string, 0, len(names))
+	failAcquire := func(acqErr error, outcomeUnknown bool) (func(), error) {
+		for i := len(held) - 1; i >= 0; i-- {
+			if err := releaseMySQLNamedLock(conn, "SELECT RELEASE_LOCK(?)", held[i]); err != nil {
+				logger.Error("failed to release mysql zone lock during acquisition cleanup", "zone", zoneID, "lock", held[i], "error", err)
+			}
 		}
-		if !mysqlLockRetryable(got) || attempt >= mysqlLockMaxAttempts {
-			break
+		if len(held) > 0 || outcomeUnknown {
+			invalidateMySQLConn(conn)
 		}
-		select {
-		case <-ctx.Done():
-			conn.Close() // #nosec G104 -- best-effort cleanup on error path
-			return nil, ctx.Err()
-		case <-time.After(mysqlLockRetryBackoff):
-		}
+		conn.Close() // #nosec G104 -- best-effort cleanup; after invalidation the pool discards the physical connection
+		return nil, acqErr
 	}
-	if err := mysqlGetLockResult(got); err != nil {
-		conn.Close() // #nosec G104 -- best-effort cleanup on error path
-		return nil, fmt.Errorf("acquire zone lock: %w", err)
+
+	for _, name := range names {
+		var got sql.NullInt64
+		for attempt := 1; ; attempt++ {
+			got = sql.NullInt64{}
+			if err := conn.QueryRowContext(ctx, query, name).Scan(&got); err != nil {
+				return failAcquire(fmt.Errorf("acquire zone lock: %w", err), true)
+			}
+			if !mysqlLockRetryable(got) || attempt >= mysqlLockMaxAttempts {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return failAcquire(ctx.Err(), false)
+			case <-time.After(mysqlLockRetryBackoff):
+			}
+		}
+		if err := mysqlGetLockResult(got); err != nil {
+			// A definitive 0/NULL means THIS name was not acquired; any
+			// earlier names in held are released and the conn invalidated.
+			return failAcquire(fmt.Errorf("acquire zone lock: %w", err), false)
+		}
+		held = append(held, name)
 	}
 
 	released := false
@@ -312,8 +381,11 @@ func (m *mysqlDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID string
 			return
 		}
 		released = true
-		if err := releaseMySQLNamedLock(conn, "SELECT RELEASE_LOCK(?)", name); err != nil {
-			logger.Error("failed to release mysql zone lock; invalidated the pinned connection so the pool drops it and MySQL frees the lock at session end", "zone", zoneID, "error", err)
+		// Reverse order: DB-scoped lock first, legacy shim second.
+		for i := len(held) - 1; i >= 0; i-- {
+			if err := releaseMySQLNamedLock(conn, "SELECT RELEASE_LOCK(?)", held[i]); err != nil {
+				logger.Error("failed to release mysql zone lock; invalidated the pinned connection so the pool drops it and MySQL frees the lock at session end", "zone", zoneID, "lock", held[i], "error", err)
+			}
 		}
 		conn.Close() // #nosec G104 -- best-effort cleanup; after invalidation the pool discards the physical connection
 	}

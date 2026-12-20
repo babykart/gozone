@@ -56,10 +56,11 @@ func newServerCmd() *cobra.Command {
 }
 
 func runServer(cfg *config.Config) error {
-	logger.Info("starting PowerDNS Admin interface")
-
-	// Initialize structured logging with configured level
+	// Initialize structured logging with the configured level before the
+	// first log line so startup messages honor it (e.g. suppressed at warn).
 	logger.Init(cfg.Logging.Level)
+
+	logger.Info("starting PowerDNS Admin interface")
 
 	// Validate server.trusted_proxies before anything else starts: a
 	// malformed entry (a bare IP without "/") previously panicked deep inside
@@ -241,8 +242,15 @@ func runServer(cfg *config.Config) error {
 		Addr:    addr,
 		Handler: handler,
 
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		ReadTimeout: 15 * time.Second,
+		// WriteTimeout bounds response writing, not handler execution: it
+		// does not cancel the request context when it expires. 60s covers the
+		// normal contended-write budget (10s zone-lock wait + 30s PowerDNS
+		// client timeout + 5s detached audit write) where 15s truncated the
+		// response while the write was still in flight; multi-call operations
+		// (e.g. large imports) can still exceed it. Forced-shutdown drain is
+		// unaffected — it is bounded separately by shutdown_timeout_seconds.
+		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  60 * time.Second,
 		// Explicit bound on the request header bytes. Go's
 		// default is http.DefaultMaxHeaderBytes (1 MiB), which is correct for

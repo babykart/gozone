@@ -379,22 +379,168 @@ func TestMySQLLockRetryable(t *testing.T) {
 // LockMigrations relies on. Previously only ExecContext's error was inspected,
 // so a NULL (internal error) or 0 (timeout) result silently let migrations run
 // without the lock.
-// TestMySQLZoneLockName pins the named-lock derivation: deterministic,
-// zone-specific, and short enough for MySQL's 64-character lock-name limit.
+
+// TestMySQLZoneLockName pins the DB-scoped named-lock derivation:
+// deterministic for the same (database, zone), distinct across zones AND
+// across databases sharing one MySQL server, and short enough for MySQL's
+// 64-character lock-name limit. The DB-scoped name must also differ from the
+// legacy unscoped name so rolling upgrades can hold both.
 func TestMySQLZoneLockName(t *testing.T) {
-	a1, a2 := mysqlZoneLockName("example.com."), mysqlZoneLockName("example.com.")
+	a1 := mysqlZoneLockName("gozone_a", "example.com.")
+	a2 := mysqlZoneLockName("gozone_a", "example.com.")
 	if a1 != a2 {
-		t.Fatalf("zone lock name must be deterministic, got %q then %q", a1, a2)
+		t.Fatalf("zone lock name must be deterministic for the same DB and zone, got %q then %q", a1, a2)
 	}
-	if a1 == mysqlZoneLockName("example.org.") {
-		t.Fatal("different zones must derive different lock names")
+	if a1 == mysqlZoneLockName("gozone_a", "example.org.") {
+		t.Fatal("different zones in the same DB must derive different lock names")
 	}
-	if len(a1) > 64 {
-		t.Fatalf("zone lock name exceeds MySQL's 64-character limit: %d", len(a1))
+	if b1 := mysqlZoneLockName("gozone_b", "example.com."); b1 == a1 {
+		t.Fatalf("the same zone in different DBs (gozone_a vs gozone_b) must derive different lock names, both got %q", b1)
 	}
-	longName := mysqlZoneLockName(strings.Repeat("very-long-zone-label.", 20) + "example.com.")
-	if len(longName) > 64 {
-		t.Fatalf("long zone lock name exceeds MySQL's 64-character limit: %d", len(longName))
+	legacy := legacyMySQLZoneLockName("example.com.")
+	if a1 == legacy {
+		t.Fatalf("DB-scoped lock name must differ from the legacy unscoped name %q", legacy)
+	}
+	if len(legacy) > 64 {
+		t.Fatalf("legacy zone lock name exceeds MySQL's 64-character limit: %d", len(legacy))
+	}
+	for label, name := range map[string]string{
+		"scoped":           a1,
+		"other DB":         mysqlZoneLockName("gozone_b", "example.com."),
+		"empty DB":         mysqlZoneLockName("", "example.com."),
+		"long zone":        mysqlZoneLockName("gozone_a", strings.Repeat("very-long-zone-label.", 20)+"example.com."),
+		"long DB and zone": mysqlZoneLockName(strings.Repeat("db-", 40), strings.Repeat("very-long-zone-label.", 20)+"example.com."),
+	} {
+		if len(name) == 0 || len(name) > 64 {
+			t.Errorf("%s: lock name length = %d (%q), want 1..64 chars", label, len(name), name)
+		}
+	}
+}
+
+// TestMySQLZoneLockNamesIncludeLegacyShim pins the rolling-upgrade lock set:
+// for one zone, LockZone must acquire BOTH the legacy unscoped lock name
+// (first, so old and new binaries keep mutual exclusion during a rolling
+// deploy) AND the DB-scoped lock name (second, so two databases on one MySQL
+// server no longer block each other once all instances are upgraded).
+func TestMySQLZoneLockNamesIncludeLegacyShim(t *testing.T) {
+	dialectForDB := func(t *testing.T, dbName string) *mysqlDialect {
+		t.Helper()
+		d := &mysqlDialect{}
+		// DSN parses and stores the target database on the dialect, exactly
+		// as newWithOpener configures it before LockZone can run.
+		d.DSN("user:pass@tcp(localhost:3306)/" + dbName)
+		return d
+	}
+
+	const zoneID = "example.com."
+	dA := dialectForDB(t, "gozone_a")
+	dB := dialectForDB(t, "gozone_b")
+
+	legacy := legacyMySQLZoneLockName(zoneID)
+	scopedA := mysqlZoneLockName("gozone_a", zoneID)
+	scopedB := mysqlZoneLockName("gozone_b", zoneID)
+
+	namesA := dA.zoneLockNames(zoneID)
+	if len(namesA) != 2 {
+		t.Fatalf("zoneLockNames must return [legacy, db-scoped], got %d names: %v", len(namesA), namesA)
+	}
+	if namesA[0] != legacy {
+		t.Errorf("first lock name must be the legacy shim %q, got %q", legacy, namesA[0])
+	}
+	if namesA[1] != scopedA {
+		t.Errorf("second lock name must be the DB-scoped name %q, got %q", scopedA, namesA[1])
+	}
+	if namesA[0] == namesA[1] {
+		t.Fatalf("legacy and DB-scoped lock names must differ, both %q", namesA[0])
+	}
+
+	namesB := dB.zoneLockNames(zoneID)
+	if len(namesB) != 2 {
+		t.Fatalf("zoneLockNames(gozone_b) must return 2 names, got %v", namesB)
+	}
+	if namesB[0] != legacy {
+		t.Errorf("legacy lock name must stay DB-independent for rolling-upgrade exclusion, got %q want %q", namesB[0], legacy)
+	}
+	if namesB[1] != scopedB {
+		t.Errorf("second lock name must be the DB-scoped name %q, got %q", scopedB, namesB[1])
+	}
+	if namesB[1] == namesA[1] {
+		t.Errorf("DB-scoped lock name must differ between gozone_a and gozone_b, both %q", namesB[1])
+	}
+
+	// A zero-value dialect (no DSN parsed yet) must still produce a valid,
+	// bounded two-lock set rather than panicking or returning a >64-char name.
+	for _, name := range (&mysqlDialect{}).zoneLockNames(zoneID) {
+		if len(name) == 0 || len(name) > 64 {
+			t.Errorf("zero-value dialect lock name %q has invalid length %d", name, len(name))
+		}
+	}
+}
+
+// TestMySQLIntegration_ZoneLockAcquiresLegacyAndScoped verifies on a live
+// MySQL server that LockZone holds BOTH the legacy unscoped lock and the
+// DB-scoped lock on its pinned session, and that release() frees both.
+// Runs ONLY with GOZONE_TEST_MYSQL_DSN set (CI dbmatrix job); skips locally.
+func TestMySQLIntegration_ZoneLockAcquiresLegacyAndScoped(t *testing.T) {
+	dsn := skipIfNoDSN(t, "GOZONE_TEST_MYSQL_DSN")
+	db := newIntegrationDB(t, "mysql", dsn)
+	ctx := context.Background()
+
+	var dbName sql.NullString
+	if err := db.Conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&dbName); err != nil {
+		t.Fatalf("SELECT DATABASE(): %v", err)
+	}
+	if !dbName.Valid || dbName.String == "" {
+		t.Fatalf("integration DSN must select a database, got %v", dbName)
+	}
+
+	const zoneID = "scoped-lock.example.com."
+	legacyName := legacyMySQLZoneLockName(zoneID)
+	scopedName := mysqlZoneLockName(dbName.String, zoneID)
+
+	release, err := db.LockZone(ctx, zoneID)
+	if err != nil {
+		t.Fatalf("LockZone: %v", err)
+	}
+
+	probe, err := db.Conn.Conn(ctx)
+	if err != nil {
+		release()
+		t.Fatalf("pin probe connection: %v", err)
+	}
+	defer probe.Close() // #nosec G104 -- best-effort cleanup
+
+	tryProbe := func(name string) int {
+		t.Helper()
+		var got sql.NullInt64
+		if err := probe.QueryRowContext(ctx, "SELECT GET_LOCK(?, 0)", name).Scan(&got); err != nil {
+			t.Fatalf("probe GET_LOCK(%s): %v", name, err)
+		}
+		if !got.Valid {
+			t.Fatalf("probe GET_LOCK(%s) returned NULL", name)
+		}
+		return int(got.Int64)
+	}
+
+	if got := tryProbe(legacyName); got != 0 {
+		release()
+		t.Fatalf("legacy lock %q must be held while LockZone is active, GET_LOCK(0) = %d", legacyName, got)
+	}
+	if got := tryProbe(scopedName); got != 0 {
+		release()
+		t.Fatalf("DB-scoped lock %q must be held while LockZone is active, GET_LOCK(0) = %d", scopedName, got)
+	}
+
+	release()
+
+	for _, name := range []string{scopedName, legacyName} {
+		if got := tryProbe(name); got != 1 {
+			t.Fatalf("lock %q must be free after release, GET_LOCK(0) = %d", name, got)
+		}
+		var released sql.NullInt64
+		if err := probe.QueryRowContext(ctx, "SELECT RELEASE_LOCK(?)", name).Scan(&released); err != nil || !released.Valid || released.Int64 != 1 {
+			t.Fatalf("probe RELEASE_LOCK(%s) = %v, err=%v", name, released, err)
+		}
 	}
 }
 
