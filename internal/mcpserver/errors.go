@@ -84,6 +84,10 @@ func mapServiceError(err error, notFoundCode string) (*toolError, error) {
 		return nil, nil
 	case errors.Is(err, dnsops.ErrForbidden):
 		return &toolError{code: codeForbidden, msg: "you do not have access to this zone, or the operation requires an admin API key"}, nil
+	case errors.Is(err, dnsops.ErrInvalidZoneID):
+		// Client-supplied zone id rejected before PowerDNS (mirrors the REST
+		// 400 VALIDATION_ERROR): never attribute it to PowerDNS.
+		return &toolError{code: "VALIDATION_ERROR", msg: "invalid zone id"}, nil
 	case errors.As(err, &se) && se.Stage == dnsops.StageZoneAccess:
 		return &toolError{code: codeInternal, msg: "zone access check failed; try again later"}, nil
 	case errors.As(err, &se) && se.Stage == dnsops.StageFetch && errors.Is(se.Err, pdns.ErrNotFound):

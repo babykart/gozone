@@ -75,3 +75,54 @@ func TestPowerDNSZoneID(t *testing.T) {
 		})
 	}
 }
+
+// TestIsValidZoneID pins the canonical home of the zone-ID rejection
+// predicate in models (relocated from dnsops so every layer can share it).
+// The predicate is deliberately narrow: non-empty and no empty labels after
+// trimming a single trailing dot. It is NOT full RFC 1035 validation —
+// whitespace and non-hex "=XX" sequences are intentionally accepted here
+// (mirroring the historical dnsops.IsValidZoneID accept set), while
+// traversal-looking dot segments ("..", "example.com/../evil") are refused.
+func TestIsValidZoneID(t *testing.T) {
+	cases := []struct {
+		name  string
+		zone  string
+		valid bool
+	}{
+		{"empty", "", false},
+		{"root dot only", ".", false},
+		{"dot dot", "..", false},
+		{"three dots", "...", false},
+		{"empty inner label", "example..com.", false},
+		{"empty leading label", ".example.com.", false},
+		{"empty inner label no dot", "a..b", false},
+		{"double trailing dot", "example.com..", false},
+		{"path traversal suffix", "example.com/../evil", false},
+		{"path traversal prefix", "../example.com.", false},
+		{"empty labels after escape", "=ZZ...", false},
+		{"canonical zone", "example.com.", true},
+		{"zone without trailing dot", "example.com", true},
+		{"mixed case", "Example.COM.", true},
+		{"underscore zone", "_dmarc.example.com.", true},
+		{"rfc2317 slash zone", "0/25.2.0.192.in-addr.arpa.", true},
+		{"rfc2317 escaped slash uppercase hex", "0=2F25.2.0.192.in-addr.arpa.", true},
+		{"rfc2317 escaped slash lowercase hex", "0=2f25.2.0.192.in-addr.arpa.", true},
+		{"escaped underscore uppercase hex", "=5Fdmarc.example.", true},
+		{"escaped underscore lowercase hex", "=5fdmarc.example.", true},
+		{"root escaped", "=2E", true},
+		{"localhost", "localhost.", true},
+		// Deliberately narrow accept set (mirrors dnsops.IsValidZoneID; do not
+		// tighten): whitespace is rejected by the MCP validZoneArg gate, not by
+		// this label-emptiness predicate, and "=XX" hex syntax is not parsed.
+		{"space in label accepted by narrow predicate", "example.com x", true},
+		{"non-hex escape accepted by narrow predicate", "=ZZ.example.", true},
+		{"literal percent accepted by narrow predicate", "foo%bar.example.", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := IsValidZoneID(c.zone); got != c.valid {
+				t.Errorf("IsValidZoneID(%q) = %v, want %v", c.zone, got, c.valid)
+			}
+		})
+	}
+}

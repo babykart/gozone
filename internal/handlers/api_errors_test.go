@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/babykart/gozone/internal/dnsops"
@@ -338,6 +339,54 @@ func TestAPIDeleteZone_PDNSError(t *testing.T) {
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
+	}
+}
+
+// TestAPIZoneEndpoints_InvalidZoneID pins the REST mapping of the service
+// layer's ErrInvalidZoneID (returned when a handler is invoked directly
+// without the router's CanonicalizeZoneID middleware, or on a future route):
+// a client-supplied invalid zone ID is a 400 VALIDATION_ERROR — never a 500
+// INTERNAL_ERROR, never attributed to PowerDNS, and never forwarded upstream.
+func TestAPIZoneEndpoints_InvalidZoneID(t *testing.T) {
+	t.Parallel()
+	var pdnsCalls atomic.Int32
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		pdnsCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{}`)) // #nosec G104 -- test helper
+	})
+	defer pdnsSrv.Close()
+
+	endpoints := []struct {
+		name   string
+		method string
+		path   string
+		call   func(http.ResponseWriter, *http.Request)
+	}{
+		{"APIGetZone", http.MethodGet, "/api/v1/zones/evil/../x", h.APIGetZone},
+		{"APIDeleteZone", http.MethodDelete, "/api/v1/zones/evil/../x", h.APIDeleteZone},
+	}
+	for _, ep := range endpoints {
+		t.Run(ep.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(ep.method, ep.path, nil)
+			r.SetPathValue("zone_id", "evil/../x")
+			ep.call(w, withTestAdmin(t, h, r))
+
+			if w.Code != http.StatusBadRequest {
+				t.Errorf("expected 400 for invalid zone id, got %d (body: %s)", w.Code, w.Body.String())
+			}
+			var resp apiError
+			if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode error envelope: %v", err)
+			}
+			if resp.Code != ErrCodeValidationError {
+				t.Errorf("expected code %s, got %s", ErrCodeValidationError, resp.Code)
+			}
+		})
+	}
+	if n := pdnsCalls.Load(); n != 0 {
+		t.Errorf("invalid zone id must be rejected before PowerDNS, got %d upstream calls", n)
 	}
 }
 
