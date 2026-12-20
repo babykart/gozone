@@ -134,6 +134,14 @@ const (
 	mysqlLockRetryBackoff = 5 * time.Second
 )
 
+// zoneLockReleaseTimeout bounds the RELEASE_LOCK round trip: during a
+// network partition a healthy wait would block on TCP retransmissions for
+// many minutes while the caller's local zone semaphore stays held, stalling
+// every write for the zone. Past this deadline the connection is
+// invalidated (already the behavior for any release error) so the pool
+// discards it and MySQL frees the lock when the session dies.
+const zoneLockReleaseTimeout = 5 * time.Second
+
 // LockMigrations acquires a named MySQL lock so only one instance runs
 // migrations at a time. The lock is released by the returned function.
 //
@@ -202,20 +210,26 @@ func (m *mysqlDialect) LockMigrations(pool *sql.DB) (func(), error) {
 }
 
 // releaseMySQLNamedLock releases a named advisory lock on the pinned session
-// and invalidates the connection when the release is not positively
-// confirmed. RELEASE_LOCK returns 1 only when THIS session released the
-// lock; 0 (not held by this session) or NULL (unknown lock) means the
-// session may still own it. Closing a healthy *sql.Conn merely returns the
-// physical connection to the pool: MySQL keeps the session — and the named
-// lock — alive until ConnMaxLifetime, blocking every other writer for the
-// zone cluster-wide. Worse, GET_LOCK is reentrant per session, so a
-// re-served connection would acquire instantly without any real exclusion.
-// Invalidating via Raw(driver.ErrBadConn) makes the pool discard the
-// physical connection on Close; MySQL frees the lock when the server-side
-// session dies.
+// under a bounded deadline (zoneLockReleaseTimeout) and invalidates the
+// connection when the release is not positively confirmed. RELEASE_LOCK
+// returns 1 only when THIS session released the lock; 0 (not held by this
+// session) or NULL (unknown lock) means the session may still own it. Closing
+// a healthy *sql.Conn merely returns the physical connection to the pool:
+// MySQL keeps the session — and the named lock — alive until ConnMaxLifetime,
+// blocking every other writer for the zone cluster-wide. Worse, GET_LOCK is
+// reentrant per session, so a re-served connection would acquire instantly
+// without any real exclusion. Invalidating via Raw(driver.ErrBadConn) makes
+// the pool discard the physical connection on Close; MySQL frees the lock
+// when the server-side session dies. The deadline bounds a stalled round trip
+// during a network partition so the caller's local zone semaphore is not held
+// hostage to TCP retransmissions; a deadline error surfaces from
+// QueryRowContext and takes the same invalidation path as any other release
+// failure.
 func releaseMySQLNamedLock(conn *sql.Conn, query string, args ...any) error {
 	var got sql.NullInt64
-	if err := conn.QueryRowContext(context.Background(), query, args...).Scan(&got); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), zoneLockReleaseTimeout)
+	defer cancel()
+	if err := conn.QueryRowContext(ctx, query, args...).Scan(&got); err != nil {
 		invalidateMySQLConn(conn)
 		return fmt.Errorf("RELEASE_LOCK failed: %w", err)
 	}

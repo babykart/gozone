@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -518,6 +519,15 @@ const (
 	postgresLockBackoff     = 5 * time.Second
 )
 
+// postgresZoneLockReleaseTimeout bounds the zone-lock rollback: during a
+// network partition an unbounded wait would block on TCP retransmissions for
+// many minutes while the caller's local zone semaphore stays held, stalling
+// every write for the zone. Past this deadline the transaction context is
+// canceled so the caller unblocks immediately while database/sql finishes
+// the rollback asynchronously; PostgreSQL rolls the advisory-lock
+// transaction back when the connection recovers or the backend dies.
+const postgresZoneLockReleaseTimeout = 5 * time.Second
+
 // LockMigrations acquires a PostgreSQL advisory lock so only one instance
 // runs migrations at a time. The lock is released by the returned function.
 //
@@ -619,31 +629,62 @@ func postgresZoneLockKey(zoneID string) int64 {
 // idle_in_transaction_session_timeout: it is idle by design while the
 // read-modify-write runs on other connections, and a server-configured idle
 // timeout would otherwise kill the backend mid-operation and silently drop
-// the advisory lock.
+// the advisory lock. Release is bounded by postgresZoneLockReleaseTimeout: on
+// timeout the transaction context is canceled so database/sql abandons the
+// rollback asynchronously instead of holding the caller's zone semaphore on a
+// partitioned connection.
 func (p *postgresDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID string) (func(), error) {
+	key := postgresZoneLockKey(zoneID)
+
+	// The transaction holding the advisory lock must NOT be bound to the
+	// acquisition context (database/sql rolls a canceled BeginTx context
+	// back automatically, which would silently release the lock while the
+	// critical section still runs) — but it must stay cancelable from the
+	// release path: WithoutCancel alone leaves the rollback unbounded, and
+	// a partitioned connection would hold the zone semaphore for minutes on
+	// TCP retransmissions. A derived cancelable context gives the release
+	// closure an abandon switch; until then it behaves exactly like
+	// WithoutCancel. The acquisition deadline still bounds the wait because
+	// the SET LOCAL / pg_advisory_xact_lock ExecContext calls below run on
+	// the passed ctx. (LockMigrations keeps ctx deliberately: its long
+	// startup budget is intentional.)
+	txCtx, cancelTx := context.WithCancel(context.WithoutCancel(ctx))
+
+	// The transaction holding the advisory lock must NOT be bound to the
+	// acquisition context (database/sql rolls a canceled BeginTx context
+	// back automatically, which would silently release the lock while the
+	// critical section still runs) — but it must stay cancelable from the
+	// release path: WithoutCancel alone leaves the rollback unbounded, and
+	// a partitioned connection would hold the zone semaphore for minutes on
+	// TCP retransmissions. A derived cancelable context gives the release
+	// closure an abandon switch; until then it behaves exactly like
+	// WithoutCancel. The connection itself is checked out under the
+	// CALLER's ctx: when the dedicated zone-lock pool is saturated, a
+	// caller whose budget expired must not wait on the detached txCtx.
+	// conn.BeginTx(txCtx) is local (the pgx stdlib driver sends BEGIN with
+	// the next statement), so the detached lifetime only governs the
+	// abandon switch, not the checkout. The SET LOCAL /
+	// pg_advisory_xact_lock ExecContext calls below run on the passed ctx.
+	// (LockMigrations keeps ctx deliberately: its long startup budget is
+	// intentional.)
 	conn, err := pool.Conn(ctx)
 	if err != nil {
+		cancelTx()
 		return nil, fmt.Errorf("acquire connection for zone lock: %w", err)
 	}
-	key := postgresZoneLockKey(zoneID)
 
 	var tx *sql.Tx
 	for attempt := 1; ; attempt++ {
-		// The transaction holding the advisory lock must NOT be bound to
-		// the acquisition context: database/sql rolls a Tx back when its
-		// BeginTx context is canceled, which would silently release the
-		// lock while the caller's critical section still runs. The
-		// acquisition deadline still bounds the wait because the
-		// SET LOCAL / pg_advisory_xact_lock ExecContext calls below run
-		// on the passed ctx. (LockMigrations keeps ctx deliberately: its
-		// long startup budget is intentional.)
-		if tx, err = conn.BeginTx(context.WithoutCancel(ctx), nil); err != nil {
+		var err error
+		if tx, err = conn.BeginTx(txCtx, nil); err != nil {
 			conn.Close() // #nosec G104 -- best-effort cleanup on error path
+			cancelTx()
 			return nil, fmt.Errorf("acquire zone lock: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL statement_timeout = '%ds'", postgresLockTimeoutSecs)); err != nil {
 			_ = tx.Rollback()
 			conn.Close() // #nosec G104 -- best-effort cleanup on error path
+			cancelTx()
 			return nil, fmt.Errorf("acquire zone lock (set statement_timeout): %w", err)
 		}
 		// The lock-holding transaction is idle by design while the
@@ -655,6 +696,7 @@ func (p *postgresDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID str
 		if _, err = tx.ExecContext(ctx, "SET LOCAL idle_in_transaction_session_timeout = 0"); err != nil {
 			_ = tx.Rollback()
 			conn.Close() // #nosec G104 -- best-effort cleanup on error path
+			cancelTx()
 			return nil, fmt.Errorf("acquire zone lock (set idle timeout): %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", key); err == nil {
@@ -667,12 +709,14 @@ func (p *postgresDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID str
 			select {
 			case <-ctx.Done():
 				conn.Close() // #nosec G104 -- best-effort cleanup on error path
+				cancelTx()
 				return nil, ctx.Err()
 			case <-time.After(postgresLockBackoff):
 			}
 			continue
 		}
 		conn.Close() // #nosec G104 -- best-effort cleanup on error path
+		cancelTx()
 		return nil, fmt.Errorf("acquire zone lock: %w", err)
 	}
 
@@ -682,12 +726,67 @@ func (p *postgresDialect) LockZone(ctx context.Context, pool *sql.DB, zoneID str
 			return
 		}
 		released = true
-		if err := tx.Rollback(); err != nil {
-			logger.Error("failed to release postgres zone lock", "zone", zoneID, "error", err)
+		defer cancelTx() // release the tx-context resources either way
+		if err := releasePostgresZoneLock(tx, conn, postgresZoneLockReleaseTimeout); err != nil {
+			logger.Error("failed to release postgres zone lock; transaction context canceled so database/sql finishes the rollback asynchronously when the connection recovers or dies, releasing the advisory lock", "zone", zoneID, "error", err)
 		}
-		conn.Close() // #nosec G104 -- best-effort cleanup; the connection returns to the pool
 	}
 	return release, nil
+}
+
+// releasePostgresZoneLock rolls the lock-holding transaction back with a
+// bounded deadline. database/sql's Tx.Rollback takes no context, and the
+// transaction was begun under a context detached from the acquisition ctx so
+// a partitioned connection would otherwise block the caller (and the zone's
+// local semaphore) for minutes on TCP retransmissions. On timeout the
+// caller's deferred cancelTx cancels the transaction context so database/sql
+// abandons the rollback asynchronously: the in-flight Rollback has already
+// marked the transaction done, so the rollback triggered by context
+// cancellation (awaitDone) exits immediately without waiting on the driver
+// mutex, and the caller returns while the rollback finishes in the
+// background. The rollback goroutine owns the pinned connection: it closes
+// it (returning it to the pool) only after the driver call completes, and
+// invalidates it first when the rollback FAILED — an abandoned backend may
+// still hold the transaction open, and a discarded connection makes
+// PostgreSQL roll it back when the backend dies. PostgreSQL releases the
+// advisory lock when that rollback completes or when the backend connection
+// dies.
+func releasePostgresZoneLock(tx *sql.Tx, conn *sql.Conn, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() {
+		err := tx.Rollback()
+		// The caller already returned on the timeout path, so the goroutine
+		// owns the pinned connection from here on.
+		if err != nil {
+			// A failed rollback (typically the abandoned one surfacing when
+			// the partitioned socket dies) may leave the backend inside the
+			// transaction: invalidate so the pool discards the connection
+			// and PostgreSQL rolls the transaction back when the backend
+			// dies, instead of handing a mid-transaction session to the
+			// next user.
+			_ = conn.Raw(func(driverConn any) error { return driver.ErrBadConn }) // #nosec G104 -- invalidation is an ignored sentinel; the outcome is already logged by the caller
+		}
+		conn.Close() // #nosec G104 -- best-effort cleanup; after invalidation the pool discards the physical connection
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return releasePostgresZoneLockResult(err)
+	case <-time.After(timeout):
+		return errors.New("postgres zone lock rollback timed out; transaction context canceled for asynchronous rollback")
+	}
+}
+
+// releasePostgresZoneLockResult classifies the result of tx.Rollback:
+// sql.ErrTxDone means the transaction was already rolled back (or canceled
+// concurrently), so the advisory lock is already released; any other result
+// is returned unchanged. Extracted as a pure function so the classification
+// is unit-testable without a live PostgreSQL.
+func releasePostgresZoneLockResult(err error) error {
+	if errors.Is(err, sql.ErrTxDone) {
+		return nil
+	}
+	return err
 }
 
 // isPgQueryCanceled reports whether err is PostgreSQL's query_canceled

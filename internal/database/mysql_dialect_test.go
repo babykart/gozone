@@ -512,6 +512,62 @@ func TestMySQLIntegration_UnconfirmedReleaseInvalidatesConn(t *testing.T) {
 	}
 }
 
+// TestMySQLReleaseLockDeadlineBounded verifies on a live server that a
+// stalled release round trip is cut off at zoneLockReleaseTimeout (5s)
+// rather than waiting out the full statement: releaseMySQLNamedLock wraps
+// the deadline error, invalidates the pinned connection, and leaves the pool
+// serving healthy connections. Runs in the CI dbmatrix job (skips without
+// GOZONE_TEST_MYSQL_DSN); costs ~5s of SLEEP before the deadline fires.
+func TestMySQLReleaseLockDeadlineBounded(t *testing.T) {
+	dsn := skipIfNoDSN(t, "GOZONE_TEST_MYSQL_DSN")
+	db := newIntegrationDB(t, "mysql", dsn)
+	ctx := context.Background()
+
+	conn, err := db.Conn.Conn(ctx)
+	if err != nil {
+		t.Fatalf("pin connection: %v", err)
+	}
+	const lockName = "gozone_test_release_deadline"
+	var got int
+	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 1)", lockName).Scan(&got); err != nil {
+		t.Fatalf("GET_LOCK: %v", err)
+	}
+	if got != 1 {
+		t.Fatalf("GET_LOCK must return 1, got %d", got)
+	}
+
+	// SLEEP(10) exceeds zoneLockReleaseTimeout (5s): without a release
+	// deadline this blocks for the full 10s and then fails with "returned 0"
+	// rather than context.DeadlineExceeded.
+	start := time.Now()
+	err = releaseMySQLNamedLock(conn, "SELECT SLEEP(10)")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("releaseMySQLNamedLock with SLEEP(10) must fail at the release deadline")
+	}
+	if !strings.Contains(err.Error(), "RELEASE_LOCK failed") {
+		t.Errorf("error %q must contain %q", err.Error(), "RELEASE_LOCK failed")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error %v must wrap context.DeadlineExceeded", err)
+	}
+	if elapsed < zoneLockReleaseTimeout {
+		t.Errorf("release returned after %v, before the %v deadline", elapsed, zoneLockReleaseTimeout)
+	}
+	if elapsed >= 10*time.Second {
+		t.Errorf("release blocked for %v (full SLEEP duration) instead of honoring the %v deadline", elapsed, zoneLockReleaseTimeout)
+	}
+	if pingErr := conn.PingContext(ctx); !errors.Is(pingErr, sql.ErrConnDone) {
+		t.Fatalf("timed-out connection must be invalidated (sql.ErrConnDone), got %v", pingErr)
+	}
+	conn.Close() // #nosec G104 -- test cleanup; the pool discards the invalidated physical connection
+
+	var one int
+	if err := db.Conn.QueryRow("SELECT 1").Scan(&one); err != nil || one != 1 {
+		t.Fatalf("pool must still serve healthy connections after deadline invalidation, got one=%d err=%v", one, err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Integration tests (require GOZONE_TEST_MYSQL_DSN)
 // ---------------------------------------------------------------------------
