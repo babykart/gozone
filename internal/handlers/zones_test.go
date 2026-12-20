@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1035,6 +1036,52 @@ func TestViewZone(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestViewZone_DoesNotFetchServerInfo(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var paths []string
+
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/metadata"), strings.HasSuffix(r.URL.Path, "/cryptokeys"):
+			w.Write([]byte(`[]`))
+		case strings.HasSuffix(r.URL.Path, "/zones/example.com."):
+			w.Write([]byte(`{"id":"example.com.","name":"example.com.","kind":"Native","rrsets":[]}`))
+		default:
+			w.Write([]byte(`{"id":"localhost","type":"Server","version":"4.9.0"}`))
+		}
+	})
+	defer pdnsSrv.Close()
+
+	user := &models.User{ID: 1, Username: "admin", Role: "admin"}
+	ctx := context.WithValue(context.Background(), middleware.UserContextKey, user)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/zones/example.com.", nil)
+	r.SetPathValue("zone_id", "example.com.")
+	r = r.WithContext(ctx)
+	h.ViewZone(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range paths {
+		// Zone-scoped endpoints live under /servers/<id>/zones/...; the unused
+		// server-info endpoint is the bare /servers/<id> path.
+		if !strings.Contains(p, "/zones/") {
+			t.Errorf("unexpected non-zone PDNS call to %q; ViewZone must not fetch server info", p)
+		}
 	}
 }
 

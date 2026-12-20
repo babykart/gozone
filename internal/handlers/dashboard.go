@@ -99,8 +99,6 @@ func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) {
 		"Title":              "Dashboard - " + h.Cfg.Server.AppName,
 		"User":               user,
 		"Stats":              dashboardStats,
-		"Search":             "",
-		"Zones":              zoneCount,
 		"Server":             server,
 		"ServerStats":        serverStats,
 		"IsAdmin":            user.IsAdmin(),

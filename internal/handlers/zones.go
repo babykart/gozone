@@ -615,9 +615,9 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// GetZone and ListRecords share the same path dependency (zoneID) but are
-	// independent of each other. GetMetadata, GetServer and ListCryptokeys are
-	// also independent. Run all five concurrently to reduce total latency
-	// from ~5× RTT to ~1× RTT. GetZone/ListRecords errors are fatal;
+	// independent of each other. GetMetadata and ListCryptokeys are also
+	// independent. Run all four concurrently to reduce total latency
+	// from ~4× RTT to ~1× RTT. GetZone/ListRecords errors are fatal;
 	// the degradable fetches swallow fetch errors inside the closure so a
 	// failing section never takes the whole page down.
 	zoneCh := fetchAsync("GetZone", zoneID, func() (*models.Zone, error) {
@@ -629,10 +629,6 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 	metadataCh := fetchAsync("GetMetadata", zoneID, func() ([]models.Metadata, error) {
 		m, _ := h.PDNS.GetMetadata(ctx, zoneID)
 		return m, nil
-	})
-	serverCh := fetchAsync("GetServer", zoneID, func() (*models.ServerInfo, error) {
-		s, _ := h.PDNS.GetServer(ctx)
-		return s, nil
 	})
 	cryptoCh := fetchAsync("ListCryptokeys", zoneID, func() ([]models.Cryptokey, error) {
 		ck, _ := h.PDNS.ListCryptokeys(ctx, zoneID)
@@ -654,7 +650,6 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 	records := rr.value
 
 	metadata := (<-metadataCh).value
-	srv := (<-serverCh).value
 	cryptokeys := (<-cryptoCh).value
 
 	search := strings.TrimSpace(r.URL.Query().Get("search"))
@@ -716,11 +711,6 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 
 	templates, _ := h.getAllTemplates(r.Context())
 
-	pdnsVersion := "unknown"
-	if srv != nil {
-		pdnsVersion = srv.Version
-	}
-
 	data := map[string]interface{}{
 		"Title":          zone.Name + " - " + h.Cfg.Server.AppName,
 		"User":           user,
@@ -732,8 +722,6 @@ func (h *Handler) ViewZone(w http.ResponseWriter, r *http.Request) {
 		"MetaData":       metadata,
 		"Logs":           logs,
 		"LogPageInfo":    logPageInfo,
-		"PDNSVersion":    pdnsVersion,
-		"RecordTypes":    GetRecordTypes(),
 		"MetaKinds":      GetMetadataKinds(),
 		"IsAdmin":        user.IsAdmin(),
 		"Templates":      templates,
