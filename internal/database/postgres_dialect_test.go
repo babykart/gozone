@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -778,6 +779,205 @@ func TestIsPgQueryCanceled(t *testing.T) {
 	}
 }
 
+// blockingTxConnector is a minimal database/sql driver whose transactions
+// block in Rollback until released, letting tests exercise
+// releasePostgresZoneLock's timeout and cancellation behavior without a
+// live server.
+type blockingTxConnector struct {
+	release chan struct{}
+	started chan struct{}
+	err     error
+}
+
+func (c *blockingTxConnector) Connect(context.Context) (driver.Conn, error) {
+	return &blockingTxConn{c: c}, nil
+}
+
+func (c *blockingTxConnector) Driver() driver.Driver { return c }
+
+func (c *blockingTxConnector) Open(string) (driver.Conn, error) {
+	return nil, errors.New("blockingTxConnector: use the connector, not Open")
+}
+
+type blockingTxConn struct {
+	c *blockingTxConnector
+}
+
+func (c *blockingTxConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("blockingTxConn: statements not implemented")
+}
+
+func (c *blockingTxConn) Close() error { return nil }
+
+func (c *blockingTxConn) Begin() (driver.Tx, error) {
+	return &blockingDriverTx{c: c.c}, nil
+}
+
+type blockingDriverTx struct {
+	c *blockingTxConnector
+}
+
+func (tx *blockingDriverTx) Commit() error { return nil }
+
+func (tx *blockingDriverTx) Rollback() error {
+	if tx.c.started != nil {
+		select {
+		case tx.c.started <- struct{}{}:
+		default:
+		}
+	}
+	if tx.c.release != nil {
+		<-tx.c.release
+	}
+	return tx.c.err
+}
+
+// TestReleasePostgresZoneLock covers the PostgreSQL bounded zone-lock release
+// without a server: a prompt rollback (success or failure) is returned as-is,
+// an already-done transaction (sql.ErrTxDone) is treated as released, and a
+// rollback that exceeds the deadline returns a timeout error so the caller's
+// deferred cancelTx abandons it asynchronously instead of blocking on the
+// in-flight driver call.
+func TestReleasePostgresZoneLock(t *testing.T) {
+	t.Run("immediate_success", func(t *testing.T) {
+		db := sql.OpenDB(&blockingTxConnector{})
+		defer db.Close() // #nosec G104 -- best-effort cleanup in test
+
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("Conn: %v", err)
+		}
+		tx, err := conn.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		start := time.Now()
+		if err := releasePostgresZoneLock(tx, conn, time.Second); err != nil {
+			t.Fatalf("releasePostgresZoneLock = %v, want nil", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Errorf("immediate rollback took %v, want well under the 1s deadline", elapsed)
+		}
+	})
+
+	t.Run("immediate_error", func(t *testing.T) {
+		wantErr := errors.New("rollback failed")
+		db := sql.OpenDB(&blockingTxConnector{err: wantErr})
+		defer db.Close() // #nosec G104 -- best-effort cleanup in test
+
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("Conn: %v", err)
+		}
+		tx, err := conn.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if err := releasePostgresZoneLock(tx, conn, time.Second); !errors.Is(err, wantErr) {
+			t.Fatalf("releasePostgresZoneLock = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("already_rolled_back_is_success", func(t *testing.T) {
+		db := sql.OpenDB(&blockingTxConnector{})
+		defer db.Close() // #nosec G104 -- best-effort cleanup in test
+
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("Conn: %v", err)
+		}
+		tx, err := conn.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("BeginTx: %v", err)
+		}
+		if err := tx.Rollback(); err != nil {
+			t.Fatalf("initial Rollback: %v", err)
+		}
+		if err := releasePostgresZoneLock(tx, conn, time.Second); err != nil {
+			t.Fatalf("releasePostgresZoneLock on done tx = %v, want nil (ErrTxDone must be swallowed)", err)
+		}
+	})
+
+	t.Run("timeout_unblocks_caller_and_cancel_abandons_async", func(t *testing.T) {
+		connector := &blockingTxConnector{
+			release: make(chan struct{}),
+			started: make(chan struct{}, 1),
+		}
+		db := sql.OpenDB(connector)
+		defer db.Close() // #nosec G104 -- best-effort cleanup in test
+
+		txCtx, cancelTx := context.WithCancel(context.WithoutCancel(context.Background()))
+		conn, err := db.Conn(context.Background())
+		if err != nil {
+			cancelTx()
+			t.Fatalf("Conn: %v", err)
+		}
+		tx, err := conn.BeginTx(txCtx, nil)
+		if err != nil {
+			conn.Close() // #nosec G104 -- best-effort cleanup in test
+			cancelTx()
+			t.Fatalf("BeginTx: %v", err)
+		}
+
+		releaseReturned := make(chan error, 1)
+		cancelReturned := make(chan struct{})
+		go func() {
+			defer close(cancelReturned)
+			defer cancelTx() // mirrors LockZone's release closure (runs before close)
+			releaseReturned <- releasePostgresZoneLock(tx, conn, 30*time.Millisecond)
+		}()
+
+		select {
+		case <-connector.started:
+		case <-time.After(time.Second):
+			t.Fatal("driver Rollback did not start")
+		}
+
+		var releaseErr error
+		select {
+		case releaseErr = <-releaseReturned:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("releasePostgresZoneLock blocked past its deadline on the stalled rollback")
+		}
+		if releaseErr == nil || !strings.Contains(releaseErr.Error(), "timed out") {
+			t.Fatalf("releasePostgresZoneLock = %v, want an error containing %q", releaseErr, "timed out")
+		}
+		select {
+		case <-cancelReturned:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("cancelTx blocked on the in-flight rollback")
+		}
+
+		// cancelTx has now returned while the driver rollback is still
+		// blocked: database/sql's awaitDone observes the in-flight rollback
+		// (tx.done is already set) and exits without waiting on the driver
+		// mutex. Unblock the driver and confirm the transaction is done.
+		close(connector.release)
+		if err := tx.Rollback(); !errors.Is(err, sql.ErrTxDone) {
+			t.Fatalf("Rollback after abandoned release = %v, want sql.ErrTxDone", err)
+		}
+	})
+}
+
+// TestReleasePostgresZoneLockResult pins the rollback-result classification:
+// nil and sql.ErrTxDone (including wrapped) mean the lock is released, while
+// any other error is surfaced to the caller for logging.
+func TestReleasePostgresZoneLockResult(t *testing.T) {
+	if err := releasePostgresZoneLockResult(nil); err != nil {
+		t.Errorf("nil = %v, want nil", err)
+	}
+	if err := releasePostgresZoneLockResult(sql.ErrTxDone); err != nil {
+		t.Errorf("sql.ErrTxDone = %v, want nil", err)
+	}
+	if err := releasePostgresZoneLockResult(fmt.Errorf("wrapped: %w", sql.ErrTxDone)); err != nil {
+		t.Errorf("wrapped sql.ErrTxDone = %v, want nil", err)
+	}
+	wantErr := errors.New("connection reset")
+	if err := releasePostgresZoneLockResult(wantErr); !errors.Is(err, wantErr) {
+		t.Errorf("other error = %v, want %v", err, wantErr)
+	}
+}
+
 func TestPostgresDialect_InsertIgnore_UsesConflictColumns(t *testing.T) {
 	// The conflict target must come from an explicit
 	// conflictColumns argument so the caller can never accidentally target
@@ -1108,6 +1308,231 @@ func TestPostgresIntegration_LockMigrations(t *testing.T) {
 func TestPostgresIntegration_ZoneLockExclusion(t *testing.T) {
 	dsn := skipIfNoDSN(t, "GOZONE_TEST_POSTGRES_DSN")
 	assertZoneLockExcludesSecondDB(t, "postgres", dsn)
+}
+
+// TestPostgresIntegration_ZoneLockReleaseBounded verifies on a live server
+// that the bounded release path completes within a short deadline on a
+// healthy connection and frees the transaction-scoped advisory lock — both
+// when calling releasePostgresZoneLock directly and through LockZone's
+// release closure — and that a stalled rollback times out without blocking
+// the caller or deadlocking when the transaction context is canceled, with
+// the advisory lock released cluster-side once the abandoned rollback
+// completes. Skips without GOZONE_TEST_POSTGRES_DSN.
+func TestPostgresIntegration_ZoneLockReleaseBounded(t *testing.T) {
+	dsn := skipIfNoDSN(t, "GOZONE_TEST_POSTGRES_DSN")
+	db := newIntegrationDB(t, "postgres", dsn)
+	ctx := context.Background()
+	const zoneID = "release-bounded.example.com."
+	key := postgresZoneLockKey(zoneID)
+
+	// Direct helper path: hold the advisory lock in an open transaction and
+	// roll it back under a short deadline.
+	txCtx, cancelTx := context.WithCancel(context.WithoutCancel(ctx))
+	lockConn, err := db.Conn.Conn(ctx)
+	if err != nil {
+		cancelTx()
+		t.Fatalf("checkout lock connection: %v", err)
+	}
+	tx, err := lockConn.BeginTx(txCtx, nil)
+	if err != nil {
+		lockConn.Close() // #nosec G104 -- best-effort cleanup in test
+		cancelTx()
+		t.Fatalf("begin lock transaction: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = '5s'"); err != nil {
+		_ = tx.Rollback()
+		lockConn.Close() // #nosec G104 -- best-effort cleanup in test
+		cancelTx()
+		t.Fatalf("set statement_timeout: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+		_ = tx.Rollback()
+		lockConn.Close() // #nosec G104 -- best-effort cleanup in test
+		cancelTx()
+		t.Fatalf("pg_advisory_xact_lock: %v", err)
+	}
+	// The release goroutine owns and closes lockConn from here on.
+	releaseErr := releasePostgresZoneLock(tx, lockConn, 50*time.Millisecond)
+	cancelTx()
+	if releaseErr != nil {
+		t.Fatalf("releasePostgresZoneLock on a healthy connection: %v", releaseErr)
+	}
+
+	// A non-blocking probe on another session must observe the advisory lock
+	// as free immediately after the bounded release.
+	probeTx, err := db.Conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin probe transaction: %v", err)
+	}
+	var acquired bool
+	probeErr := probeTx.QueryRowContext(ctx, "SELECT pg_try_advisory_xact_lock($1)", key).Scan(&acquired)
+	_ = probeTx.Rollback() // releases the probe lock (or cleans up a failed probe)
+	if probeErr != nil {
+		t.Fatalf("pg_try_advisory_xact_lock after bounded release: %v", probeErr)
+	}
+	if !acquired {
+		t.Fatal("advisory lock still held after releasePostgresZoneLock returned nil")
+	}
+
+	// Real LockZone path: the release closure routes through
+	// releasePostgresZoneLock with postgresZoneLockReleaseTimeout and must
+	// free the lock for an immediate re-acquisition + release on the same DB
+	// under a tight deadline (both the dialect entry point and DB.LockZone's
+	// dedicated zone-lock pool).
+	release, err := db.dialect.LockZone(ctx, db.Conn, zoneID)
+	if err != nil {
+		t.Fatalf("LockZone: %v", err)
+	}
+	release()
+
+	reacquireCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	releaseAgain, err := db.dialect.LockZone(reacquireCtx, db.Conn, zoneID)
+	if err != nil {
+		t.Fatalf("LockZone immediately after bounded release: %v", err)
+	}
+	releaseAgain()
+
+	poolRelease, err := db.LockZone(reacquireCtx, zoneID)
+	if err != nil {
+		t.Fatalf("DB.LockZone immediately after bounded release: %v", err)
+	}
+	poolRelease()
+
+	// A second, independent pool on the same database (no migrations) must
+	// also acquire immediately, proving the advisory lock is gone cluster-side.
+	otherPool, err := sql.Open(db.dialect.DriverName(), (&postgresDialect{}).DSN(dsn))
+	if err != nil {
+		t.Fatalf("open second pgx pool: %v", err)
+	}
+	defer otherPool.Close() // #nosec G104 -- best-effort cleanup in test
+	otherRelease, err := db.dialect.LockZone(reacquireCtx, otherPool, zoneID)
+	if err != nil {
+		t.Fatalf("LockZone on second pool after release: %v", err)
+	}
+	otherRelease()
+
+	// Abandoned-rollback path: keep the lock-holding connection busy with
+	// pg_sleep so tx.Rollback blocks past a short deadline. The bounded
+	// release must return the timeout error promptly, and canceling the
+	// transaction context must not deadlock on the in-flight Rollback.
+	// Mirrors production: explicit conn checkout + conn.BeginTx on a
+	// detached cancelable context.
+	slowTxCtx, cancelSlowTx := context.WithCancel(context.WithoutCancel(ctx))
+	slowConn, err := db.Conn.Conn(ctx)
+	if err != nil {
+		cancelSlowTx()
+		t.Fatalf("checkout stalled lock connection: %v", err)
+	}
+	slowTx, err := slowConn.BeginTx(slowTxCtx, nil)
+	if err != nil {
+		slowConn.Close() // #nosec G104 -- best-effort cleanup in test
+		cancelSlowTx()
+		t.Fatalf("begin stalled lock transaction: %v", err)
+	}
+	if _, err := slowTx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", key); err != nil {
+		_ = slowTx.Rollback()
+		cancelSlowTx()
+		t.Fatalf("pg_advisory_xact_lock (stalled): %v", err)
+	}
+	slowCtx, cancelSlowQuery := context.WithCancel(ctx)
+	defer cancelSlowQuery()
+	slowQueryDone := make(chan error, 1)
+	go func() {
+		_, err := slowTx.ExecContext(slowCtx, "SELECT pg_sleep(10) -- gozone-release-timeout")
+		slowQueryDone <- err
+	}()
+
+	// Wait until PostgreSQL is actively executing pg_sleep: database/sql now
+	// holds the transaction's read lock, so Rollback cannot proceed until the
+	// query finishes or is canceled. Exclude the probing backend itself.
+	pollCtx, cancelPoll := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelPoll()
+	for {
+		var active int
+		err := db.Conn.QueryRowContext(pollCtx,
+			"SELECT COUNT(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND query LIKE '%gozone-release-timeout%' AND state = 'active'",
+		).Scan(&active)
+		if err == nil && active > 0 {
+			break
+		}
+		select {
+		case <-pollCtx.Done():
+			cancelSlowQuery()
+			_ = slowTx.Rollback()
+			cancelSlowTx()
+			t.Fatalf("pg_sleep did not become active: %v", pollCtx.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	stalledReleaseErr := releasePostgresZoneLock(slowTx, slowConn, 50*time.Millisecond)
+	cancelSlowTx() // must return immediately despite the in-flight Rollback
+	if stalledReleaseErr == nil || !strings.Contains(stalledReleaseErr.Error(), "timed out") {
+		cancelSlowQuery()
+		_ = slowTx.Rollback()
+		t.Fatalf("releasePostgresZoneLock on stalled connection = %v, want timeout", stalledReleaseErr)
+	}
+	cancelSlowQuery()
+	select {
+	case <-slowQueryDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled pg_sleep did not return")
+	}
+
+	// Once the canceled query unwinds, the abandoned background rollback
+	// completes and frees the advisory lock for another pool.
+	abandonedCtx, cancelAbandoned := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelAbandoned()
+	abandonedRelease, err := db.dialect.LockZone(abandonedCtx, otherPool, zoneID)
+	if err != nil {
+		t.Fatalf("LockZone on second pool after abandoned release: %v", err)
+	}
+	abandonedRelease()
+}
+
+// TestPostgresIntegration_ZoneLockCheckoutBounded proves on a live server
+// that the connection checkout inside LockZone honors the caller's context:
+// with a saturated pool (MaxOpenConns=1, its only connection pinned), a
+// LockZone call whose deadline expires fails promptly instead of waiting
+// forever on the detached transaction context (txCtx is intentionally
+// detached with WithoutCancel, so the checkout itself must run on the
+// caller's ctx).
+func TestPostgresIntegration_ZoneLockCheckoutBounded(t *testing.T) {
+	dsn := skipIfNoDSN(t, "GOZONE_TEST_POSTGRES_DSN")
+	db := newIntegrationDB(t, "postgres", dsn)
+	p := &postgresDialect{}
+	ctx := context.Background()
+
+	release, err := p.LockZone(ctx, db.Conn, "checkout.example.")
+	if err != nil {
+		t.Fatalf("LockZone: %v", err)
+	}
+	defer release()
+
+	saturated, err := sql.Open(db.dialect.DriverName(), (&postgresDialect{}).DSN(dsn))
+	if err != nil {
+		t.Fatalf("open saturated pool: %v", err)
+	}
+	defer saturated.Close() // #nosec G104 -- best-effort cleanup in test
+	saturated.SetMaxOpenConns(1)
+	pinned, err := saturated.Conn(ctx)
+	if err != nil {
+		t.Fatalf("pin the only connection: %v", err)
+	}
+	t.Cleanup(func() { pinned.Close() }) // #nosec G104 -- best-effort cleanup in test
+
+	start := time.Now()
+	boundedCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	if _, err := p.LockZone(boundedCtx, saturated, "checkout.example."); err == nil {
+		t.Error("LockZone on a saturated pool must fail once the caller deadline expires, got nil")
+	} else if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("LockZone checkout error = %v, want a context deadline error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("LockZone checkout waited %v past the caller deadline", elapsed)
+	}
 }
 
 // TestPostgresIntegration_InsertIgnore verifies InsertIgnore silently skips
