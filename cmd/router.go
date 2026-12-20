@@ -355,6 +355,12 @@ func buildRouter(cfg *config.Config, db *database.DB, h *handlers.Handler, trust
 		// Read-only scopes stop here: safe methods pass, writes need
 		// api:write. Role and zone authorization still apply in the handlers.
 		r.Use(middleware.RequireWriteScope)
+		// Route undefined HEAD requests to their GET handlers so the
+		// documented safe methods (GET/HEAD) behave identically (headers
+		// without a body) instead of chi answering a bare 405. Runs after
+		// auth and RequireWriteScope (which already treats HEAD as safe),
+		// and stays scoped to /api/v1.
+		r.Use(chimw.GetHead)
 
 		r.Get("/zones", h.APIListZones)
 		r.Get("/stats", h.APIStats)
