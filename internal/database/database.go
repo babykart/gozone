@@ -420,6 +420,38 @@ func (db *DB) IsTokenRevoked(ctx context.Context, jti string) (bool, error) {
 	return count > 0, nil
 }
 
+// IsTokenRevokedAny reports whether ANY of the given JWT IDs (or "sid:"
+// session tombstones) has been revoked and the revocation has taken effect.
+// Empty identifiers are skipped; when no non-empty identifier remains it
+// returns false without querying. All candidates are checked in one portable
+// jti IN (?, ...) query so the per-request auth middleware checks the token's
+// jti and its session tombstone in a single round-trip.
+func (db *DB) IsTokenRevokedAny(ctx context.Context, jtis ...string) (bool, error) {
+	nonEmpty := make([]string, 0, len(jtis))
+	for _, jti := range jtis {
+		if jti != "" {
+			nonEmpty = append(nonEmpty, jti)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return false, nil
+	}
+	args := make([]any, 0, len(nonEmpty)+1)
+	for _, jti := range nonEmpty {
+		args = append(args, jti)
+	}
+	args = append(args, time.Now().UTC())
+	var count int
+	err := db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM revoked_tokens WHERE jti IN ("+placeholders(len(nonEmpty))+") AND revoked_at <= ?",
+		args...,
+	).Scan(&count)
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // CleanupRevokedTokens removes revocation entries that have already expired,
 // preventing the table from growing indefinitely. The cutoff uses UTC to match
 // how expiries are written (RevokeToken normalizes every expires_at to UTC),

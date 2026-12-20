@@ -525,6 +525,113 @@ func TestLogout(t *testing.T) {
 	}
 }
 
+// TestLogout_RevokesSessionTombstone extends the logout contract from a
+// single-jti revocation to the whole logical session: logging out must delete
+// the sessions row AND record a "sid:" tombstone so a second, never-
+// individually-revoked token carrying the same SessionID (e.g. minted during
+// the transparent-refresh grace window) cannot resurrect the session via a
+// cold tracker load, while tokens belonging to other sessions stay valid.
+func TestLogout_RevokesSessionTombstone(t *testing.T) {
+	t.Parallel()
+	h := newTestHandler(t)
+	ctx := context.Background()
+
+	hash, _ := bcrypt.GenerateFromPassword([]byte("pass"), 4)
+	uid := insertReturnID(t, h.DB,
+		`INSERT INTO users (username, email, password_hash, role) VALUES (?, ?, ?, ?)`,
+		"sessionuser", "session@example.com", string(hash), "user",
+	)
+	user := &models.User{ID: uid, Username: "sessionuser", Role: "user"}
+
+	const sid = "sid-logout-target"
+	const otherSID = "sid-logout-other"
+	now := time.Now().UTC()
+	if err := h.DB.SessionInsert(ctx, sid, now, now, now.Add(time.Hour)); err != nil {
+		t.Fatalf("seed session row: %v", err)
+	}
+
+	token, err := middleware.RefreshSessionToken(user, h.Cfg.Server.JWTKey, time.Hour, "", sid)
+	if err != nil {
+		t.Fatalf("generate token: %v", err)
+	}
+	otherToken, err := middleware.RefreshSessionToken(user, h.Cfg.Server.JWTKey, time.Hour, "", otherSID)
+	if err != nil {
+		t.Fatalf("generate other-session token: %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/logout", nil)
+	r = r.WithContext(context.WithValue(ctx, middleware.UserContextKey, user))
+	r.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: token})
+	h.Logout(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected redirect 303 from logout, got %d", w.Code)
+	}
+
+	// (a) The persisted session row is deleted and the session tombstone is set.
+	if _, found, err := h.DB.SessionGet(ctx, sid); err != nil || found {
+		t.Errorf("sessions row for %q must be deleted on logout (found=%v, err=%v)", sid, found, err)
+	}
+	sessionRevoked, err := h.DB.IsTokenRevoked(ctx, "sid:"+sid)
+	if err != nil {
+		t.Fatalf("check session tombstone: %v", err)
+	}
+	if !sessionRevoked {
+		t.Errorf("expected session tombstone %q to be revoked after logout", "sid:"+sid)
+	}
+
+	// (a2) The tombstone outlives the longest circulating token by the skew
+	// margin: default config is 24h session duration, so the tombstone's
+	// expires_at must be strictly beyond now+24h (the +1h margin in action,
+	// covering a refresh completing after the logout or a clock-ahead replica).
+	var tombstoneExpiry time.Time
+	if err := h.DB.QueryRowContext(ctx,
+		`SELECT expires_at FROM revoked_tokens WHERE jti = ?`, "sid:"+sid,
+	).Scan(&tombstoneExpiry); err != nil {
+		t.Fatalf("read tombstone expiry: %v", err)
+	}
+	if minExpiry := time.Now().UTC().Add(24 * time.Hour); !tombstoneExpiry.After(minExpiry) {
+		t.Errorf("tombstone expires_at = %v, want strictly after %v (session bound + skew margin)",
+			tombstoneExpiry, minExpiry)
+	}
+
+	// (b) A second token minted for the SAME SessionID has a fresh, unrevoked
+	// jti. Against a cold SessionTracker (whose loadOrSeed would otherwise
+	// re-seed the deleted session from the fresh iat), it must be denied.
+	tracker := middleware.NewSessionTracker(h.DB, middleware.SessionPolicy{
+		Idle:      time.Hour,
+		Absolute:  8 * time.Hour,
+		AccessTTL: time.Hour,
+	})
+	defer tracker.Close()
+	authed := middleware.AuthWithPolicy(h.DB, h.Cfg.Server.JWTKey, tracker, time.Hour, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	replayToken, err := middleware.RefreshSessionToken(user, h.Cfg.Server.JWTKey, time.Hour, "", sid)
+	if err != nil {
+		t.Fatalf("generate replay token: %v", err)
+	}
+	replayRec := httptest.NewRecorder()
+	replayReq := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+	replayReq.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: replayToken})
+	authed.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusSeeOther || replayRec.Header().Get("Location") != "/login" {
+		t.Errorf("same-session token replay after logout: got status %d (location %q), want 303 to /login",
+			replayRec.Code, replayRec.Header().Get("Location"))
+	}
+
+	// (c) A token from a DIFFERENT session of the same user still works.
+	otherRec := httptest.NewRecorder()
+	otherReq := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+	otherReq.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: otherToken})
+	authed.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusOK {
+		t.Errorf("different session must survive logout: got status %d, want 200", otherRec.Code)
+	}
+}
+
 func TestProfilePage(t *testing.T) {
 	t.Parallel()
 	h := newTestHandler(t)
