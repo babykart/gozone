@@ -101,8 +101,10 @@ auth:
 # expiry_warn_days shows a dashboard warning that many days before expiry.
 # Accounts without a local password (auto-provisioned by SSO) are exempt from
 # password ageing; setting a real password re-enables it.
-# Note: any admin/operator password reset AND user creation set
-# must_change_password, forcing the user to pick their own on next login.
+# Note: admin/operator password resets (`UpdateUser`, `gozone user
+# reset-password`) always set must_change_password, forcing the user to pick
+# their own on next login. User creation pre-checks the "Require password
+# change on first login" checkbox, but an admin can uncheck it.
 password:
   min_length: 8
   # Maximum length in BYTES (unlike min_length, which counts runes). bcrypt
@@ -221,9 +223,14 @@ oidc:
   # Existing (issuer, subject) links are unaffected.
   # allowed_email_domains:
   #   - corp.example.com
+  # Require the IdP's email_verified claim before linking an existing local
+  # account by e-mail; also gates auto-provisioning when allowed_email_domains
+  # is set. Default true (secure); set false only for a trusted IdP that does
+  # not emit email_verified.
+  # require_verified_email: true
   # Auto-create a local user on first successful SSO login.
   auto_provision: false
-  # Role assigned to auto-provisioned users (admin|user).
+  # Role assigned to auto-provisioned users (admin|operator|user).
   default_role: "user"
   # Global fallback scopes when a provider declares none. "openid" is always
   # added and deduplicated.
@@ -236,6 +243,11 @@ oidc:
   # enabled admin is refused to avoid locking the instance out.
   role_claim: ""
   admin_role_values: []
+  # Claim values at role_claim that map to the operator role (DNS
+  # administration without user/group management). Evaluated after
+  # admin_role_values — a value matching both lists maps to admin.
+  # Case-sensitive.
+  # operator_role_values: []
   # Group mapping: read a claim at this dotted path and map each value (via
   # group_mapping) to a GoZone zone_group name. The user is added (additively)
   # to every mapped group that exists; groups that do not exist are skipped
