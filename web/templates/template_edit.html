@@ -39,7 +39,7 @@
                             <td><span class="badge badge-type badge-type-{{.Type}}">{{.Type}}</span></td>
                             <td><code>{{.Content}}</code></td>
                             <td class="nowrap">{{.TTL}}</td>
-                            <td class="nowrap">{{if and (or (eq .Type "MX") (eq .Type "SRV"))}}{{.Priority}}{{else}}-{{end}}</td>
+                            <td class="nowrap">{{if or (eq .Type "MX") (eq .Type "SRV")}}{{.Priority}}{{else}}-{{end}}</td>
                             <td class="actions-cell">
                                 <form method="POST" action="/templates/{{$.Template.ID}}/records/{{.ID}}/delete" class="inline" data-confirm="Delete this record?">
                                     <input type="hidden" name="gorilla.csrf.Token" value="{{$.CSRFToken}}">

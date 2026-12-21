@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/babykart/gozone/web"
 )
@@ -166,7 +167,7 @@ func TestProfilePageLinksChangePassword(t *testing.T) {
 			"FirstName": "Alice",
 			"LastName":  "Doe",
 			"Role":      "user",
-			"CreatedAt": "2026-01-01",
+			"CreatedAt": time.Date(2026, 1, 1, 14, 5, 0, 0, time.UTC),
 		},
 	}
 	var buf strings.Builder
@@ -176,6 +177,9 @@ func TestProfilePageLinksChangePassword(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, `href="/change-password"`) {
 		t.Errorf("profile.html missing the /change-password link:\n%s", out)
+	}
+	if !strings.Contains(out, `Member since:</strong> 2026-01-01 14:05`) {
+		t.Errorf("profile.html must format User.CreatedAt as 2006-01-02 15:04:\n%s", out)
 	}
 }
 

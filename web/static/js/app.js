@@ -298,7 +298,7 @@ function saveRecordRow(btn) {
         }
         var ct = resp.headers.get('Content-Type') || '';
         if (ct.indexOf('application/json') === -1) {
-            throw new Error('Unexpected response from server (not JSON).');
+            throw new Error('Unexpected response from server (HTTP ' + resp.status + ').');
         }
         return resp.json();
     })
@@ -702,7 +702,7 @@ function makeBulkController(spec) {
             }
             var ct = resp.headers.get('Content-Type') || '';
             if (ct.indexOf('application/json') === -1) {
-                throw new Error('Unexpected response from server (not JSON).');
+                throw new Error('Unexpected response from server (HTTP ' + resp.status + ').');
             }
             return resp.json().then(function(data) {
                 if (!resp.ok || !data.success) {

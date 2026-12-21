@@ -35,7 +35,7 @@
             <td class="col-select"><input type="checkbox" class="group-select" aria-label="Select group {{.Name}}"></td>
             <td><strong>{{.Name}}</strong></td>
             <td>{{.Description}}</td>
-            <td>{{.CreatedAt}}</td>
+            <td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
             <td>
                 <a href="/groups/{{.ID}}/edit" class="btn btn-sm btn-secondary">Edit</a>
                 <form method="POST" action="/groups/{{.ID}}/delete" class="inline" data-confirm="Delete group {{.Name}}?">
