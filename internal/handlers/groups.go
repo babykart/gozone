@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/babykart/gozone/internal/database"
 	"github.com/babykart/gozone/internal/dnsops"
@@ -22,7 +23,7 @@ type groupInfo struct {
 	ID          int64
 	Name        string
 	Description string
-	CreatedAt   string
+	CreatedAt   time.Time
 }
 
 // ListGroups renders the zone groups management page (GET /groups).

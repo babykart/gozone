@@ -41,8 +41,8 @@ func zoneViewTestData(isAdmin, canManageDNS bool) map[string]interface{} {
 // empty-state text — is only rendered for users with DNS-admin rights
 // (admins and operators): the cryptokey routes are gated by RequireDNSAdmin,
 // and the key material itself is DNS-infrastructure detail a plain zone
-// viewer must not see. The rest of the page (Tools, Danger Zone, Activity)
-// must keep rendering for that viewer.
+// viewer must not see. Tools and Activity must keep rendering for that
+// viewer, while the Danger Zone card is DNS-admin-only like DNSSEC.
 func TestZoneView_DNSSECCardAdminGated(t *testing.T) {
 	tmpl, err := parseTemplates()
 	if err != nil {
@@ -68,9 +68,16 @@ func TestZoneView_DNSSECCardAdminGated(t *testing.T) {
 		}
 	}
 	// The sections around the gated card must keep rendering for the viewer.
-	for _, want := range []string{"<h3>Tools</h3>", "<h3>Danger Zone</h3>", "<h3>Activity</h3>"} {
+	for _, want := range []string{"<h3>Tools</h3>", "<h3>Activity</h3>"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("non-admin view must still render %q", want)
+		}
+	}
+	// Every Danger Zone operation is RequireDNSAdmin-gated, so the whole card
+	// (heading and forms) must stay hidden rather than render empty.
+	for _, forbidden := range []string{"<h3>Danger Zone</h3>", "/cache/clear", "/rectify", "/notify", "/zones/delete", ">Delete Zone<"} {
+		if strings.Contains(out, forbidden) {
+			t.Errorf("non-admin view must not render Danger Zone content %q", forbidden)
 		}
 	}
 

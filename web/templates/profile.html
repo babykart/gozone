@@ -9,7 +9,7 @@
         <p><strong>Email:</strong> {{.User.Email}}</p>
         <p><strong>Name:</strong> {{.User.FirstName}} {{.User.LastName}}</p>
         <p><strong>Role:</strong> <span class="badge badge-{{.User.Role}}">{{.User.Role}}</span></p>
-        <p><strong>Member since:</strong> {{.User.CreatedAt}}</p>
+        <p><strong>Member since:</strong> {{.User.CreatedAt.Format "2006-01-02 15:04"}}</p>
     </div>
     <a class="btn btn-primary" href="/change-password">Change Password</a>
 </div>

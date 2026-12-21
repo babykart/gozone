@@ -105,9 +105,7 @@
         </tbody>
     </table>
     </div>
-{{if .Records}}
 {{template "pagination.html" dict "PageInfo" .RecordPageInfo "Search" .Search "Label" "records" "Prefix" "" "HasOther" true "OtherPrefix" "log" "OtherPage" .LogPageInfo.Current "OtherPerPage" .LogPageInfo.PerPage "AllCap" .RecordAllCap}}
-{{end}}
 </div>
 {{else}}
 <div class="empty-state">
@@ -128,7 +126,6 @@
             <tr><th>Kind</th><th>Values</th><th>Actions</th></tr>
         </thead>
         <tbody>
-            {{$zoneID := .Zone.ID}}
             {{range .MetaData}}
             <tr>
                 <td><code>{{.Kind}}</code></td>
@@ -189,7 +186,6 @@
             <tr><th>ID</th><th>Type</th><th>Algorithm</th><th>Bits</th><th>Active</th><th>DS</th><th>Actions</th></tr>
         </thead>
         <tbody>
-            {{$zoneID := .Zone.ID}}
             {{range .Cryptokeys}}
             <tr>
                 <td>{{.ID}}</td>
@@ -311,6 +307,7 @@
     </details>
 </div>
 
+{{if .CanManageDNS}}
 <div class="card mt-2">
     <h3>Danger Zone</h3>
     <div class="action-bar">
@@ -338,6 +335,7 @@
     </form>
     {{end}}
 </div>
+{{end}}
 
 <div class="card mt-2">
     <h3>Activity</h3>
@@ -354,7 +352,7 @@
                 <td><span class="badge badge-{{.Action}}">{{.Action}}</span></td>
                 <td>{{.Details}}</td>
                 <td>{{.Username}}</td>
-                <td>{{.CreatedAt}}</td>
+                <td>{{.CreatedAt.Format "2006-01-02 15:04"}}</td>
             </tr>
             {{end}}
         </tbody>
