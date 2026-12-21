@@ -140,8 +140,6 @@ curl -H "X-API-Key: gozone_yourkey" \
 
 Response `200`: single zone object (same format as list items).
 
-> **CSV formula safety:** record contents and comments are free text, and spreadsheet applications evaluate a cell starting with `=`, `+`, `-` or `@` as a formula even inside CSV quoting. The CSV export (web, REST and MCP share one renderer) therefore prefixes such lines with a single quote; the CSV import strips that prefix back off, so the export→import round trip is lossless. When authoring a CSV by hand for import, a literal leading apostrophe is written doubled (`''`) and a leading apostrophe before `= + - @` is treated as the escape marker.
-
 ### Export zone
 
 ```bash
@@ -151,7 +149,9 @@ curl -H "X-API-Key: gozone_yourkey" \
 
 Exports a zone as an RFC 1035 BIND zone file (`format=bind`, the default — `text/dns`, disabled records omitted) or as CSV (`format=csv` — `text/csv`, one row per record, disabled records flagged). The response carries a `Content-Disposition` attachment header (`example.com.zone` / `example.com.csv`) and is **never truncated**: this endpoint is the full-fidelity fallback the MCP `export_zone` tool and `gozone://zones/{zone}` resource point to when they cap their output at 1 MiB. Requires zone access (group grant or admin key); an unknown format answers `400 VALIDATION_ERROR`, a missing zone `404 ZONE_NOT_FOUND`. Output is byte-identical to the web export and the MCP surfaces (all three share the same rendering).
 
-### Create zone (admin only)
+> **CSV formula safety:** record contents and comments are free text, and spreadsheet applications evaluate a cell starting with `=`, `+`, `-` or `@` as a formula even inside CSV quoting. The CSV export (web, REST and MCP share one renderer) therefore prefixes such lines with a single quote; the CSV import strips that prefix back off, so the export→import round trip is lossless. When authoring a CSV by hand for import, a literal leading apostrophe is written doubled (`''`) and a leading apostrophe before `= + - @` is treated as the escape marker.
+
+### Create zone (admins and operators)
 
 ```bash
 curl -X POST \
@@ -171,7 +171,7 @@ curl -X POST \
 
 Response `201`: the created zone object.
 
-### Delete zone (admin only)
+### Delete zone (admins and operators)
 
 ```bash
 curl -X DELETE \

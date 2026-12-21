@@ -144,12 +144,12 @@ and never on a concrete cache implementation.
 
 ## Startup Sequence
 
-1. Parse `-config` flag (default: `config.yaml`)
+1. Parse `--config` flag via `loadConfig` (Cobra persistent flag; default: `config.yaml`, an explicitly passed path must exist)
 2. **`config.Load(path)`** — start with `DefaultConfig()`, overlay YAML file, apply `GOZONE_*` env vars, validate (port range, bcrypt cost, CIDR list, retention/batch sizes, login lock fields)
 3. **`database.New(cfg)`** — validate DSN, create directory if needed, open SQL connection (SQLite pins `SetMaxOpenConns(1)`; mysql/postgres default to 25 per pool, overridable via `database.max_open_conns`), run content-hash migrations with `Dialect.LockMigrations`
 4. **`pdns.NewClient(cfg)`** — create HTTP client pointing to PowerDNS API
 5. **`pdns.NewCachedClient(client, zoneCacheTTL)`** — wrap with TTL cache (zone list and zone info use `powerdns.zone_cache_ttl_seconds`, default 60s; stats, server info, TSIG keys have fixed TTLs)
-6. **`seedAdminUser(ctx, db, cfg)`** — if `users` table is empty, insert admin/admin (or password from `GOZONE_ADMIN_PASSWORD`)
+6. **`database.SeedAdminUser(ctx, db, cfg)`** — if `users` table is empty, insert admin/admin (or password from `GOZONE_ADMIN_PASSWORD`)
 7. **Start periodic purge goroutines** via `startPeriodicJob(ctx, name, interval, timeout, job)`:
    - `CleanupRevokedTokens` every 1h (30s timeout)
    - `PurgeActivityLogs` every 24h (5min timeout) — skipped when `activity.retention_days = 0`
@@ -715,7 +715,7 @@ All HTTP handlers are methods on a single `Handler` struct holding shared depend
 
 ### html/template (Embedded with //go:embed)
 
-Templates are embedded in the binary at compile time via `//go:embed` (in `web/embed.go`) and loaded via `template.ParseFS`. This simplifies deployment to a single binary with no external template files required. The template FuncMap (registered in `cmd/templates.go`) includes `add`, `sub`, `urlquery`, `relativeName`, and `dict`.
+Templates are embedded in the binary at compile time via `//go:embed` (in `web/embed.go`) and loaded via `template.ParseFS`. This simplifies deployment to a single binary with no external template files required. The template FuncMap (registered in `cmd/templates.go`) includes `add`, `sub`, `urlquery`, `pathescape` (`url.PathEscape`), `relativeName`, `assetVersion`, and `dict`.
 
 ### JWT for Web Sessions
 
@@ -762,10 +762,10 @@ type CommentPatch struct {
 
 `MarshalJSON` emits the right wire form based on `Clear` and the contents of `Items`; `UnmarshalJSON` normalises both `null` and `[]` to a nil `Items` slice and never sets `Clear`. This keeps the read-then-write round trip safe: a PDNS GET returns `comments:[]` for an RRSet with no comments, and a naive round trip must preserve them, not purge them.
 
-The only way to obtain a clear patch is to set `Clear=true` on the struct directly. The handlers in `internal/handlers/records.go` build the patch via two helpers:
+The only way to obtain a clear patch is to set `Clear=true` on the struct directly. The web paths build the patch via two helpers:
 
-- `buildCommentPatch(text, clear)` — for single-record forms (`CreateRecord`, `UpdateRecord`, `InlineUpdateRecord`); reads the `comment` and `comment_clear` form fields.
-- `buildCommentsPatch(existing, clear, newLines...)` — for batch create; merges user-provided lines with any existing comments read from PDNS, with deduplication against both the preserved list and earlier new lines.
+- `buildCommentPatch(text, clear)` (`internal/handlers/records.go`) — for single-record forms (`CreateRecord`, `UpdateRecord`, `InlineUpdateRecord`); reads the `comment` and `comment_clear` form fields.
+- `buildCommentsPatch(existing, clear, newLines...)` (`internal/dnsops/batch.go`, called by `FinalizeRRSets`) — for batch create (`dnsops.Service.CreateRecordsBatch`); merges user-provided lines with any existing comments read from PDNS, with deduplication against both the preserved list and earlier new lines.
 
 #### Web UI clearing flow
 
@@ -797,8 +797,8 @@ The `comments` field is treated differently depending on how the request reaches
 
 | Path | Helper used | Behaviour |
 |------|-------------|-----------|
-| Web form (`CreateRecord`, `UpdateRecord`, `InlineUpdateRecord`) | `buildCommentPatch(text, clear)` | Reads `comment` + `comment_clear` form fields; emits `nil` (preserve), `Items` patch (replace) or `Clear` patch (purge). |
-| Web batch (`BatchCreateRecords`) | `buildCommentsPatch(existing, clear, newLines...)` | Fetches existing comments from PDNS, merges with new lines, **deduplicates** against both the preserved list and earlier new lines so replaying the same batch never grows the list. |
+| Web form (`CreateRecord`, `UpdateRecord`, `InlineUpdateRecord`) | `buildCommentPatch(text, clear)` (`internal/handlers/records.go`) | Reads `comment` + `comment_clear` form fields; emits `nil` (preserve), `Items` patch (replace) or `Clear` patch (purge). |
+| Web batch (`BatchCreateRecords` → `dnsops.CreateRecordsBatch`) | `buildCommentsPatch(existing, clear, newLines...)` (`internal/dnsops/batch.go`) | Fetches existing comments from PDNS, merges with new lines, **deduplicates** against both the preserved list and earlier new lines so replaying the same batch never grows the list. |
 | CSV import (`parseCSVZone`) | direct `*CommentPatch` builder | Splits multi-line cells, dedupes via `appendIfMissing` per RRSet. |
 | REST API create (`APICreateRecord`) | none — pass-through | The `comments` array's content is forwarded to PDNS **as the client sent it** (no implicit dedup, no padding, no clearing). Comment metadata is server-owned: the service layer reconciles each submitted item one-to-one (FIFO) against the stored RRSet's comments fetched during the merge — a matching `content` inherits the stored `account`/`modified_at`, new content is zeroed for PDNS to stamp. |
 | REST API update (`APIUpdateRecord`) | optional `clear_comments` sentinel → `&CommentPatch{Clear: true}` | Same content pass-through and the same service-layer metadata reconciliation (against the replaced RRSet's best-effort pre-read; when that pre-read fails or finds nothing, every submitted item is zeroed). The `clear_comments:true` marker adds an explicit purge path. Sentinel is stripped before forwarding to PDNS. |

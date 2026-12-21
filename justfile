@@ -74,13 +74,13 @@ update:
 docker-build:
     docker build -t gozone .
 
-# start services with docker-compose
+# start services with docker compose
 docker-up:
-    docker-compose up -d
+    docker compose up -d
 
 # stop services
 docker-down:
-    docker-compose down
+    docker compose down
 
 # Auto generate the next release
 auto-gen-rel:
