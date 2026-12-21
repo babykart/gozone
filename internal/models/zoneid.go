@@ -72,6 +72,30 @@ func PowerDNSZoneID(id string) string {
 	return b.String()
 }
 
+// IsValidZoneID reports whether zone is a syntactically plausible zone
+// identifier: not dot-only, and with no empty labels. url.PathEscape passes
+// "." and ".." through verbatim (they are not path separators it escapes), so
+// such an id reaches PowerDNS URLs as a traversal-looking dot segment — the
+// Go client does not normalize it, but a reverse proxy in front of PowerDNS
+// may resolve it to the parent path. The check is deliberately narrow, like
+// the MCP-side sanity check: underscore zones (_dmarc.example.com.) and
+// RFC 2317 reverse delegations with a slash (0/25.2.0.192.in-addr.arpa.) are
+// legitimate PowerDNS zone ids, so this is a rejection predicate, not full
+// RFC 1035 validation. It lives in models as transport-agnostic
+// defence-in-depth shared by every layer.
+func IsValidZoneID(zone string) bool {
+	if zone == "" {
+		return false
+	}
+	labels := strings.Split(strings.TrimSuffix(zone, "."), ".")
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+	}
+	return true
+}
+
 func unhexByte(c byte) (byte, bool) {
 	switch {
 	case c >= '0' && c <= '9':

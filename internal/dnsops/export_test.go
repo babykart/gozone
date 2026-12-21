@@ -1,6 +1,7 @@
 package dnsops
 
 import (
+	"encoding/csv"
 	"strings"
 	"testing"
 
@@ -264,5 +265,56 @@ func TestSortRRSets_TwoNS(t *testing.T) {
 
 	if records[0].Name != "ns1.example.com." || records[1].Name != "ns2.example.com." {
 		t.Errorf("expected ns1 before ns2, got %v", records)
+	}
+}
+
+// TestRenderZoneCSV_SanitizesFormulaName pins CSV formula-injection defence on
+// the owner-name column: a record name starting with =, +, - or @ must pass
+// through SanitizeCSVField on export just like content and comment cells,
+// while ordinary names and the other columns keep their current rendering.
+func TestRenderZoneCSV_SanitizesFormulaName(t *testing.T) {
+	const formulaName = "=cmd('|whoami|')!A0.example."
+	zone := &models.Zone{ID: "example.com.", Name: "example.com."}
+	records := []models.RRSet{
+		{
+			Name:    formulaName,
+			Type:    "TXT",
+			TTL:     300,
+			Records: []models.RecordInfo{{Content: `"hello"`}},
+		},
+		{
+			Name:    "www.example.com.",
+			Type:    "A",
+			TTL:     3600,
+			Records: []models.RecordInfo{{Content: "192.0.2.1"}},
+		},
+	}
+
+	out := RenderZoneCSV(zone, records)
+	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse rendered CSV: %v\n%s", err, out)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected header + 2 rows, got %d:\n%s", len(rows), out)
+	}
+
+	wantName := SanitizeCSVField(formulaName)
+	if wantName != "'=cmd('|whoami|')!A0.example." {
+		t.Fatalf("SanitizeCSVField(%q) = %q, want %q", formulaName, wantName, "'=cmd('|whoami|')!A0.example.")
+	}
+	got := rows[1]
+	if got[0] != wantName {
+		t.Errorf("exported formula name cell = %q, want sanitized %q", got[0], wantName)
+	}
+	// Other columns keep their current rendering.
+	wantRest := []string{"TXT", "hello", "300", "0", "false", ""}
+	for i, want := range wantRest {
+		if got[i+1] != want {
+			t.Errorf("column %d = %q, want %q (row: %+v)", i+1, got[i+1], want, got)
+		}
+	}
+	if rows[2][0] != "www.example.com." {
+		t.Errorf("ordinary record name must not be escaped, got %q", rows[2][0])
 	}
 }

@@ -266,7 +266,19 @@ func AuthWithPolicy(db *database.DB, secret []byte, tracker *SessionTracker, acc
 				return
 			}
 
-			revoked, err := db.IsTokenRevoked(r.Context(), claims.ID)
+			// Reject when either the token's own jti OR its logical session's
+			// tombstone ("sid:" + effective SID) has been revoked. Logout
+			// tombstones the whole session, so a sibling token minted during
+			// the transparent-refresh grace window (whose jti was never
+			// individually revoked) is still denied — regardless of whether
+			// the SessionTracker cache is warm or re-seeds from a fresh iat.
+			// Checked in a single IN query to keep the per-request cost at one
+			// revocation round-trip.
+			jtis := []string{claims.ID}
+			if effectiveSID := EffectiveSessionID(claims); effectiveSID != "" {
+				jtis = append(jtis, "sid:"+effectiveSID)
+			}
+			revoked, err := db.IsTokenRevokedAny(r.Context(), jtis...)
 			if err != nil {
 				logger.Error("failed to check token revocation", "error", err)
 				http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -394,6 +406,17 @@ func AuthWithPolicy(db *database.DB, secret []byte, tracker *SessionTracker, acc
 // deliberately not a config knob.
 const refreshRevocationGrace = 60 * time.Second
 
+// EffectiveSessionID returns the stable identifier of the logical session:
+// Claims.SessionID when present, falling back to the token's jti for legacy
+// tokens issued before SessionID existed. Authorization, the revocation
+// tombstone, the SessionTracker and Logout must all key on this same value.
+func EffectiveSessionID(claims *Claims) string {
+	if claims.SessionID != "" {
+		return claims.SessionID
+	}
+	return claims.ID
+}
+
 // applySessionPolicy enforces the idle/absolute limits and, when appropriate,
 // transparently refreshes the access JWT. It runs after the token is validated
 // and the user loaded, so a refreshed cookie lands on the response before the
@@ -421,10 +444,7 @@ func applySessionPolicy(w http.ResponseWriter, r *http.Request, db *database.DB,
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return false
 	}
-	sid := claims.SessionID
-	if sid == "" {
-		sid = claims.ID
-	}
+	sid := EffectiveSessionID(claims)
 	// UTC: now flows into sessions table writes (SessionTouch/SessionInsert)
 	// whose expires_at is compared lexicographically by SQLite.
 	now := time.Now().UTC()

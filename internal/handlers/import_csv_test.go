@@ -556,3 +556,36 @@ www,A,192.0.2.1,3600,0,false
 		t.Errorf("apex owner: got %+v, want 0/25.2.0.192.in-addr.arpa. A 192.0.2.2", rrsets[1])
 	}
 }
+
+// TestParseCSVZone_RestoresSanitizedName pins the import half of the CSV
+// name-column round trip: an exported name cell neutralized by
+// dnsops.SanitizeCSVField must be passed through dnsops.RestoreCSVField before
+// validation and zone-relative normalization, so the apex shorthand "@" (which
+// exports as "'@") imports as the zone apex rather than being rejected as a
+// literal apostrophe-prefixed label. An ordinary name is untouched.
+func TestParseCSVZone_RestoresSanitizedName(t *testing.T) {
+	t.Parallel()
+	input := "name,type,content,ttl,priority,disabled,comment\n" +
+		"'@,A,192.0.2.1,3600,0,false,\n" +
+		"www.example.com.,A,192.0.2.2,3600,0,false,\n"
+
+	rrsets, skipped, err := parseCSVZone(csv.NewReader(strings.NewReader(input)), "example.com.")
+	if err != nil {
+		t.Fatalf("parseCSVZone: %v", err)
+	}
+	if len(skipped) != 0 {
+		t.Fatalf("restored sanitized name must not be skipped, got %+v", skipped)
+	}
+	if len(rrsets) != 2 {
+		t.Fatalf("expected 2 rrsets, got %+v", rrsets)
+	}
+	if rrsets[0].Name != "example.com." {
+		t.Errorf("restored apex name = %q, want %q", rrsets[0].Name, "example.com.")
+	}
+	if len(rrsets[0].Records) != 1 || rrsets[0].Records[0].Content != "192.0.2.1" {
+		t.Errorf("unexpected apex records: %+v", rrsets[0].Records)
+	}
+	if rrsets[1].Name != "www.example.com." {
+		t.Errorf("ordinary name = %q, want %q", rrsets[1].Name, "www.example.com.")
+	}
+}

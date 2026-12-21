@@ -43,6 +43,11 @@ const (
 // GoZone→PowerDNS credential is broken — an upstream/gateway failure — so it
 // maps to 502 UPSTREAM_AUTH_ERROR.
 func pdnsErrorStatus(err error, notFoundCode string) (int, string) {
+	// ErrInvalidZoneID is a client-input rejection from the service layer,
+	// never an upstream failure: check it before PowerDNS classification.
+	if errors.Is(err, dnsops.ErrInvalidZoneID) {
+		return http.StatusBadRequest, ErrCodeValidationError
+	}
 	switch classifyPDNSError(err) {
 	case pdnsFailNotFound:
 		return http.StatusNotFound, notFoundCode
@@ -65,7 +70,8 @@ func pdnsErrorStatus(err error, notFoundCode string) (int, string) {
 }
 
 // writeServiceAuthzError maps the service layer's authorization errors to
-// HTTP responses: a genuine denial (dnsops.ErrForbidden) is a 403, and a
+// HTTP responses: an invalid zone ID (dnsops.ErrInvalidZoneID) is a 400
+// VALIDATION_ERROR, a genuine denial (dnsops.ErrForbidden) is a 403, and a
 // failed authorization lookup (dnsops.StageError with StageZoneAccess — a
 // database fault, fail-closed) is a distinguishable 500. authzLabel is the
 // message label used for the 500 ("failed to load zone access" on list
@@ -73,6 +79,10 @@ func pdnsErrorStatus(err error, notFoundCode string) (int, string) {
 //
 // Returns true when the error was handled and the response written.
 func (h *Handler) writeServiceAuthzError(w http.ResponseWriter, r *http.Request, err error, authzLabel string) bool {
+	if errors.Is(err, dnsops.ErrInvalidZoneID) {
+		writeAPIError(w, http.StatusBadRequest, ErrCodeValidationError, "invalid zone id")
+		return true
+	}
 	if errors.Is(err, dnsops.ErrForbidden) {
 		writeAPIError(w, http.StatusForbidden, ErrCodeForbidden, "forbidden")
 		return true

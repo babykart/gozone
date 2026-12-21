@@ -331,18 +331,30 @@ func TestCreateZone_RejectsInvalidTemplateBeforeCreation(t *testing.T) {
 }
 
 // TestCreateZone_WithTemplateAppliesRecords is the positive control: a valid
-// template still applies its records after the zone is created.
+// template still applies its records after the zone is created. The apply
+// goes through dnsops.CreateRecordsBatch, which fetches and merges with the
+// zone's records and writes ONE batch audit row — no separate apply_template
+// row.
 func TestCreateZone_WithTemplateAppliesRecords(t *testing.T) {
 	t.Parallel()
-	var patched bool
+	var sent []models.RRSet
 	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPost:
 			w.WriteHeader(http.StatusCreated)
 			json.NewEncoder(w).Encode(models.Zone{ID: "newzone.com.", Name: "newzone.com.", Kind: "Native"})
+		case http.MethodGet:
+			// CreateRecordsBatch fetches the zone's current RRSets before merging.
+			json.NewEncoder(w).Encode(map[string]any{"rrsets": []models.RRSet{}})
 		case http.MethodPatch:
-			patched = true
+			var payload struct {
+				RRSets []models.RRSet `json:"rrsets"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode PATCH body: %v", err)
+			}
+			sent = payload.RRSets
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
@@ -373,31 +385,202 @@ func TestCreateZone_WithTemplateAppliesRecords(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("expected redirect 303, got %d (%s)", w.Code, w.Body.String())
 	}
-	if !patched {
-		t.Error("expected the template records to be applied (PATCH) after zone creation")
+	if len(sent) != 1 || sent[0].Type != "A" || len(sent[0].Records) != 2 {
+		t.Fatalf("expected the template's 2 A records to be applied in one PATCH RRSet, got %+v", sent)
 	}
 
-	// Applying a template on zone creation writes ONE aggregated
-	// apply_template audit row for the new zone: the Details carry the
-	// template label and the applied RECORD count (2 — the sum of the
-	// records across the substituted RRSets, not the RRSet group count),
-	// alongside the create_zone row.
-	var applyCount int
+	// Applying a template on zone creation delegates to CreateRecordsBatch,
+	// which writes ONE batch audit row carrying the template label and the
+	// applied RECORD count (2 — the sum of the records across the merged
+	// RRSets, not the RRSet group count), alongside the create_zone row.
+	// No separate apply_template row may be written.
+	var applyCount, createCount, totalCount int
 	var details string
-	h.DB.QueryRow("SELECT COUNT(*), COALESCE(MAX(details), '') FROM activity_logs WHERE action='apply_template' AND zone_id='newzone.com.'").Scan(&applyCount, &details)
-	if applyCount != 1 {
-		t.Fatalf("expected exactly 1 apply_template audit row, got %d", applyCount)
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='apply_template' AND zone_id='newzone.com.'").Scan(&applyCount); err != nil {
+		t.Fatalf("count apply_template rows: %v", err)
+	}
+	if applyCount != 0 {
+		t.Errorf("expected no separate apply_template audit row on CreateZone, got %d", applyCount)
+	}
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_zone' AND zone_id='newzone.com.'").Scan(&createCount); err != nil {
+		t.Fatalf("count create_zone rows: %v", err)
+	}
+	if createCount != 1 {
+		t.Errorf("expected 1 create_zone row, got %d", createCount)
+	}
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE zone_id='newzone.com.'").Scan(&totalCount); err != nil {
+		t.Fatalf("count zone activity rows: %v", err)
+	}
+	if totalCount != 2 {
+		t.Fatalf("expected 2 activity rows (create_zone + batch journal), got %d", totalCount)
+	}
+	if err := h.DB.QueryRow("SELECT details FROM activity_logs WHERE zone_id='newzone.com.' AND action <> 'create_zone'").Scan(&details); err != nil {
+		t.Fatalf("read batch journal row: %v", err)
 	}
 	if !strings.Contains(details, "apply-on-create") {
-		t.Errorf("apply_template details must contain the template label, got: %s", details)
+		t.Errorf("batch journal details must contain the template label, got: %s", details)
 	}
 	if !regexp.MustCompile(`\b2\b`).MatchString(details) {
-		t.Errorf("apply_template details must contain the applied record count 2, got: %s", details)
+		t.Errorf("batch journal details must contain the applied record count 2, got: %s", details)
 	}
-	var createCount int
-	h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_zone' AND zone_id='newzone.com.'").Scan(&createCount)
-	if createCount != 1 {
-		t.Errorf("expected the create_zone row alongside apply_template, got %d rows", createCount)
+}
+
+// TestCreateZone_TemplateMergePreservesFormRecords pins the CreateZone +
+// template merge contract: the form's nameservers (provisioned by PowerDNS at
+// zone creation) must survive the template apply, the template's NS records
+// are merged alongside them, and the template's SOA is skipped because a newly
+// created zone already has its provisioned SOA. No separate apply_template
+// audit row is written beyond the CreateRecordsBatch journal.
+func TestCreateZone_TemplateMergePreservesFormRecords(t *testing.T) {
+	t.Parallel()
+	const zoneID = "mergezone.com."
+
+	var (
+		mu          sync.Mutex
+		createCalls int
+		createReq   models.ZoneCreateRequest
+		patchCalls  int
+	)
+	// zoneRRSets simulates the PowerDNS zone's RRSet table: CreateZone
+	// provisions the SOA + form NS, and each PATCH REPLACEs the touched RRSets.
+	zoneRRSets := map[string]models.RRSet{}
+
+	h, pdnsSrv := newTestHandlerWithPDNS(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/servers/localhost/zones":
+			createCalls++
+			if err := json.NewDecoder(r.Body).Decode(&createReq); err != nil {
+				t.Errorf("decode create request: %v", err)
+			}
+			soa := models.RRSet{
+				Name: zoneID,
+				Type: "SOA",
+				TTL:  3600,
+				Records: []models.RecordInfo{
+					{Content: "ns1.form.example. hostmaster.mergezone.com. 1 10800 3600 604800 3600"},
+				},
+			}
+			ns := models.RRSet{
+				Name: zoneID,
+				Type: "NS",
+				TTL:  86400,
+				Records: []models.RecordInfo{
+					{Content: "ns1.form.example."},
+					{Content: "ns2.form.example."},
+				},
+			}
+			zoneRRSets[soa.Name+"|"+soa.Type] = soa
+			zoneRRSets[ns.Name+"|"+ns.Type] = ns
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(models.Zone{ID: zoneID, Name: zoneID, Kind: "Native"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/servers/localhost/zones/"+zoneID:
+			rrsets := make([]models.RRSet, 0, len(zoneRRSets))
+			for _, rr := range zoneRRSets {
+				rrsets = append(rrsets, rr)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"rrsets": rrsets})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/servers/localhost/zones/"+zoneID:
+			patchCalls++
+			var payload struct {
+				RRSets []models.RRSet `json:"rrsets"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode PATCH body: %v", err)
+			}
+			for _, rr := range payload.RRSets {
+				zoneRRSets[rr.Name+"|"+rr.Type] = rr
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected PDNS call %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	defer pdnsSrv.Close()
+
+	admin := seedAdminUser(t, h)
+
+	templateID := seedTemplate(t, h, "merge-on-create", "")
+	seedTemplateRecord(t, h, templateID, "@", "SOA",
+		"ns1.template.example. hostmaster.mergezone.com. 9 10800 3600 604800 3600", 3600)
+	seedTemplateRecord(t, h, templateID, "@", "NS", "ns1.template.example.", 86400)
+
+	form := url.Values{
+		"name":        {"mergezone.com"},
+		"kind":        {"Native"},
+		"nameservers": {"ns1.form.example.,ns2.form.example."},
+		"template_id": {strconv.FormatInt(templateID, 10)},
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/zones/create", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.CreateZone(w, withUserContext(r, admin))
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if createCalls != 1 {
+		t.Fatalf("expected 1 zone creation POST, got %d", createCalls)
+	}
+	if len(createReq.Nameservers) != 2 {
+		t.Fatalf("expected the 2 form nameservers in the create request, got %+v", createReq.Nameservers)
+	}
+	if patchCalls != 1 {
+		t.Fatalf("expected 1 template-apply PATCH, got %d", patchCalls)
+	}
+
+	nsRR, ok := zoneRRSets[zoneID+"|NS"]
+	if !ok {
+		t.Fatal("final zone state has no NS RRSet")
+	}
+	gotNS := map[string]bool{}
+	for _, rec := range nsRR.Records {
+		gotNS[rec.Content] = true
+	}
+	for _, want := range []string{"ns1.form.example.", "ns2.form.example.", "ns1.template.example."} {
+		if !gotNS[want] {
+			t.Errorf("final NS RRSet missing %q: the template apply must merge, not overwrite form NS (got %+v)", want, nsRR.Records)
+		}
+	}
+	if len(nsRR.Records) != 3 {
+		t.Errorf("final NS RRSet has %d records, want 3 (2 form + 1 template): %+v", len(nsRR.Records), nsRR.Records)
+	}
+
+	soaRR, ok := zoneRRSets[zoneID+"|SOA"]
+	if !ok {
+		t.Fatal("final zone state has no SOA RRSet")
+	}
+	if len(soaRR.Records) != 1 {
+		t.Fatalf("expected exactly 1 SOA record, got %d: %+v", len(soaRR.Records), soaRR.Records)
+	}
+	if got := soaRR.Records[0].Content; !strings.HasPrefix(got, "ns1.form.example. ") {
+		t.Errorf("template SOA must be skipped when the zone already has an SOA; got %q", got)
+	}
+
+	var applyTemplateRows, createZoneRows, totalRows int
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='apply_template'").Scan(&applyTemplateRows); err != nil {
+		t.Fatalf("count apply_template rows: %v", err)
+	}
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs WHERE action='create_zone' AND zone_id=?", zoneID).Scan(&createZoneRows); err != nil {
+		t.Fatalf("count create_zone rows: %v", err)
+	}
+	if err := h.DB.QueryRow("SELECT COUNT(*) FROM activity_logs").Scan(&totalRows); err != nil {
+		t.Fatalf("count total activity rows: %v", err)
+	}
+	if applyTemplateRows != 0 {
+		t.Errorf("CreateZone must not write a separate apply_template audit row (CreateRecordsBatch journals), got %d", applyTemplateRows)
+	}
+	if createZoneRows != 1 {
+		t.Errorf("expected 1 create_zone audit row, got %d", createZoneRows)
+	}
+	if totalRows != 2 {
+		t.Errorf("expected 2 activity rows (create_zone + the batch record journal), got %d", totalRows)
 	}
 }
 

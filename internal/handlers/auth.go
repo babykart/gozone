@@ -137,6 +137,15 @@ func (h *Handler) LoginPage(w http.ResponseWriter, r *http.Request) {
 // accepts rather than burning unbounded work per failed attempt.
 const legacyCostPadCap = 1<<12 - 1
 
+// sessionTombstoneSkewMargin extends a logout tombstone past the theoretical
+// token lifetime bound. Only a request whose revocation check ran before the
+// tombstone write can still complete a transparent refresh afterwards, and
+// such completions are assumed to land within this margin of the logout; the
+// margin likewise absorbs a clock-ahead replica. Because every request
+// re-checks the tombstone, the margin bounds only how long pruning must wait,
+// not a usable window.
+const sessionTombstoneSkewMargin = time.Hour
+
 // legacyCostPads reports how many additional compares of the stored hash are
 // needed so a hash minted under an older, lower bcrypt cost lands in the same
 // response-time band as the configured cost. The unknown-username path (and
@@ -524,11 +533,12 @@ func (h *Handler) recordFailedAttempt(ctx context.Context, username string, user
 	committed = true
 }
 
-// Logout clears the session cookie, revokes the current JWT, and redirects to
-// /login. When the session was established via SSO and the provider advertises
-// an end_session_endpoint, the browser is redirected there (RP-initiated
-// logout) with a post_logout_redirect_uri back to /login so the IdP SSO cookie
-// is cleared too.
+// Logout clears the session cookie, revokes the current JWT, tombstones the
+// whole logical session ("sid:" sentinel in revoked_tokens) and deletes its
+// sessions row before redirecting to /login. When the session was established
+// via SSO and the provider advertises an end_session_endpoint, the browser is
+// redirected there (RP-initiated logout) with a post_logout_redirect_uri back
+// to /login so the IdP SSO cookie is cleared too.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	user := middleware.GetUser(r)
@@ -563,6 +573,47 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 				}
 				if err := h.DB.RevokeToken(ctx, claims.ID, user.ID, expiresAt, time.Now()); err != nil {
 					logger.Error("failed to revoke token on logout", "user_id", user.ID, "error", err)
+				}
+
+				// Tombstone the whole logical session, not just this jti:
+				// deleting the sessions row alone is insufficient (a warm
+				// tracker cache authorizes on, and a cold loadOrSeed re-seeds
+				// from a fresh iat), and a sibling access token minted for the
+				// same sid during the refresh grace window has an unrevoked
+				// jti. Auth checks this "sid:" sentinel on every request.
+				// Legacy tokens without a sid fall back to their jti, matching
+				// the Auth middleware and SessionTracker.
+				effectiveSID := middleware.EffectiveSessionID(claims)
+				// Retain the tombstone for max(session_duration_hours,
+				// absolute_session_timeout_hours) plus a skew margin.
+				// Access tokens are minted with session_duration_hours and
+				// transparent refresh slides a session up to
+				// absolute_session_timeout_hours (0 disables both cap and
+				// refresh). Only a request whose revocation check ran BEFORE
+				// the tombstone write can still mint a refresh, and such a
+				// completion is assumed to land within the margin below; the
+				// margin likewise absorbs replica clock-ahead. Tokens remain
+				// unusable while the tombstone lives — every request re-checks
+				// it — so the margin bounds only how long pruning must wait.
+				// Both durations zero (unvalidated config) falls back to 24h —
+				// the default session_duration_hours — so the tombstone never
+				// expires immediately.
+				sessionTTL := time.Duration(h.Cfg.Auth.SessionDurationHours) * time.Hour
+				if absolute := time.Duration(h.Cfg.Auth.AbsoluteSessionTimeoutHours) * time.Hour; absolute > sessionTTL {
+					sessionTTL = absolute
+				}
+				if sessionTTL <= 0 {
+					sessionTTL = 24 * time.Hour
+				}
+				sessionTTL += sessionTombstoneSkewMargin
+				if err := h.DB.RevokeSession(ctx, user.ID, effectiveSID, time.Now().UTC().Add(sessionTTL)); err != nil {
+					logger.Error("failed to revoke session on logout", "user_id", user.ID, "error", err)
+				}
+				// Delete the persisted session row as defence in depth (the
+				// tombstone, not the row, carries the guarantee). Best-effort:
+				// log and continue so a cleanup failure never blocks logout.
+				if err := h.DB.SessionDelete(ctx, effectiveSID); err != nil {
+					logger.Error("failed to delete session on logout", "user_id", user.ID, "error", err)
 				}
 			}
 		}

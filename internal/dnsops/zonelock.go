@@ -9,9 +9,12 @@ import (
 
 // zoneLockWaitBudget is the total time Lock spends trying to acquire the
 // per-zone lock (local semaphore plus shared backend) before giving up with
-// ErrZoneBusy. It is deliberately below the 15s HTTP WriteTimeout so a
-// request never applies a write after the client disconnected. Unexported
-// and a variable (not a constant) so tests can shorten it.
+// ErrZoneBusy. At 10s it stays well below the 60s HTTP WriteTimeout, leaving
+// headroom for the upstream PowerDNS call (30s timeout) and audit write so a
+// contended write normally finishes within the HTTP write deadline. Note that
+// WriteTimeout only bounds response writes — it does not cancel the handler —
+// and multi-call operations can still exceed it. Unexported and a variable
+// (not a constant) so tests can shorten it.
 var zoneLockWaitBudget = 10 * time.Second
 
 // zoneLockBackend is the database-side half of a per-zone lock. *database.DB

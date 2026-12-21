@@ -63,12 +63,6 @@ func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) {
 	// Get server info
 	server, _ := h.PDNS.GetServer(r.Context())
 
-	// Get user count
-	var userCount int
-	if err := h.DB.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {
-		logger.Error("failed to scan user count", "error", err)
-	}
-
 	type StatItem struct {
 		Label string
 		Value string
@@ -76,7 +70,16 @@ func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) {
 
 	var dashboardStats []StatItem
 	dashboardStats = append(dashboardStats, StatItem{Label: "Zones", Value: strconv.Itoa(zoneCount)})
-	dashboardStats = append(dashboardStats, StatItem{Label: "Users", Value: strconv.Itoa(userCount)})
+
+	// The account-wide user count is admin-only: operators manage DNS, not
+	// user accounts, so skip both the COUNT query and the stat item for them.
+	if user != nil && user.IsAdmin() {
+		var userCount int
+		if err := h.DB.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM users").Scan(&userCount); err != nil {
+			logger.Error("failed to scan user count", "error", err)
+		}
+		dashboardStats = append(dashboardStats, StatItem{Label: "Users", Value: strconv.Itoa(userCount)})
+	}
 
 	if server != nil {
 		dashboardStats = append(dashboardStats, StatItem{Label: "PDNS Version", Value: server.Version})

@@ -41,9 +41,11 @@ func TestPrepareRecordContent_PriorityConflict(t *testing.T) {
 		// content aligns with provided zero — presence is not a conflict.
 		{"SRV form content with zero priority", "SRV", "5 5060 t.", 0, "0 5 5060 t.", 0, false, 0, 0},
 		{"SRV embedded zero aligns with provided zero", "SRV", "0 5 5060 t.", 0, "0 5 5060 t.", 0, false, 0, 0},
-		// MX divergence is caught here too (defence-in-depth: REST/MCP
-		// content validation rejects embedded MX upstream).
-		{"MX embedded 10 vs provided 0 conflicts", "MX", "10 mail.example.com", 0, "", 0, true, 10, 0},
+		// MX adopts an embedded priority when the separate field is unset (0)
+		// — unlike SRV — and still conflicts when an explicit priority diverges.
+		{"MX embedded 10 vs provided 0 adopts embedded", "MX", "10 mail.example.com", 0, "10 mail.example.com.", 0, false, 0, 0},
+		{"MX embedded 10 vs provided 10 aligns", "MX", "10 mail.example.com.", 10, "10 mail.example.com.", 0, false, 0, 0},
+		{"MX embedded 10 vs provided 20 conflicts", "MX", "10 mail.example.com.", 20, "", 0, true, 10, 20},
 		{"MX form content embeds provided 5", "MX", "mail.example.com.", 5, "5 mail.example.com.", 0, false, 0, 0},
 		// Non-priority types: unchanged content, priority passthrough.
 		{"A passthrough with priority", "A", "192.0.2.1", 42, "192.0.2.1", 42, false, 0, 0},
@@ -166,4 +168,72 @@ func TestCreateRecord_PriorityConflict(t *testing.T) {
 	if n != 0 {
 		t.Errorf("conflict must not be audited, got %d rows", n)
 	}
+}
+
+// TestPrepareRecordContent_MXAdoptsEmbeddedPriority pins the MX embedded-
+// priority contract: when the separate priority is unset (0) and the content
+// already carries one, PrepareRecordContent adopts the embedded value (target
+// dotted, priority embedded exactly once, separate priority cleared) instead
+// of reporting a conflict. A divergent explicit priority still conflicts, and
+// the full Validate+Prepare pipeline (PrepareValidatedRecordSet) accepts both
+// submission orders as well as the RFC 7505 null MX ("0 .").
+func TestPrepareRecordContent_MXAdoptsEmbeddedPriority(t *testing.T) {
+	t.Run("PrepareRecordContent", func(t *testing.T) {
+		gotC, gotP, err := PrepareRecordContent("MX", "10 mail.example.com.", 0)
+		if err != nil {
+			t.Fatalf("PrepareRecordContent(MX, %q, 0) unexpected error: %v", "10 mail.example.com.", err)
+		}
+		if gotC != "10 mail.example.com." || gotP != 0 {
+			t.Fatalf("PrepareRecordContent(MX, %q, 0) = (%q, %d), want (%q, 0)", "10 mail.example.com.", gotC, gotP, "10 mail.example.com.")
+		}
+		fields := strings.Fields(gotC)
+		if len(fields) != 2 || fields[0] != "10" || fields[1] != "mail.example.com." {
+			t.Errorf("priority must be embedded exactly once before the dotted target, got %q", gotC)
+		}
+	})
+
+	t.Run("PrepareValidatedRecordSet", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			content     string
+			priority    int
+			wantContent string
+			wantErr     bool
+		}{
+			{"embedded priority with unset field", "10 mail.example.com", 0, "10 mail.example.com.", false},
+			{"bare target with explicit field", "mail.example.com", 10, "10 mail.example.com.", false},
+			{"aligned embedded and explicit", "10 mail.example.com.", 10, "10 mail.example.com.", false},
+			{"null MX with embedded zero", "0 .", 0, "0 .", false},
+			{"divergent explicit priority conflicts", "10 mail.example.com.", 20, "", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rrset := models.RRSet{
+					Name:    "@",
+					Type:    "MX",
+					TTL:     3600,
+					Records: []models.RecordInfo{{Content: tc.content, Priority: tc.priority}},
+				}
+				err := PrepareValidatedRecordSet(&rrset, "example.com.")
+				if tc.wantErr {
+					var pce *PriorityConflictError
+					if !errors.As(err, &pce) {
+						t.Fatalf("PrepareValidatedRecordSet error = %v, want *PriorityConflictError", err)
+					}
+					if pce.Embedded != 10 || pce.Provided != 20 {
+						t.Errorf("Embedded/Provided = %d/%d, want 10/20", pce.Embedded, pce.Provided)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("PrepareValidatedRecordSet(%q, %d) unexpected error: %v", tc.content, tc.priority, err)
+				}
+				got := rrset.Records[0]
+				if got.Content != tc.wantContent || got.Priority != 0 {
+					t.Errorf("prepared record = (content=%q, priority=%d), want (content=%q, priority=0)",
+						got.Content, got.Priority, tc.wantContent)
+				}
+			})
+		}
+	})
 }

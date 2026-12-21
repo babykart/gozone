@@ -132,8 +132,10 @@ func RequireLuaRecordWriter(user *models.User, rrsetType string) error {
 }
 
 // authorizeZone enforces zone-scoped authorization for a service call on
-// zoneID. DNS admins (admins and operators) pass; any other authenticated
-// user must hold a group grant on the zone (CanAccessZone — fail-closed).
+// zoneID. An invalid zone ID is refused first with ErrInvalidZoneID — before
+// the admin fast-path and before any database lookup or PowerDNS call. DNS
+// admins (admins and operators) pass; any other authenticated user must hold
+// a group grant on the zone (CanAccessZone — fail-closed).
 // A nil user fails closed: it flows into CanAccessZone's own nil rejection
 // and is refused with a plain ErrForbidden — every transport authenticates
 // and authorizes before handlers run, so a nil reaching the service is a
@@ -143,6 +145,9 @@ func RequireLuaRecordWriter(user *models.User, rrsetType string) error {
 // distinguish a database fault (HTTP 500) from a genuine denial
 // (ErrForbidden → HTTP 403).
 func (s *Service) authorizeZone(ctx context.Context, user *models.User, zoneID string) error {
+	if !IsValidZoneID(zoneID) {
+		return ErrInvalidZoneID
+	}
 	if user != nil && user.CanManageDNS() {
 		return nil
 	}

@@ -1957,11 +1957,20 @@ func TestLogout_RPInitiatedForSSOSession(t *testing.T) {
 	if stored, err := h.DB.FindSSOIDToken(ctx, sessionClaims.SessionID); err != nil || stored != "" {
 		t.Errorf("hint must be deleted after logout: stored=%d bytes err=%v", len(stored), err)
 	}
-	// Token revoked.
+	// Token revoked: the session JWT's jti plus the session tombstone
+	// ("sid:"+effectiveSID) that kills every other token of the session,
+	// including refresh-grace replacements.
 	var revoked int
 	h.DB.QueryRow("SELECT COUNT(*) FROM revoked_tokens").Scan(&revoked)
-	if revoked != 1 {
-		t.Errorf("expected 1 revoked token, got %d", revoked)
+	if revoked != 2 {
+		t.Errorf("expected 2 revoked rows (token jti + session tombstone), got %d", revoked)
+	}
+	tombstoned, err := h.DB.IsTokenRevoked(ctx, "sid:"+sessionClaims.SessionID)
+	if err != nil {
+		t.Fatalf("lookup session tombstone: %v", err)
+	}
+	if !tombstoned {
+		t.Error("expected the session tombstone to be revoked after logout")
 	}
 }
 

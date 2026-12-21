@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -133,6 +134,201 @@ func TestGroupRemovals_DBFailureAbort(t *testing.T) {
 				t.Errorf("expected no %s audit row when the delete fails, got %d", tc.auditAction, n)
 			}
 		})
+	}
+}
+
+// TestRemoveMemberFromGroup_NoOpNotAudited pins the RowsAffected gate on
+// RemoveMemberFromGroup: removing a user who is NOT a member of the group is
+// an accepted idempotent no-op (303) that writes NO remove_group_member audit
+// row, while removing an actual member still writes exactly one.
+func TestRemoveMemberFromGroup_NoOpNotAudited(t *testing.T) {
+	t.Parallel()
+
+	postRemove := func(t *testing.T, h *Handler, groupID, userID int64) *httptest.ResponseRecorder {
+		t.Helper()
+		admin := seedAdminUser(t, h)
+		r := httptest.NewRequest(http.MethodPost,
+			"/groups/"+strconv.FormatInt(groupID, 10)+"/remove-member",
+			strings.NewReader("user_id="+strconv.FormatInt(userID, 10)))
+		r.SetPathValue("group_id", strconv.FormatInt(groupID, 10))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r = withUserContext(r, admin)
+		w := httptest.NewRecorder()
+		h.RemoveMemberFromGroup(w, r)
+		return w
+	}
+
+	t.Run("non-member removal is not audited", func(t *testing.T) {
+		h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+		defer srv.Close()
+
+		groupID := seedGroup(t, h, "no-member-grp", "")
+		userID := seedUserWithHash(t, h, "outsider", "pass", "user")
+
+		w := postRemove(t, h, groupID, userID)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 for a no-op member removal, got %d (body: %s)", w.Code, w.Body.String())
+		}
+		if n := countActivity(t, h, "remove_group_member"); n != 0 {
+			t.Errorf("removing a non-member must not write remove_group_member audit rows, got %d", n)
+		}
+	})
+
+	t.Run("actual member removal is audited", func(t *testing.T) {
+		h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+		defer srv.Close()
+
+		groupID := seedGroup(t, h, "real-member-grp", "")
+		userID := seedUserWithHash(t, h, "insider", "pass", "user")
+		attachGroupMember(t, h, groupID, userID)
+
+		w := postRemove(t, h, groupID, userID)
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 for member removal, got %d (body: %s)", w.Code, w.Body.String())
+		}
+		var members int
+		if err := h.DB.QueryRow("SELECT COUNT(*) FROM zone_group_members WHERE group_id = ? AND user_id = ?", groupID, userID).Scan(&members); err != nil {
+			t.Fatalf("count remaining members: %v", err)
+		}
+		if members != 0 {
+			t.Errorf("member row must be deleted, got %d rows", members)
+		}
+		if n := countActivity(t, h, "remove_group_member"); n != 1 {
+			t.Errorf("expected exactly 1 remove_group_member audit row, got %d", n)
+		}
+	})
+}
+
+// TestRemoveZoneFromGroup_NoOpNotAudited pins the RowsAffected gate on
+// RemoveZoneFromGroup: revoking a zone grant the group does not hold is an
+// accepted idempotent no-op (303) that writes NO remove_group_zone audit row,
+// while revoking an existing grant still writes exactly one.
+func TestRemoveZoneFromGroup_NoOpNotAudited(t *testing.T) {
+	t.Parallel()
+
+	postRemove := func(t *testing.T, h *Handler, groupID int64, zoneID string) *httptest.ResponseRecorder {
+		t.Helper()
+		admin := seedAdminUser(t, h)
+		r := httptest.NewRequest(http.MethodPost,
+			"/groups/"+strconv.FormatInt(groupID, 10)+"/remove-zone",
+			strings.NewReader("zone_id="+zoneID))
+		r.SetPathValue("group_id", strconv.FormatInt(groupID, 10))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r = withUserContext(r, admin)
+		w := httptest.NewRecorder()
+		h.RemoveZoneFromGroup(w, r)
+		return w
+	}
+
+	t.Run("absent grant removal is not audited", func(t *testing.T) {
+		h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+		defer srv.Close()
+
+		groupID := seedGroup(t, h, "no-zone-grp", "")
+
+		w := postRemove(t, h, groupID, "absent.example.com.")
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 for a no-op zone removal, got %d (body: %s)", w.Code, w.Body.String())
+		}
+		if n := countActivity(t, h, "remove_group_zone"); n != 0 {
+			t.Errorf("removing an absent grant must not write remove_group_zone audit rows, got %d", n)
+		}
+	})
+
+	t.Run("actual grant removal is audited", func(t *testing.T) {
+		h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+		defer srv.Close()
+
+		groupID := seedGroup(t, h, "real-zone-grp", "")
+		seedGroupZoneGrant(t, h, groupID, "present.example.com.")
+
+		// Dotless form value must still canonicalise to the stored grant.
+		w := postRemove(t, h, groupID, "present.example.com")
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("expected 303 for zone removal, got %d (body: %s)", w.Code, w.Body.String())
+		}
+		var grants int
+		if err := h.DB.QueryRow("SELECT COUNT(*) FROM zone_group_zones WHERE group_id = ? AND zone_id = ?", groupID, "present.example.com.").Scan(&grants); err != nil {
+			t.Fatalf("count remaining grants: %v", err)
+		}
+		if grants != 0 {
+			t.Errorf("zone grant must be deleted, got %d rows", grants)
+		}
+		if n := countActivity(t, h, "remove_group_zone"); n != 1 {
+			t.Errorf("expected exactly 1 remove_group_zone audit row, got %d", n)
+		}
+	})
+}
+
+// TestCreateGroup_AuditsPerZone pins the CreateGroup audit trail: beyond the
+// create_group summary row, every zone actually attached to the new group
+// (de-duplicated and canonicalised) gets its own add_group_zone audit row,
+// attributed to the acting admin and keyed by the canonical zone ID.
+func TestCreateGroup_AuditsPerZone(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandlerWithPDNS(t, pdnsEmptyHandler())
+	defer srv.Close()
+
+	admin := seedAdminUser(t, h)
+
+	form := url.Values{
+		"name":        {"zone-audit-grp"},
+		"description": {"initial zone grants"},
+		// One canonical id, one dotless id: both normalise before insert.
+		"zone_ids": {"alpha.example.com.", "beta.example.com"},
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/groups/create", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withUserContext(r, admin)
+	h.CreateGroup(w, r)
+
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect, got %d (body: %s)", w.Code, w.Body.String())
+	}
+
+	var groupID int64
+	if err := h.DB.QueryRow("SELECT id FROM zone_groups WHERE name = ?", "zone-audit-grp").Scan(&groupID); err != nil {
+		t.Fatalf("lookup created group: %v", err)
+	}
+	if n := countActivity(t, h, "create_group"); n != 1 {
+		t.Errorf("expected 1 create_group audit row, got %d", n)
+	}
+
+	rows, err := h.DB.QueryContext(context.Background(),
+		"SELECT zone_id, user_id FROM activity_logs WHERE action = 'add_group_zone' ORDER BY zone_id")
+	if err != nil {
+		t.Fatalf("query add_group_zone rows: %v", err)
+	}
+	defer rows.Close()
+
+	gotZones := map[string]bool{}
+	for rows.Next() {
+		var zoneID string
+		var userID sql.NullInt64
+		if err := rows.Scan(&zoneID, &userID); err != nil {
+			t.Fatalf("scan add_group_zone row: %v", err)
+		}
+		if !userID.Valid || userID.Int64 != admin.ID {
+			t.Errorf("add_group_zone for %s must be attributed to admin %d, got %v", zoneID, admin.ID, userID)
+		}
+		if gotZones[zoneID] {
+			t.Errorf("duplicate add_group_zone audit row for %s", zoneID)
+		}
+		gotZones[zoneID] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate add_group_zone rows: %v", err)
+	}
+
+	wantZones := []string{"alpha.example.com.", "beta.example.com."}
+	if len(gotZones) != len(wantZones) {
+		t.Fatalf("expected %d add_group_zone audit rows (one per attached zone), got %d (%v)", len(wantZones), len(gotZones), gotZones)
+	}
+	for _, want := range wantZones {
+		if !gotZones[want] {
+			t.Errorf("missing add_group_zone audit row for %q (got %v)", want, gotZones)
+		}
 	}
 }
 

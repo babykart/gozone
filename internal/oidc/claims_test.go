@@ -81,3 +81,36 @@ func TestClaimStrings_NilMap(t *testing.T) {
 		t.Errorf("expected nil for nil map, got %v", got)
 	}
 }
+
+// TestClaimStrings_OnlyMatchesAtTerminalSegment pins that a dotted path only
+// matches a string or string-array value at its FINAL segment: encountering a
+// scalar or array before the path is exhausted must return nil rather than
+// short-circuiting and returning the intermediate value.
+func TestClaimStrings_OnlyMatchesAtTerminalSegment(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		path string
+		want []string
+	}{
+		{"intermediate string is not terminal match", `{"a":"admin"}`, "a.b", nil},
+		{"intermediate array is not terminal match", `{"a":["admin"]}`, "a.b", nil},
+		{"deeper path through intermediate string", `{"a":{"b":"admin"}}`, "a.b.c", nil},
+		{"nested string at terminal segment", `{"a":{"b":"admin"}}`, "a.b", []string{"admin"}},
+		{"nested array at terminal segment", `{"a":{"b":["x","y"]}}`, "a.b", []string{"x", "y"}},
+		{"single-segment string unchanged", `{"a":"admin"}`, "a", []string{"admin"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := ClaimStrings(rawClaims(t, tt.json), tt.path)
+			if len(got) != len(tt.want) {
+				t.Fatalf("ClaimStrings(%s, %q) = %v, want %v", tt.json, tt.path, got, tt.want)
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("got[%d] = %q, want %q", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}

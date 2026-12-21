@@ -137,6 +137,181 @@ func TestParseToken_Revoked(t *testing.T) {
 	}
 }
 
+// TestAuth_SessionTombstone pins the Auth middleware's session-wide
+// revocation check: in addition to the token's own jti, the middleware must
+// reject a token when its effective session ID (claims.SessionID, falling
+// back to claims.ID for legacy tokens) carries a "sid:" tombstone in
+// revoked_tokens. Rows are seeded with raw SQL so the read-path contract is
+// exercised independently of the RevokeSession write path.
+func TestAuth_SessionTombstone(t *testing.T) {
+	seedSentinel := func(t *testing.T, db *database.DB, userID int64, effectiveSID string) {
+		t.Helper()
+		now := time.Now().UTC()
+		if _, err := db.ExecContext(context.Background(),
+			`INSERT INTO revoked_tokens (jti, user_id, expires_at, revoked_at) VALUES (?, ?, ?, ?)`,
+			"sid:"+effectiveSID, userID, now.Add(time.Hour), now.Truncate(time.Second),
+		); err != nil {
+			t.Fatalf("seed session tombstone: %v", err)
+		}
+	}
+
+	t.Run("sentinel for token sid denies request", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		uid := seedTestUser(t, db, "sidrevoke", "user", true)
+		tok, err := RefreshSessionToken(&models.User{ID: uid, Username: "sidrevoke", Role: "user"}, testSecret, time.Hour, "", "sid-live-1")
+		if err != nil {
+			t.Fatalf("RefreshSessionToken: %v", err)
+		}
+		seedSentinel(t, db, uid, "sid-live-1")
+
+		called := false
+		handler := Auth(db, testSecret, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: tok})
+		handler.ServeHTTP(rec, req)
+
+		if called || rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+			t.Errorf("tombstoned session must be denied with 303 to /login, got called=%v status=%d location=%q",
+				called, rec.Code, rec.Header().Get("Location"))
+		}
+	})
+
+	t.Run("sentinel for unrelated sid allows request", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		uid := seedTestUser(t, db, "othersid", "user", true)
+		tok, err := RefreshSessionToken(&models.User{ID: uid, Username: "othersid", Role: "user"}, testSecret, time.Hour, "", "sid-live-2")
+		if err != nil {
+			t.Fatalf("RefreshSessionToken: %v", err)
+		}
+		seedSentinel(t, db, uid, "sid-unrelated")
+
+		handler := Auth(db, testSecret, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: tok})
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("an unrelated session tombstone must not deny this token: got %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("legacy token without sid checks jti sentinel", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		uid := seedTestUser(t, db, "legacyrevoke", "user", true)
+		now := time.Now()
+		// Pre-SessionID tokens carry only a jti; their effective SID is the jti.
+		legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+			UserID:   uid,
+			Username: "legacyrevoke",
+			Role:     "user",
+			RegisteredClaims: jwt.RegisteredClaims{
+				ID:        "legacy-jti-42",
+				ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+				IssuedAt:  jwt.NewNumericDate(now),
+				Issuer:    tokenIssuer,
+			},
+		}).SignedString(testSecret)
+		if err != nil {
+			t.Fatalf("sign legacy token: %v", err)
+		}
+		seedSentinel(t, db, uid, "legacy-jti-42")
+
+		called := false
+		handler := Auth(db, testSecret, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: legacyTok})
+		handler.ServeHTTP(rec, req)
+
+		if called || rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+			t.Errorf("legacy token with sid:<jti> tombstone must be denied with 303 to /login, got called=%v status=%d location=%q",
+				called, rec.Code, rec.Header().Get("Location"))
+		}
+	})
+
+	t.Run("legacy token without sentinel is allowed", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		uid := seedTestUser(t, db, "legacyok", "user", true)
+		now := time.Now()
+		legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, Claims{
+			UserID:   uid,
+			Username: "legacyok",
+			Role:     "user",
+			RegisteredClaims: jwt.RegisteredClaims{
+				ID:        "legacy-jti-43",
+				ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+				IssuedAt:  jwt.NewNumericDate(now),
+				Issuer:    tokenIssuer,
+			},
+		}).SignedString(testSecret)
+		if err != nil {
+			t.Fatalf("sign legacy token: %v", err)
+		}
+
+		handler := Auth(db, testSecret, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: legacyTok})
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("legacy token without a tombstone must be allowed: got %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("warm tracker still denies tombstoned session", func(t *testing.T) {
+		db := newTestAuthDB(t)
+		uid := seedTestUser(t, db, "warmrevoke", "user", true)
+		tr := NewSessionTracker(db, SessionPolicy{Idle: time.Hour, Absolute: 8 * time.Hour, AccessTTL: time.Hour})
+		defer tr.Close()
+		tok, err := RefreshSessionToken(&models.User{ID: uid, Username: "warmrevoke", Role: "user"}, testSecret, time.Hour, "", "sid-warm-1")
+		if err != nil {
+			t.Fatalf("RefreshSessionToken: %v", err)
+		}
+
+		called := 0
+		handler := AuthWithPolicy(db, testSecret, tr, time.Hour, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called++
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		// First request populates both the sessions row and the tracker's
+		// in-memory cache.
+		warmRec := httptest.NewRecorder()
+		warmReq := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		warmReq.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: tok})
+		handler.ServeHTTP(warmRec, warmReq)
+		if warmRec.Code != http.StatusOK {
+			t.Fatalf("warm-up request: got %d, want 200", warmRec.Code)
+		}
+
+		// Logout on another tab/instance writes the tombstone; the warm cache
+		// entry must NOT let the next request through.
+		seedSentinel(t, db, uid, "sid-warm-1")
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
+		req.AddCookie(&http.Cookie{Name: constants.SessionCookieName, Value: tok})
+		handler.ServeHTTP(rec, req)
+
+		if called != 1 || rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/login" {
+			t.Errorf("warm-cached tombstoned session must be denied with 303 to /login, got called=%d status=%d location=%q",
+				called, rec.Code, rec.Header().Get("Location"))
+		}
+	})
+}
+
 func TestParseToken_InvalidSignature(t *testing.T) {
 	user := &models.User{ID: 1, Username: "u", Role: "user"}
 	token, err := GenerateToken(user, testSecret, time.Hour)

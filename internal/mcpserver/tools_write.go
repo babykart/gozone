@@ -87,7 +87,7 @@ func registerWriteTools(srv *mcp.Server, ops *dnsops.Service) {
 		Zone          string        `json:"zone" jsonschema:"zone ID; accepts any casing and an optional trailing dot (\"Example.COM\", \"example.com\") — canonicalised to the lowercase dotted form"`
 		Name          string        `json:"name" jsonschema:"record name; accepts \"@\" (apex), a bare label (\"www\"), an FQDN without the trailing dot or a full FQDN"`
 		Type          string        `json:"type" jsonschema:"record type, case-insensitive"`
-		TTL           int           `json:"ttl,omitempty" jsonschema:"TTL in seconds; 0/omitted keeps the RRSet's current TTL"`
+		TTL           int           `json:"ttl,omitempty" jsonschema:"TTL in seconds; 0/omitted keeps the RRSet's current TTL (a failed pre-read sends the submitted TTL as-is)"`
 		Records       []recordInput `json:"records" jsonschema:"the COMPLETE new record list — records not listed here are deleted (REPLACE semantics)"`
 		ClearComments bool          `json:"clear_comments,omitempty" jsonschema:"drop all existing comments on the RRSet"`
 	}

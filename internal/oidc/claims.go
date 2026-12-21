@@ -19,14 +19,17 @@ func ClaimStrings(raw map[string]json.RawMessage, path string) []string {
 	if path == "" || len(raw) == 0 {
 		return nil
 	}
+	segments := strings.Split(path, ".")
 	current := raw
-	for _, key := range strings.Split(path, ".") {
+	for i, key := range segments {
 		v, ok := current[key]
 		if !ok {
 			return nil
 		}
-		// Try array/string first; if it is a nested object, descend.
-		if out, ok := decodeStringArray(v); ok {
+		// Only the terminal segment may yield a string or string array;
+		// intermediate segments must be objects to descend further.
+		if i == len(segments)-1 {
+			out, _ := decodeStringArray(v)
 			return out
 		}
 		var nested map[string]json.RawMessage

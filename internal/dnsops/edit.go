@@ -6,6 +6,7 @@ import (
 
 	"github.com/babykart/gozone/internal/logger"
 	"github.com/babykart/gozone/internal/models"
+	"github.com/babykart/gozone/internal/pdns"
 )
 
 // RecordConflictError marks a concurrent-modification conflict — the
@@ -73,6 +74,13 @@ func (s *Service) EditRecord(ctx context.Context, user *models.User, zoneID stri
 	}
 	if err := RequireLuaRecordWriter(user, in.RRSet.Type); err != nil {
 		return nil, models.RecordInfo{}, err
+	}
+	// An edit always carries exactly one record; refuse an empty submission
+	// before taking the zone lock or contacting PowerDNS (and before indexing
+	// Records[0]). Wrap pdns.ErrValidation so web/REST/MCP map it to 400
+	// rather than a 409 conflict or a 500.
+	if len(in.RRSet.Records) == 0 {
+		return nil, models.RecordInfo{}, fmt.Errorf("record edit requires exactly one record in the RRSet: %w", pdns.ErrValidation)
 	}
 
 	// Serialize the fetch→merge→PATCH sequence against concurrent writers on

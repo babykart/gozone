@@ -79,6 +79,26 @@ func (db *DB) SessionDelete(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+// RevokeSession records an immediately-effective session tombstone under the
+// sentinel key "sid:" + sessionID in revoked_tokens, bound to userID and
+// retained until the caller-supplied hard expiry `until`. Unlike a single-jti
+// revocation, it rejects every access token of the logical session — including
+// a sibling token whose jti was never individually revoked (e.g. minted during
+// the transparent-refresh grace window). An empty sessionID is a no-op. It
+// delegates to RevokeToken so every dialect shares the same atomic upsert
+// (earliest-effective-wins revoked_at, UTC normalization and whole-second
+// revoked_at truncation), and the existing CleanupRevokedTokens job prunes the
+// tombstone naturally once `until` has passed.
+func (db *DB) RevokeSession(ctx context.Context, userID int64, sessionID string, until time.Time) error {
+	if sessionID == "" {
+		return nil
+	}
+	if err := db.RevokeToken(ctx, "sid:"+sessionID, userID, until.UTC(), time.Now().UTC()); err != nil {
+		return fmt.Errorf("revoke session: %w", err)
+	}
+	return nil
+}
+
 // SessionPurgeExpired removes session rows whose expires_at has passed, bounding
 // the table size. Returns the number of deleted rows. DB-bound timestamps are
 // always UTC: callers may pass local-clock values, and SQLite compares the

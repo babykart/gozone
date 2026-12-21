@@ -13,6 +13,12 @@ var ErrForbidden = errors.New("forbidden")
 // ZONE_BUSY tool code; both are client-retryable.
 var ErrZoneBusy = errors.New("zone is busy")
 
+// ErrInvalidZoneID reports that a caller-supplied zone identifier failed the
+// syntactic sanity check (models.IsValidZoneID) before any database lookup or
+// PowerDNS call. REST callers map it to 400 VALIDATION_ERROR, MCP callers to
+// VALIDATION_ERROR — it is never attributed to PowerDNS.
+var ErrInvalidZoneID = errors.New("invalid zone id")
+
 // Stage identifies which stage of a composite service operation failed. The
 // REST error mapping (and later the MCP error codes) depends on the stage,
 // not just the underlying cause: the same PowerDNS ErrNotFound is a

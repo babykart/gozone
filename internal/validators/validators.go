@@ -563,7 +563,8 @@ func validateRRSIGTime(s, name string) error {
 //   - A: IPv4 address
 //   - AAAA: IPv6 address
 //   - CNAME, ALIAS, NS, PTR, DNAME: DNS name (underscores allowed)
-//   - MX: priority + FQDN, or just FQDN (priority handled separately)
+//   - MX: priority + FQDN, or just FQDN (a separate priority of 0 adopts an
+//     embedded priority; a bare FQDN uses the separate priority)
 //   - TXT, SPF: free text (quoted strings allowed)
 //   - SOA: exactly 7 fields with valid 32-bit unsigned serial/refresh/retry/expire/minimum, all > 0
 //   - LUA: PowerDNS dynamic record — "[scope] <QTYPE> <script>" (see
@@ -601,11 +602,31 @@ func ValidateRecordContent(recordType, content string) error {
 		}
 		return nil
 	case "MX":
-		// MX content can be "priority target" or just "target"
-		// The priority is handled as a separate field, so content is the FQDN.
+		// MX content is either the bare target ("mail.example.com[.]") or
+		// the 2-field wire form "<priority> <target>" (wire data fed back
+		// in). Unlike SRV, PrepareRecordContent treats a separate priority
+		// of 0 as unset for MX and adopts the embedded priority; a divergent
+		// non-zero separate priority is still a conflict.
 		// The root label "." is the RFC 7505 null MX ("MX 0 ."):
 		// "this domain accepts no mail".
-		return validateDomainTarget(content)
+		parts := strings.Fields(content)
+		switch len(parts) {
+		case 1:
+			return validateDomainTarget(parts[0])
+		case 2:
+			if err := validateUintField(parts[0], "MX priority", 16); err != nil {
+				return err
+			}
+			// Same target tolerance as SRV: dotless multi-label names are
+			// accepted (dotted later by EnsureTrailingDot) and "." is the
+			// RFC 7505 null MX target.
+			if err := validateDomainTarget(parts[1]); err != nil {
+				return fmt.Errorf("MX target: %w", err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("MX content must have 1 or 2 fields: [priority] target")
+		}
 	case "SOA":
 		parts := strings.Fields(content)
 		if len(parts) != 7 {
