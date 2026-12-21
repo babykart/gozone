@@ -82,13 +82,13 @@ update:
 docker-build:
 	docker build -t gozone .
 
-# start services with docker-compose
+# start services with docker compose
 docker-up:
-	docker-compose up -d
+	docker compose up -d
 
 # stop services
 docker-down:
-	docker-compose down
+	docker compose down
 
 # auto generate the next release (requires git-cliff)
 auto-gen-rel:
@@ -126,7 +126,7 @@ help:
 	@echo "  gosec           Run gosec security analysis"
 	@echo "  update          Update all dependencies"
 	@echo "  docker-build    Build Docker image"
-	@echo "  docker-up       Start services with docker-compose"
+	@echo "  docker-up       Start services with docker compose"
 	@echo "  docker-down     Stop services"
 	@echo "  auto-gen-rel    Auto generate the next release"
 	@echo "  gen-rel         Generate release (use TAG=<version>)"

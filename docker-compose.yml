@@ -11,7 +11,7 @@ services:
       #   GOZONE_SECRET_KEY     -> openssl rand -hex 32
       #   GOZONE_ADMIN_PASSWORD -> a strong, unique password (or unset it and
       #                            run: gozone user reset-password admin)
-      #   GOZONE_PDNS_API_KEY   -> must match PDNS_api_key below; rotate both
+      #   GOZONE_PDNS_API_KEY   -> must match PDNS_AUTH_API_KEY below; rotate both
       # ---------------------------------------------------------------------
       - GOZONE_SECRET_KEY=change-me-to-a-random-secret-in-production
       - GOZONE_ADMIN_PASSWORD=admin
@@ -31,22 +31,27 @@ services:
     # load or rollout decisions should account for DB + PowerDNS reachability.
 
   powerdns:
-    # Pinned by immutable digest for reproducible builds (c12). To update,
-    # `docker pull powerdns/pdns-auth-master:latest` and replace the digest via
-    # `docker image inspect --format '{{index .RepoDigests 0}}' powerdns/pdns-auth-master:latest`.
-    image: powerdns/pdns-auth-master@sha256:5f1fe53a69e1e503a0ecaa12baf76462209b1bb567f3cc414675f76be9347dfb
+    # Pinned to the stable PowerDNS Auth 5.0 branch (tag 5.0.8) by tag +
+    # immutable multi-arch digest for reproducible builds. To update,
+    # `docker pull powerdns/pdns-auth-50:<tag>` and replace the digest via
+    # `docker image inspect --format '{{index .RepoDigests 0}}' powerdns/pdns-auth-50:<tag>`.
+    image: powerdns/pdns-auth-50:5.0.8@sha256:c36a4ca00006fcdafe882c226d2d745291c2caab2eb461d77ff3bffa33681a2b
     ports:
       - "53:53"
       - "53:53/udp"
     environment:
-      - PDNS_auth_api=yes
+      # The official image entrypoint enables the API + webserver (0.0.0.0,
+      # default port 8081) from this single variable; arbitrary settings are
+      # NOT picked up from PDNS_* environment variables — pass them as
+      # command arguments (appended to the pdns process) instead.
       # WARNING: must match GOZONE_PDNS_API_KEY above; rotate both in production.
-      - PDNS_api_key=changeme
-      - PDNS_webserver=yes
-      - PDNS_webserver_address=0.0.0.0
-      - PDNS_webserver_allow_from=172.16.0.0/12
-      - PDNS_webserver_port=8081
-      - PDNS_default_ttl=3600
+      # The API webserver listens on all interfaces — restrict at the firewall
+      # or narrow the bundled 0.0.0.0/0 ACL via an extra
+      # "--webserver-allow-from=..." argument below.
+      - PDNS_AUTH_API_KEY=changeme
+    # Settings beyond the API bootstrap go as pdns arguments (default TTL is
+    # also PowerDNS's built-in default, kept explicit for clarity).
+    command: ["--default-ttl=3600"]
     restart: unless-stopped
 
 volumes:
